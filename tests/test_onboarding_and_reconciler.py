@@ -387,3 +387,97 @@ def test_merge_preserves_paused_status_custom_keys_rejects_backdate_and_normaliz
 
     with pytest.raises(ValueError, match="mismatch"):
         merge_manual_lot_into_existing(manual_lot, kr_target, existing_fills=[], buy_date="2026-11-28")
+
+
+def test_partial_then_remaining_merge_passes_ui_guard_and_same_day_sell_and_outlier_price(tmp_path) -> None:
+    import pytest
+    from core.context import UserContext, UserCredentials
+    from core.ledger.models import Fill, FillSide, LotStatus, generate_id
+    from core.ledger.onboarding import merge_manual_lot_into_existing
+    from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+    from ui.components.lot_editor_dialog import validate_fresh_manual_lot
+
+    ctx = UserContext("u_guard", UserCredentials(is_mock=True), "sheet_guard", base_data_dir=tmp_path / "data")
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+
+    target_lot, target_fill, _ = register_existing_holding(
+        symbol="TQQQ",
+        market="US",
+        qty=10,
+        avg_price=50.0,
+        algo_id="us_infinite_buying",
+        algo_version="2.2.0",
+        buy_date="2026-11-10",
+    )
+    manual_lot, manual_fill, _ = register_existing_holding(
+        symbol="TQQQ",
+        market="US",
+        qty=5,
+        avg_price=44.0,
+        algo_id="manual",
+        algo_version="0.0.0",
+        buy_date="2026-11-28",
+        note="대사 불일치 자동 생성 (KIS=15, Sheet=10)",
+    )
+    sheet.append_fills([target_fill, manual_fill])
+    sheet.upsert_lots([target_lot, manual_lot])
+
+    # 1. Partial merge (2 of 5 shares) passes UI guard
+    fm1, fl1, ef1, err1 = validate_fresh_manual_lot(sheet, manual_lot.lot_id, 2)
+    assert err1 is None and fm1 is not None
+    upd1, nf1, _ = merge_manual_lot_into_existing(fm1, target_lot, ef1, merge_qty=2, buy_date="2026-11-28")
+    sheet.append_fills(nf1)
+    sheet.upsert_lots(upd1)
+    # Original note prefix must be preserved
+    assert "대사 불일치 자동 생성" in upd1[0].note
+
+    # 2. Remaining merge (3 of 3 shares) MUST ALSO pass UI guard (was previously blocked!)
+    fm2, fl2, ef2, err2 = validate_fresh_manual_lot(sheet, manual_lot.lot_id, 3)
+    assert err2 is None and fm2 is not None and fm2.qty == 3
+    ft2 = next(l for l in fl2 if l.lot_id == target_lot.lot_id)
+    upd2, nf2, _ = merge_manual_lot_into_existing(fm2, ft2, ef2, merge_qty=3, buy_date="2026-11-29")
+    sheet.append_fills(nf2)
+    sheet.upsert_lots(upd2)
+    assert upd2[0].status == LotStatus.CLOSED
+    assert upd2[1].qty == 15
+
+    # 3. Simulated partial failure (Fill written but Lot not updated) IS caught by UI guard
+    m_broken, m_broken_fill, _ = register_existing_holding(
+        symbol="SOXL", market="US", qty=4, avg_price=30.0, algo_id="manual", algo_version="0.0.0", buy_date="2026-11-20"
+    )
+    sheet.append_fills([m_broken_fill])
+    sheet.upsert_lots([m_broken])
+    # Append a SELL fill on m_broken without updating m_broken.qty in Lots
+    sheet.append_fills(
+        [Fill(generate_id("fill"), m_broken.lot_id, FillSide.SELL, "2026-11-21", 4, 30.0, 0.0, 0.0, "PARTIAL_FAIL")]
+    )
+    _, _, _, err_broken = validate_fresh_manual_lot(sheet, m_broken.lot_id, 4)
+    assert err_broken is not None and "불일치" in err_broken
+
+    # 4. Same-day SELL on target lot must reject merge on that same date, but allow next day
+    sell_fill = Fill(generate_id("fill"), target_lot.lot_id, FillSide.SELL, "2026-11-30", 5, 60.0, 0.0, 0.0, "S_TODAY")
+    sheet.append_fills([sell_fill])
+    extra_m, extra_mf, _ = register_existing_holding(
+        symbol="TQQQ", market="US", qty=2, avg_price=40.0, algo_id="manual", algo_version="0.0.0", buy_date="2026-11-30"
+    )
+    fresh_t = next(l for l in sheet.load_lots(use_cache=False) if l.lot_id == target_lot.lot_id)
+    fresh_fills = sheet.load_fills(use_cache=False) + [extra_mf]
+
+    with pytest.raises(ValueError, match="마지막 매도일"):
+        merge_manual_lot_into_existing(extra_m, fresh_t, fresh_fills, buy_date="2026-11-30")
+
+    upd_next, _, _ = merge_manual_lot_into_existing(extra_m, fresh_t, fresh_fills, buy_date="2026-12-01")
+    assert upd_next[0].status == LotStatus.CLOSED
+
+    # 5. Reconciler implied price outlier (> ±50% of kis_avg) falls back to kis_avg with audit log
+    skewed_lot, _, _ = register_existing_holding(
+        symbol="NVDA", market="US", qty=100, avg_price=100.0, algo_id="us_monthly_trend", algo_version="1.0.0"
+    )
+    # KIS has 101 shares @ $102.0 -> implied price for 1 share = 101*102 - 100*100 = $302.0 (> 1.5 * 102)
+    rec_outlier = reconcile_holdings(
+        [{"symbol": "NVDA", "market": "US", "qty": 101, "avg_price": 102.0}],
+        sheet_lots=[skewed_lot],
+    )
+    assert len(rec_outlier.created_manual_lots) == 1
+    assert rec_outlier.created_manual_lots[0].avg_price == 102.0
+    assert any(a.action == "RECONCILE_IMPLIED_PRICE_OUTLIER" for a in rec_outlier.audits)

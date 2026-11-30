@@ -310,19 +310,33 @@ def merge_manual_lot_into_existing(
     effective_buy_date = buy_date or manual_lot.buy_date or today_str
     effective_buy_dt = parse_date_str(effective_buy_date)
 
-    # Guard against backdating a merge before target_lot's latest fill (would alter past realized PnL)
+    # Guard against backdating a merge before target_lot's latest fill:
+    # - Any fill: buy_date must be >= latest_prior_dt
+    # - SELL fill: buy_date must be STRICTLY > latest_sell_dt (because same-day BUY sorts before SELL
+    #   in recalculate_lot_from_fills and would retroactively change realized PnL)
     target_prior_fills = [f for f in existing_fills if f.lot_id == target_lot.lot_id]
     prior_dates = [d for d in (parse_date_str(f.date) for f in target_prior_fills) if d is not None]
+    sell_dates = [
+        d for d in (parse_date_str(f.date) for f in target_prior_fills if f.side == FillSide.SELL)
+        if d is not None
+    ]
     if not prior_dates:
         buy_dt_parsed = parse_date_str(target_lot.buy_date)
         if buy_dt_parsed is not None:
             prior_dates.append(buy_dt_parsed)
-    if prior_dates and effective_buy_dt is not None:
-        latest_prior_dt = max(prior_dates)
-        if effective_buy_dt < latest_prior_dt:
-            raise ValueError(
-                f"추가 매수일({effective_buy_date})은 대상 보유 건의 마지막 체결일({latest_prior_dt.strftime('%Y-%m-%d')}) 이후여야 합니다."
-            )
+    if effective_buy_dt is not None:
+        if sell_dates:
+            latest_sell_dt = max(sell_dates)
+            if effective_buy_dt <= latest_sell_dt:
+                raise ValueError(
+                    f"추가 매수일({effective_buy_date})은 대상 보유 건의 마지막 매도일({latest_sell_dt.strftime('%Y-%m-%d')})보다 이후여야 합니다."
+                )
+        if prior_dates:
+            latest_prior_dt = max(prior_dates)
+            if effective_buy_dt < latest_prior_dt:
+                raise ValueError(
+                    f"추가 매수일({effective_buy_date})은 대상 보유 건의 마지막 체결일({latest_prior_dt.strftime('%Y-%m-%d')}) 이후여야 합니다."
+                )
 
     new_fills: List[Fill] = []
     # Backfill initial BUY Fill if target_lot has no Fills yet so apply_fills_to_lot never loses original qty
@@ -370,6 +384,10 @@ def merge_manual_lot_into_existing(
     )
     new_fills.extend([transfer_out_fill, transfer_in_fill])
 
+    def _replace_merge_tag(orig: str, tag: str) -> str:
+        base = (orig or "").split(" [병합:")[0].strip()
+        return f"{base} [병합: {tag}]".strip() if base else f"[병합: {tag}]"
+
     remainder_qty = manual_lot.qty - effective_qty
     updated_manual = Lot(
         lot_id=manual_lot.lot_id,
@@ -384,7 +402,7 @@ def merge_manual_lot_into_existing(
         params_snapshot=dict(manual_lot.params_snapshot),
         algo_state=dict(manual_lot.algo_state),
         entry_conditions=list(manual_lot.entry_conditions),
-        note=f"병합 이관: -{effective_qty}주 -> {target_lot.lot_id}",
+        note=_replace_merge_tag(manual_lot.note, f"-{effective_qty}주 -> {target_lot.lot_id}"),
     )
 
     # Always recalculate target_lot from append-only Fills (single source of truth)
@@ -408,7 +426,7 @@ def merge_manual_lot_into_existing(
         synced_target.algo_state = base_state
 
     if note:
-        synced_target.note = f"{note} (+{effective_qty}주 @ {unit_price:,.2f})"
+        synced_target.note = _replace_merge_tag(target_lot.note, f"{note} (+{effective_qty}주 @ {unit_price:,.2f})")
 
     cost_delta = (unit_price - float(manual_lot.avg_price)) * effective_qty
     audit = AuditRecord(

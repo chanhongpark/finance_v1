@@ -97,13 +97,29 @@ def reconcile_holdings(
 
         if diff > 0:
             # Untracked shares exist in KIS -> create manual lot so user can map algorithm.
-            # Reverse-calculate implied incremental buy price from KIS total cost minus existing OPEN lots.
+            # Reverse-calculate implied incremental buy price from KIS total cost minus existing OPEN lots,
+            # falling back to KIS avg if outside a sanity band (±50% of KIS avg).
             existing_cost = sum(
                 int(l.qty) * float(l.avg_price or 0.0)
                 for l in open_lots_by_key.get((market, symbol), [])
             )
-            implied_price = ((kis_qty * kis_avg) - existing_cost) / diff if (kis_avg > 0 and sheet_qty > 0) else 0.0
-            eff_price = round(implied_price, 4) if implied_price > 0 else (kis_avg if kis_avg > 0 else 1.0)
+            eff_price = kis_avg if kis_avg > 0 else 1.0
+            if kis_avg > 0 and sheet_qty > 0:
+                implied_price = ((kis_qty * kis_avg) - existing_cost) / diff
+                if 0.5 * kis_avg <= implied_price <= 1.5 * kis_avg:
+                    eff_price = round(implied_price, 4)
+                else:
+                    audits.append(
+                        AuditRecord(
+                            ts=utc_now_iso(),
+                            actor=actor,
+                            action="RECONCILE_IMPLIED_PRICE_OUTLIER",
+                            detail=(
+                                f"symbol={symbol}, market={market}, implied_price={implied_price:.4f} "
+                                f"outside ±50% of kis_avg={kis_avg:.4f}; fell back to kis_avg"
+                            ),
+                        )
+                    )
             lot, fill, audit = register_existing_holding(
                 symbol=symbol,
                 market=market,

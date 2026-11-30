@@ -11,8 +11,8 @@ Allows users to:
 """
 from __future__ import annotations
 
-from datetime import date, datetime
-from typing import Any, Callable, Dict, Optional
+from datetime import date, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import streamlit as st
 
@@ -37,6 +37,51 @@ from core.ledger.onboarding import (
     register_existing_holding,
 )
 from ui.auth import AppServices
+
+
+def validate_fresh_manual_lot(
+    sheet: Any,
+    manual_lot_id: str,
+    required_qty: int,
+) -> Tuple[Optional[Lot], List[Lot], List[Fill], Optional[str]]:
+    """
+    Reload fresh Lots & Fills right before any mutation on a manual lot (merge, assign/split, delete):
+    - Blocks if local pending_writes queue is non-empty (prevents double-mutation on quota retry).
+    - Verifies the lot is still OPEN with qty >= required_qty.
+    - Verifies fill-ledger remaining_qty matches sheet qty when fills exist (catches partial write failures).
+    Returns `(fresh_manual_lot, fresh_lots, existing_fills, error_message)`.
+    """
+    if sheet.has_pending_writes():
+        return (
+            None,
+            [],
+            [],
+            "미반영 로컬 대기열이 있어 작업을 실행할 수 없습니다. 상단 [지금 대기열 동기화] 후 다시 시도해 주세요.",
+        )
+
+    fresh_lots = sheet.load_lots(use_cache=False)
+    existing_fills = sheet.load_fills(use_cache=False)
+    fresh_manual = next((l for l in fresh_lots if l.lot_id == manual_lot_id), None)
+    if fresh_manual is None or fresh_manual.status != LotStatus.OPEN or fresh_manual.qty < required_qty:
+        return (
+            None,
+            fresh_lots,
+            existing_fills,
+            "미할당 보유 건이 이미 처리되었거나 잔량이 부족합니다. 화면을 새로고침해 확인해 주세요.",
+        )
+
+    manual_fills = [f for f in existing_fills if f.lot_id == fresh_manual.lot_id]
+    if manual_fills:
+        m_metrics = recalculate_lot_from_fills(fresh_manual, manual_fills)
+        if m_metrics.remaining_qty != int(fresh_manual.qty):
+            return (
+                None,
+                fresh_lots,
+                existing_fills,
+                "미할당 건의 체결 장부와 시트 잔량이 불일치합니다(이전 저장이 중간 실패했을 수 있음). 대사 후 다시 시도해 주세요.",
+            )
+
+    return fresh_manual, fresh_lots, existing_fills, None
 
 
 @st.dialog("기존 보유 종목 등록 / 알고리즘 연결")
@@ -112,11 +157,18 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
                     target_fills_preview = [f for f in all_fills_preview if f.lot_id == merge_target_lot.lot_id]
 
     has_pending = services.sheet.has_pending_writes()
-    if merge_target_lot is not None and has_pending:
-        st.warning(
-            "⚠️ 미반영 로컬 대기열(pending_writes)이 남아 있어 중복 병합 방지를 위해 병합 저장이 일시 차단됩니다. "
-            "먼저 동기화를 완료한 뒤 다시 시도해 주세요."
+    if is_mapping and has_pending:
+        pw_col1, pw_col2 = st.columns([3, 1])
+        pw_col1.warning(
+            "⚠️ 미반영 로컬 대기열(pending_writes)이 남아 있어 중복 반영 방지를 위해 변경 저장이 일시 차단됩니다."
         )
+        if pw_col2.button("🔄 지금 동기화", use_container_width=True, key=f"flush_pw_{dialog_key}"):
+            flushed = services.sheet.flush_pending_writes()
+            if services.sheet.has_pending_writes():
+                st.toast(f"⚠️ {flushed}건 반영되었으나 남은 대기열이 있습니다. 잠시 후 다시 시도해 주세요.")
+            else:
+                st.toast(f"✅ 로컬 대기열({flushed}건) 동기화가 완료되었습니다.")
+            st.rerun()
 
     c1, c2, c3 = st.columns(3)
     default_date = date.today()
@@ -128,12 +180,22 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
     min_merge_date: Optional[date] = None
     if merge_target_lot is not None:
         prior_dates = [d for d in (parse_date_str(f.date) for f in target_fills_preview) if d is not None]
+        sell_dates = [
+            d for d in (parse_date_str(f.date) for f in target_fills_preview if f.side == FillSide.SELL)
+            if d is not None
+        ]
         if not prior_dates:
             t_buy_dt = parse_date_str(merge_target_lot.buy_date)
             if t_buy_dt is not None:
                 prior_dates.append(t_buy_dt)
+        candidates = []
         if prior_dates:
-            min_merge_date = max(prior_dates)
+            candidates.append(max(prior_dates))
+        if sell_dates:
+            # Same-day BUY sorts before SELL in calculator; require strictly after latest SELL date
+            candidates.append(max(sell_dates) + timedelta(days=1))
+        if candidates:
+            min_merge_date = max(candidates)
             if default_date < min_merge_date:
                 default_date = min_merge_date
 
@@ -221,10 +283,14 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         )
         algo_state = build_fujimoto_initial_state(entry_stage=entry_stage, exit_stage=exit_stage, base_entry_price=state_avg_price)
         if merge_target_lot is not None:
-            algo_state_builder = lambda _q, final_avg, _base: {
+            algo_state_builder = lambda _q, final_avg, base: {
                 "entry_stage": int(entry_stage),
                 "exit_stage": int(exit_stage),
-                "base_entry_price": round(float(final_avg), 4),
+                "base_entry_price": (
+                    float(base["base_entry_price"])
+                    if float(base.get("base_entry_price", 0.0) or 0.0) > 0
+                    else round(float(final_avg), 4)
+                ),
             }
 
     elif selected_algo_id == "us_infinite_buying":
@@ -250,19 +316,27 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
             )
             default_t = float(auto_state["current_round"])
 
+        max_t = float(division_cnt * 2)
+        clamped_default_t = min(default_t, max_t)
         t_key = f"lot_t_{dialog_key}_{selected_algo_id}_{merge_target_lot.lot_id if merge_target_lot else 'sep'}"
-        if t_key not in st.session_state:
-            st.session_state[t_key] = default_t
+        sug_key = f"{t_key}_sug"
+        cur_t = st.session_state.get(t_key)
+        if cur_t is None or cur_t == st.session_state.get(sug_key):
+            st.session_state[t_key] = clamped_default_t
+        elif float(cur_t) > max_t:
+            st.session_state[t_key] = max_t
+        st.session_state[sug_key] = clamped_default_t
+
         override_t = st.number_input(
             "현재 진행 회차 (T값 — 자동 계산됨, 필요 시 조정)",
             min_value=0.0,
-            max_value=float(division_cnt * 2),
+            max_value=max_t,
             step=0.5,
             key=t_key,
             help=(
-                f"기존 T값 + 추가 투입분 기준 제안값: {default_t:.2f}"
+                f"기존 T값 + 추가 투입분 기준 제안값: {clamped_default_t:.2f}"
                 if merge_target_lot is not None
-                else f"투입금 기준 제안값: {default_t:.2f}"
+                else f"투입금 기준 제안값: {clamped_default_t:.2f}"
             ),
         )
         algo_state = build_infinite_buying_initial_state(
@@ -285,7 +359,7 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         value="외부 추가매수 기존 Lot 병합" if merge_target_lot is not None else "기존 보유 종목 이관",
     )
 
-    save_disabled = merge_target_lot is not None and has_pending
+    save_disabled = is_mapping and has_pending
     if st.button("저장하기", type="primary", use_container_width=True, disabled=save_disabled):
         if not symbol_val:
             st.error("종목코드를 입력해 주세요.")
@@ -295,31 +369,16 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         algo_ver = algo_obj.version if algo_obj else "0.0.0"
 
         if is_mapping and manual_lot is not None and merge_target_lot is not None:
-            if services.sheet.has_pending_writes():
-                st.error("미반영 로컬 대기열이 있어 병합을 실행할 수 없습니다. 먼저 동기화를 완료해 주세요.")
+            fresh_manual, fresh_lots, existing_fills, err_msg = validate_fresh_manual_lot(
+                services.sheet, manual_lot.lot_id, qty_val
+            )
+            if err_msg or fresh_manual is None:
+                st.error(err_msg or "미할당 보유 건을 확인할 수 없습니다.")
                 return
 
-            fresh_lots = services.sheet.load_lots(use_cache=False)
-            fresh_manual = next((l for l in fresh_lots if l.lot_id == manual_lot.lot_id), None)
             fresh_target = next((l for l in fresh_lots if l.lot_id == merge_target_lot.lot_id), None)
-            if fresh_manual is None or fresh_manual.status != LotStatus.OPEN or fresh_manual.qty < qty_val:
-                st.error("미할당 보유 건이 이미 처리되었거나 잔량이 부족합니다. 화면을 새로고침해 확인해 주세요.")
-                return
             if fresh_target is None or fresh_target.status != LotStatus.OPEN or fresh_target.qty <= 0:
                 st.error("병합 대상 보유 건이 더 이상 보유 중(OPEN) 상태가 아닙니다. 화면을 새로고침해 확인해 주세요.")
-                return
-
-            existing_fills = services.sheet.load_fills(use_cache=False)
-            merge_order_tag = f"MERGE_FROM_{fresh_manual.lot_id}"
-            already_merged = any(
-                f.lot_id == fresh_target.lot_id and f.order_no == merge_order_tag
-                for f in existing_fills
-            )
-            if already_merged and fresh_manual.qty == qty_val:
-                st.warning(
-                    f"⚠️ `{fresh_manual.lot_id}`에서 `{fresh_target.lot_id}`로의 병합 체결 기록({merge_order_tag})이 "
-                    "이미 존재합니다. 중복 병합을 방지하기 위해 중단했습니다."
-                )
                 return
 
             try:
@@ -350,9 +409,15 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
             st.rerun()
 
         elif is_mapping and manual_lot is not None:
+            fresh_manual, _, _, err_msg = validate_fresh_manual_lot(
+                services.sheet, manual_lot.lot_id, qty_val
+            )
+            if err_msg or fresh_manual is None:
+                st.error(err_msg or "미할당 보유 건을 확인할 수 없습니다.")
+                return
             try:
                 updated_lots, new_fills, audit = assign_algorithm_to_manual_lot(
-                    manual_lot=manual_lot,
+                    manual_lot=fresh_manual,
                     target_algo_id=selected_algo_id,
                     target_algo_version=algo_ver,
                     assign_qty=qty_val,
@@ -407,31 +472,38 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         if st.button(
             "🗑️ 이 미할당(manual) 보유 건 삭제(중복 정리)",
             use_container_width=True,
+            disabled=has_pending,
             help="중복 생성된 미할당 보유 건을 원장에서 청산(CLOSED, 잔량 0주) 처리합니다. 실제 계좌 주문은 발생하지 않습니다.",
         ):
+            fresh_manual, _, _, err_msg = validate_fresh_manual_lot(
+                services.sheet, manual_lot.lot_id, 1
+            )
+            if err_msg or fresh_manual is None:
+                st.error(err_msg or "미할당 보유 건을 확인할 수 없습니다.")
+                return
             today_str = date.today().strftime("%Y-%m-%d")
             closed_lot = Lot(
-                lot_id=manual_lot.lot_id,
-                symbol=manual_lot.symbol,
-                market=manual_lot.market,
-                algo_id=manual_lot.algo_id,
-                algo_version=manual_lot.algo_version,
-                buy_date=manual_lot.buy_date,
+                lot_id=fresh_manual.lot_id,
+                symbol=fresh_manual.symbol,
+                market=fresh_manual.market,
+                algo_id=fresh_manual.algo_id,
+                algo_version=fresh_manual.algo_version,
+                buy_date=fresh_manual.buy_date,
                 qty=0,
-                avg_price=manual_lot.avg_price,
+                avg_price=fresh_manual.avg_price,
                 status=LotStatus.CLOSED,
-                params_snapshot=dict(manual_lot.params_snapshot),
-                algo_state=dict(manual_lot.algo_state),
-                entry_conditions=list(manual_lot.entry_conditions),
-                note=f"{manual_lot.note} (사용자 수동 중복 정리)".strip(),
+                params_snapshot=dict(fresh_manual.params_snapshot),
+                algo_state=dict(fresh_manual.algo_state),
+                entry_conditions=list(fresh_manual.entry_conditions),
+                note=f"{fresh_manual.note} (사용자 수동 중복 정리)".strip(),
             )
             adj_fill = Fill(
                 fill_id=generate_id("fill"),
-                lot_id=manual_lot.lot_id,
+                lot_id=fresh_manual.lot_id,
                 side=FillSide.SELL,
-                date=max(today_str, manual_lot.buy_date or ""),
-                qty=int(manual_lot.qty),
-                price=float(manual_lot.avg_price),
+                date=max(today_str, fresh_manual.buy_date or ""),
+                qty=int(fresh_manual.qty),
+                price=float(fresh_manual.avg_price),
                 fee=0.0,
                 tax=0.0,
                 order_no="MANUAL_LOT_REMOVE",
@@ -441,10 +513,13 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
                 ts=utc_now_iso(),
                 actor=services.ctx.user_id,
                 action="CLOSE_DUPLICATE_MANUAL_LOT",
-                detail=f"lot_id={manual_lot.lot_id}, symbol={manual_lot.symbol}, qty={manual_lot.qty}",
+                detail=f"lot_id={fresh_manual.lot_id}, symbol={fresh_manual.symbol}, qty={fresh_manual.qty}",
             )
             fills_written = services.sheet.append_fills([adj_fill])
-            services.sheet.upsert_lots([closed_lot], queue_only=not fills_written)
+            lots_written = services.sheet.upsert_lots([closed_lot], queue_only=not fills_written)
             services.sheet.append_audit(audit)
-            st.toast(f"🗑️ 미할당 보유 건(`{manual_lot.lot_id}`)을 정리했습니다.")
+            if fills_written and lots_written:
+                st.toast(f"🗑️ 미할당 보유 건(`{fresh_manual.lot_id}`)을 정리했습니다.")
+            else:
+                st.toast("⚠️ 시트 쓰기 지연으로 로컬 대기열에 저장되었습니다. 동기화 대기 중입니다.")
             st.rerun()
