@@ -31,9 +31,11 @@ KR_ORD_DVSN: Dict[str, str] = {
     "최유리지정가": "03",
     "최우선지정가": "04",
     "장후시간외종가": "06",
-    "시간외단일가": "07",
+    "애프터마켓지정가": "41",
+    "애프터마켓최유리지정가": "44",
+    "애프터마켓최우선지정가": "47",
 }
-KR_PRICED_ORD_DVSN = {"00", "02", "07"}
+KR_PRICED_ORD_DVSN = {"00", "02", "41"}
 
 # KIS overseas (US) ORD_DVSN codes keyed by (side, PriceType value).
 US_ORD_DVSN: Dict[tuple, str] = {

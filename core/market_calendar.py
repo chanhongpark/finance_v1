@@ -122,8 +122,8 @@ def kr_after_hours_phase(dt: Optional[datetime] = None) -> Optional[str]:
     """
     Return the active KR after-hours trading phase on a KRX trading day:
     - 'AFTER_CLOSE': 15:40 <= t < 16:00 KST (장후 시간외 종가 접수/체결)
-    - 'SINGLE_PRICE': 16:00 <= t <= 18:00 KST (시간외 단일가)
-    - None: regular session (09:00~15:30), 15:30~15:40 gap, pre-market, after 18:00, or holiday.
+    - 'AFTER_MARKET': 16:00 <= t <= 20:00 KST (KRX 애프터마켓, 기존 시간외단일가 폐지 대체)
+    - None: regular session (09:00~15:30), 15:30~15:40 gap, pre-market, after 20:00, or holiday.
     """
     kst_dt = market_now("KR", dt)
     if is_kr_market_holiday(kst_dt.date()):
@@ -131,8 +131,8 @@ def kr_after_hours_phase(dt: Optional[datetime] = None) -> Optional[str]:
     t = kst_dt.time()
     if time(15, 40) <= t < time(16, 0):
         return "AFTER_CLOSE"
-    if time(16, 0) <= t <= time(18, 0):
-        return "SINGLE_PRICE"
+    if time(16, 0) <= t <= time(20, 0):
+        return "AFTER_MARKET"
     return None
 
 

@@ -192,38 +192,40 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
     from core.kis.client import KISClient
     from core.market_calendar import KST, kr_after_hours_phase
 
-    # 1. Exact boundary phase detection
+    # 1. Exact boundary phase detection (KRX after-close 15:40~16:00, KRX after-market 16:00~20:00)
     assert kr_after_hours_phase(datetime(2026, 11, 30, 10, 0, tzinfo=KST)) is None
     assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 30, 0, tzinfo=KST)) is None
     assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 39, 59, tzinfo=KST)) is None
     assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 40, 0, tzinfo=KST)) == "AFTER_CLOSE"
     assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 59, 59, tzinfo=KST)) == "AFTER_CLOSE"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 16, 0, 0, tzinfo=KST)) == "SINGLE_PRICE"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 18, 0, 0, tzinfo=KST)) == "SINGLE_PRICE"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 18, 0, 1, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 16, 0, 0, tzinfo=KST)) == "AFTER_MARKET"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 20, 0, 0, tzinfo=KST)) == "AFTER_MARKET"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 20, 0, 1, tzinfo=KST)) is None
     assert kr_after_hours_phase(datetime(2026, 11, 28, 15, 50, tzinfo=KST)) is None  # Saturday
 
     # 2. Only phase-valid order types are offered (hidden during regular hours, exclusive per after-hours phase)
     reg = get_supported_price_types("KR", "BUY", kr_after_hours=None)
     assert PriceType.AFTER_HOURS_CLOSE not in reg
-    assert PriceType.AFTER_HOURS_SINGLE not in reg
+    assert PriceType.AFTER_MARKET_LIMIT not in reg
 
     ac = get_supported_price_types("KR", "SELL", kr_after_hours="AFTER_CLOSE")
     assert ac == [PriceType.AFTER_HOURS_CLOSE]
     assert PriceType.AFTER_HOURS_CLOSE.requires_price is False
-    assert PriceType.AFTER_HOURS_SINGLE.requires_price is True
 
-    sp = get_supported_price_types("KR", "BUY", kr_after_hours="SINGLE_PRICE")
-    assert sp == [PriceType.AFTER_HOURS_SINGLE]
+    am = get_supported_price_types("KR", "BUY", kr_after_hours="AFTER_MARKET")
+    assert am == [PriceType.AFTER_MARKET_LIMIT, PriceType.AFTER_MARKET_BEST, PriceType.AFTER_MARKET_PRIORITY]
+    assert PriceType.AFTER_MARKET_LIMIT.requires_price is True
+    assert PriceType.AFTER_MARKET_BEST.requires_price is False
+    assert PriceType.AFTER_MARKET_PRIORITY.requires_price is False
 
     # 2b. Boundary-crossing validation blocks mismatched order types instead of silently swapping
     assert validate_price_type_for_phase("KR", "BUY", PriceType.LIMIT, kr_after_hours="AFTER_CLOSE") is not None
-    assert validate_price_type_for_phase("KR", "SELL", PriceType.AFTER_HOURS_CLOSE, kr_after_hours="SINGLE_PRICE") is not None
-    assert validate_price_type_for_phase("KR", "BUY", PriceType.AFTER_HOURS_SINGLE, kr_after_hours=None) is not None
+    assert validate_price_type_for_phase("KR", "SELL", PriceType.AFTER_HOURS_CLOSE, kr_after_hours="AFTER_MARKET") is not None
+    assert validate_price_type_for_phase("KR", "BUY", PriceType.AFTER_MARKET_LIMIT, kr_after_hours=None) is not None
     assert validate_price_type_for_phase("KR", "SELL", PriceType.AFTER_HOURS_CLOSE, kr_after_hours="AFTER_CLOSE") is None
-    assert validate_price_type_for_phase("KR", "BUY", PriceType.AFTER_HOURS_SINGLE, kr_after_hours="SINGLE_PRICE") is None
+    assert validate_price_type_for_phase("KR", "BUY", PriceType.AFTER_MARKET_LIMIT, kr_after_hours="AFTER_MARKET") is None
 
-    # 3. KISClient sends ORD_DVSN 06 (ORD_UNPR="0") and 07 (priced)
+    # 3. KISClient sends ORD_DVSN 06 (ORD_UNPR="0"), 41 (priced), and 44 (ORD_UNPR="0")
     ctx = UserContext(
         "u_ah",
         UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
@@ -253,7 +255,12 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
     assert sent_bodies[-1]["ORD_DVSN"] == "06"
     assert sent_bodies[-1]["ORD_UNPR"] == "0"
 
-    res2 = client.place_order("005930", "BUY", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_HOURS_SINGLE.value)
+    res2 = client.place_order("005930", "BUY", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_MARKET_LIMIT.value)
     assert res2["success"] is True
-    assert sent_bodies[-1]["ORD_DVSN"] == "07"
+    assert sent_bodies[-1]["ORD_DVSN"] == "41"
     assert sent_bodies[-1]["ORD_UNPR"] == "71000"
+
+    res3 = client.place_order("005930", "SELL", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_MARKET_BEST.value)
+    assert res3["success"] is True
+    assert sent_bodies[-1]["ORD_DVSN"] == "44"
+    assert sent_bodies[-1]["ORD_UNPR"] == "0"

@@ -8,7 +8,14 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
-from core.algorithms.base import Market, PriceType, Signal, SignalAction, validate_price_type_for_phase
+from core.algorithms.base import (
+    KR_AFTER_HOURS_PRICE_TYPES,
+    Market,
+    PriceType,
+    Signal,
+    SignalAction,
+    validate_price_type_for_phase,
+)
 from core.context import ExecutionMode, UserContext
 from core.kis.client import MockKISClient
 from core.ledger.calculator import allocate_sell_across_lots, apply_fills_to_lot
@@ -206,7 +213,7 @@ class OrderService:
         if (
             not isinstance(self.kis, MockKISClient)
             and signal.market == Market.KR
-            and signal.price_type in {PriceType.AFTER_HOURS_CLOSE, PriceType.AFTER_HOURS_SINGLE}
+            and signal.price_type in KR_AFTER_HOURS_PRICE_TYPES
         ):
             phase_err = validate_price_type_for_phase(
                 signal.market.value,
