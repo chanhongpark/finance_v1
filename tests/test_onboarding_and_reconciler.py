@@ -487,6 +487,29 @@ def test_partial_then_remaining_merge_passes_ui_guard_and_same_day_sell_and_outl
     _, _, _, err_assigned = validate_fresh_manual_lot(sheet, assigned_lot.lot_id, 1)
     assert err_assigned is not None and "이미 알고리즘" in err_assigned
 
+    # 4c. Same-day MERGE first, then same-day full SELL -> remaining 0, CLOSED, realized PnL = +125.0
+    t_morning, t_morning_fill, _ = register_existing_holding(
+        symbol="SOXL", market="US", qty=10, avg_price=50.0, algo_id="us_infinite_buying", algo_version="2.2.0", buy_date="2026-11-01"
+    )
+    m_morning, m_morning_fill, _ = register_existing_holding(
+        symbol="SOXL", market="US", qty=5, avg_price=40.0, algo_id="manual", algo_version="0.0.0", buy_date=today_str
+    )
+    fills_m = [t_morning_fill, m_morning_fill]
+    upd_m, nf_m, _ = merge_manual_lot_into_existing(
+        m_morning, t_morning, fills_m, merge_qty=5, merge_price=40.0, buy_date=today_str
+    )
+    fills_m.extend(nf_m)
+    merged_t = upd_m[1]
+    assert merged_t.qty == 15
+
+    # Full sell of 15 shares @ $55.0 on the exact same day (recorded after merge)
+    full_sell_fill = Fill(generate_id("fill"), merged_t.lot_id, FillSide.SELL, today_str, 15, 55.0, 0.0, 0.0, "S_FULL_TODAY")
+    fills_m.append(full_sell_fill)
+    final_m = recalculate_lot_from_fills(merged_t, fills_m)
+    assert final_m.remaining_qty == 0
+    assert final_m.status == LotStatus.CLOSED
+    assert round(final_m.realized_pnl, 4) == 125.0  # 15*55 - (10*50 + 5*40) = 825 - 700 = +125
+
     # 5. Reconciler implied price outlier (> ±50% of kis_avg) falls back to kis_avg with audit log
     skewed_lot, _, _ = register_existing_holding(
         symbol="NVDA", market="US", qty=100, avg_price=100.0, algo_id="us_monthly_trend", algo_version="1.0.0"

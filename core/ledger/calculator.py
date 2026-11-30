@@ -30,15 +30,16 @@ def recalculate_lot_from_fills(
     Compute remaining qty, weighted average buy price, realized PnL,
     holding days, and OPEN/CLOSED status purely from append-only Fills (R2.2).
     """
-    def _intraday_rank(f: Fill) -> int:
-        if f.side == FillSide.SELL:
-            return 1
-        return 2 if str(f.order_no or "").startswith("MERGE_FROM_") else 0
+    indexed = [(i, f) for i, f in enumerate(fills) if f.lot_id == lot.lot_id]
 
-    lot_fills = sorted(
-        [f for f in fills if f.lot_id == lot.lot_id],
-        key=lambda f: (_parse_date(f.date) or date.max, _intraday_rank(f), f.fill_id),
-    )
+    def _sort_key(item: Tuple[int, Fill]):
+        idx, f = item
+        is_merge_buy = f.side == FillSide.BUY and str(f.order_no or "").startswith("MERGE_FROM_")
+        # Normal BUYs run first on the same day (group 0); SELLs and MERGE_FROM_* BUYs preserve append-only order (group 1)
+        group = 1 if (f.side == FillSide.SELL or is_merge_buy) else 0
+        return (_parse_date(f.date) or date.max, group, idx if group == 1 else 0, f.fill_id)
+
+    lot_fills = [f for _, f in sorted(indexed, key=_sort_key)]
 
     running_qty = 0
     running_cost = 0.0
