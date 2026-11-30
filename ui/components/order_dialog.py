@@ -21,17 +21,18 @@ from plotly.subplots import make_subplots
 from core.algorithms import default_registry
 from core.algorithms.base import (
     PRICE_TYPE_HELP,
-    SUPPORTED_PRICE_TYPES,
     Condition,
     Market,
     PriceType,
     Signal,
     SignalAction,
+    get_supported_price_types,
 )
 from core.execution.order_service import OrderService
 from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.kis.client import MockKISClient
 from core.ledger.models import Lot, LotMetrics
+from core.market_calendar import kr_after_hours_phase
 from ui.auth import AppServices
 
 CHART_LOOKBACK_DAYS = 200
@@ -468,10 +469,16 @@ def open_order_confirmation_dialog(
     st.caption(f"담당 알고리즘 `{signal.algo_id}` (v{signal.algo_version}) · 판단 사유: {signal.reason_text}")
 
     # --- Order type & price ---
-    supported = SUPPORTED_PRICE_TYPES[(market, action.value)]
-    default_type = signal.price_type if signal.price_type in supported else supported[0]
+    after_hours_phase = kr_after_hours_phase() if is_kr else None
+    supported = get_supported_price_types(market, action.value, kr_after_hours=after_hours_phase)
+    if after_hours_phase is not None:
+        # After KR regular close, default to the active after-hours order type (index 0)
+        default_type = supported[0]
+        st.caption("🕒 현재 국내 장마감 이후 시간외 매매 시간입니다 (15:40~16:00 장후시간외종가 · 16:00~18:00 시간외단일가).")
+    else:
+        default_type = signal.price_type if signal.price_type in supported else supported[0]
     base_price = float(signal.price or 0.0)
-    ptype_key = f"ptype_{k}_{action.value}"
+    ptype_key = f"ptype_{k}_{action.value}_{after_hours_phase or 'reg'}"
     price_key = f"price_{k}"
     qty_key = f"qty_{k}_{action.value}"
     amt_key = f"amt_{k}_{action.value}"
@@ -521,6 +528,8 @@ def open_order_confirmation_dialog(
         sent_price = base_price
         c_price.metric("참고 가격 (체결가는 시장 결정)", price_fmt.format(base_price))
     st.caption(PRICE_TYPE_HELP[price_type])
+    if services.ctx.is_mock and price_type in {PriceType.AFTER_HOURS_CLOSE, PriceType.AFTER_HOURS_SINGLE}:
+        st.caption("ℹ️ KIS 모의투자 계좌에서는 시간외 주문이 제한될 수 있습니다(실전 계좌 지원).")
 
     # --- Quantity / amount ---
     ref_price = sent_price if sent_price > 0 else base_price

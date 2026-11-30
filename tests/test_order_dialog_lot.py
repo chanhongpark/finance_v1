@@ -184,3 +184,68 @@ def test_dashboard_lot_order_executes_partial_sell_and_additional_buy():
     updated_lot2 = next(l for l in sheet.load_lots(use_cache=False) if l.lot_id == "lot_dash_1")
     assert updated_lot2.qty == 8
     assert updated_lot2.lot_id == "lot_dash_1"
+
+
+def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch):
+    from datetime import datetime
+    from core.algorithms.base import get_supported_price_types
+    from core.kis.client import KISClient
+    from core.market_calendar import KST, kr_after_hours_phase
+
+    # 1. Phase detection
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 10, 0, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 30, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 50, tzinfo=KST)) == "AFTER_CLOSE"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 16, 10, tzinfo=KST)) == "SINGLE_PRICE"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 18, 30, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 28, 15, 50, tzinfo=KST)) is None  # Saturday
+
+    # 2. Hidden during regular hours, shown & prioritized after close
+    reg = get_supported_price_types("KR", "BUY", kr_after_hours=None)
+    assert PriceType.AFTER_HOURS_CLOSE not in reg
+    assert PriceType.AFTER_HOURS_SINGLE not in reg
+
+    ac = get_supported_price_types("KR", "SELL", kr_after_hours="AFTER_CLOSE")
+    assert ac[0] == PriceType.AFTER_HOURS_CLOSE
+    assert ac[1] == PriceType.AFTER_HOURS_SINGLE
+    assert PriceType.AFTER_HOURS_CLOSE.requires_price is False
+    assert PriceType.AFTER_HOURS_SINGLE.requires_price is True
+
+    sp = get_supported_price_types("KR", "BUY", kr_after_hours="SINGLE_PRICE")
+    assert sp[0] == PriceType.AFTER_HOURS_SINGLE
+    assert sp[1] == PriceType.AFTER_HOURS_CLOSE
+
+    # 3. KISClient sends ORD_DVSN 06 (ORD_UNPR="0") and 07 (priced)
+    ctx = UserContext(
+        "u_ah",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_ah",
+        base_data_dir=tmp_path / "data",
+    )
+    client = KISClient(ctx, calls_per_second=100.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+
+    sent_bodies: list[dict] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"rt_cd": "0", "output": {"ODNO": "99999"}, "msg1": "OK"}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent_bodies.append(dict(json))
+        return FakeResp()
+
+    monkeypatch.setattr("core.kis.client.requests.post", fake_post)
+
+    res1 = client.place_order("005930", "SELL", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_HOURS_CLOSE.value)
+    assert res1["success"] is True
+    assert sent_bodies[-1]["ORD_DVSN"] == "06"
+    assert sent_bodies[-1]["ORD_UNPR"] == "0"
+
+    res2 = client.place_order("005930", "BUY", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_HOURS_SINGLE.value)
+    assert res2["success"] is True
+    assert sent_bodies[-1]["ORD_DVSN"] == "07"
+    assert sent_bodies[-1]["ORD_UNPR"] == "71000"

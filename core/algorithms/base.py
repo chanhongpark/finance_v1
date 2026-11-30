@@ -27,10 +27,13 @@ class PriceType(str, Enum):
     LIMIT = "지정가"
     MARKET = "시장가"
     LOC = "LOC"
-    # KR-only order types
+    # KR-only regular order types
     CONDITIONAL_LIMIT = "조건부지정가"
     BEST_LIMIT = "최유리지정가"
     PRIORITY_LIMIT = "최우선지정가"
+    # KR-only after-hours order types (shown only after 15:30 KST regular close)
+    AFTER_HOURS_CLOSE = "장후시간외종가"
+    AFTER_HOURS_SINGLE = "시간외단일가"
     # US-only order types
     LOO = "LOO"
     MOO = "MOO"
@@ -39,11 +42,17 @@ class PriceType(str, Enum):
     @property
     def requires_price(self) -> bool:
         """Whether the user-specified unit price is sent to the broker (False => price is broker-determined)."""
-        return self in {PriceType.LIMIT, PriceType.LOC, PriceType.CONDITIONAL_LIMIT, PriceType.LOO}
+        return self in {
+            PriceType.LIMIT,
+            PriceType.LOC,
+            PriceType.CONDITIONAL_LIMIT,
+            PriceType.LOO,
+            PriceType.AFTER_HOURS_SINGLE,
+        }
 
 
-# Order types supported per (market, side) by KIS Open API.
-# KR: ORD_DVSN 00/01/02/03/04, US: ORD_DVSN 00/32/34 (BUY), 00/31/32/33/34 (SELL).
+# Order types supported per (market, side) by KIS Open API during regular sessions.
+# KR: ORD_DVSN 00/01/02/03/04 (+ 06/07 after close), US: ORD_DVSN 00/32/34 (BUY), 00/31/32/33/34 (SELL).
 SUPPORTED_PRICE_TYPES: Dict[tuple, List[PriceType]] = {
     ("KR", "BUY"): [PriceType.LIMIT, PriceType.MARKET, PriceType.CONDITIONAL_LIMIT, PriceType.BEST_LIMIT, PriceType.PRIORITY_LIMIT],
     ("KR", "SELL"): [PriceType.LIMIT, PriceType.MARKET, PriceType.CONDITIONAL_LIMIT, PriceType.BEST_LIMIT, PriceType.PRIORITY_LIMIT],
@@ -58,10 +67,33 @@ PRICE_TYPE_HELP: Dict[PriceType, str] = {
     PriceType.CONDITIONAL_LIMIT: "장중 지정가로 주문, 미체결 시 장 마감 동시호가에 시장가로 전환",
     PriceType.BEST_LIMIT: "주문 시점 상대 호가의 최우선 가격으로 지정가 주문",
     PriceType.PRIORITY_LIMIT: "주문 시점 자기 방향 호가의 최우선 가격으로 지정가 주문",
+    PriceType.AFTER_HOURS_CLOSE: "장후 시간외 종가 (15:40~16:00): 당일 종가로 체결 (가격 자동 지정)",
+    PriceType.AFTER_HOURS_SINGLE: "시간외 단일가 (16:00~18:00): 10분 단위 단일가 체결 (당일 종가 ±10% 이내 지정가)",
     PriceType.LOO: "Limit-On-Open: 시가가 지정가 조건을 충족하면 시가로 체결",
     PriceType.MOO: "Market-On-Open: 장 시작 시가로 체결 (매도 전용)",
     PriceType.MOC: "Market-On-Close: 장 마감 종가로 체결 (매도 전용)",
 }
+
+
+def get_supported_price_types(
+    market: str,
+    side: str,
+    *,
+    kr_after_hours: Optional[str] = None,
+) -> List[PriceType]:
+    """
+    Return selectable PriceTypes for (market, side).
+    For KR, after-hours types (장후시간외종가 / 시간외단일가) are hidden during regular hours
+    and prepended only when `kr_after_hours` is 'AFTER_CLOSE' or 'SINGLE_PRICE'.
+    """
+    mkt = market.upper()
+    base = list(SUPPORTED_PRICE_TYPES[(mkt, side.upper())])
+    if mkt == "KR":
+        if kr_after_hours == "AFTER_CLOSE":
+            return [PriceType.AFTER_HOURS_CLOSE, PriceType.AFTER_HOURS_SINGLE] + base
+        if kr_after_hours == "SINGLE_PRICE":
+            return [PriceType.AFTER_HOURS_SINGLE, PriceType.AFTER_HOURS_CLOSE] + base
+    return base
 
 
 @dataclass(frozen=True)
