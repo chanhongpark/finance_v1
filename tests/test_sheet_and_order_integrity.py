@@ -694,12 +694,13 @@ def test_sell_resettlement_does_not_double_sell_second_lot(tmp_path: Path) -> No
     assert svc.execute_signal(b1, user_confirmed=True).executed
     assert svc.execute_signal(b2, user_confirmed=True).executed
 
+    today_str = date.today().strftime("%Y-%m-%d")
     sell_sig = Signal(SignalAction.SELL, "kr_monthly_trend", "1.0.0", "005930", Market.KR, PriceType.LIMIT, 75_000, qty=5)
-    out1 = svc._apply_confirmed_fill(sell_sig, "S1", 5, 75_000, None, True, "2026-11-27", True, None, 5)
+    out1 = svc._apply_confirmed_fill(sell_sig, "S1", 5, 75_000, None, True, today_str, True, None, 5)
     assert out1.executed
 
     # Simulate PendingOrders status lost -> re-apply same SELL order S1
-    out2 = svc._apply_confirmed_fill(sell_sig, "S1", 5, 75_000, None, True, "2026-11-27", True, None, 5)
+    out2 = svc._apply_confirmed_fill(sell_sig, "S1", 5, 75_000, None, True, today_str, True, None, 5)
     assert out2.executed
     assert out2.decision == "EXECUTED"
 

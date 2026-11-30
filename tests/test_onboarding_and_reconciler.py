@@ -159,3 +159,80 @@ def test_reconcile_auto_closes_duplicate_manual_lots_and_dedups_load_lots(tmp_pa
     # Re-running reconciliation now matches 100%!
     report2 = run_daily_reconciliation(ctx, sheet, kis, markets=("KR",))
     assert report2.is_matched
+
+
+def test_merge_manual_lot_into_existing_us_infinite_lot_full_and_partial() -> None:
+    from core.ledger.models import LotStatus
+    from core.ledger.onboarding import merge_manual_lot_into_existing
+
+    # Existing US Infinite Buying lot: 10 shares of TQQQ @ $50.00 ($500 out of $10,000 / 40 -> T=2.0)
+    init_state = build_infinite_buying_initial_state(qty=10, avg_price=50.0, total_budget_usd=10_000.0, division_count=40)
+    target_lot, target_fill, _ = register_existing_holding(
+        symbol="TQQQ",
+        market="US",
+        qty=10,
+        avg_price=50.0,
+        algo_id="us_infinite_buying",
+        algo_version="2.2.0",
+        buy_date="2026-11-01",
+        algo_state=init_state,
+    )
+
+    # External buy of +5 shares creates a manual lot via reconciliation
+    kis_holdings = [{"symbol": "TQQQ", "market": "US", "qty": 15, "avg_price": 48.0}]
+    rec = reconcile_holdings(kis_holdings, sheet_lots=[target_lot])
+    assert len(rec.created_manual_lots) == 1
+    manual_lot = rec.created_manual_lots[0]
+    assert manual_lot.qty == 5
+    all_fills = [target_fill] + list(rec.created_fills)
+
+    # Partial merge: merge 2 of 5 shares at actual fill price $44.00
+    merged_state_1 = build_infinite_buying_initial_state(qty=12, avg_price=49.0, total_budget_usd=10_000.0, division_count=40)
+    upd_lots_1, new_fills_1, audit_1 = merge_manual_lot_into_existing(
+        manual_lot=manual_lot,
+        target_lot=target_lot,
+        existing_fills=all_fills,
+        merge_qty=2,
+        merge_price=44.0,
+        buy_date="2026-11-28",
+        algo_state_override=merged_state_1,
+    )
+    all_fills.extend(new_fills_1)
+    rem_manual, merged_target = upd_lots_1
+    assert rem_manual.status == LotStatus.OPEN
+    assert rem_manual.qty == 3
+    assert merged_target.qty == 12
+    assert round(merged_target.avg_price, 2) == 49.0  # (10*50 + 2*44) / 12 = 588 / 12 = 49.0
+    assert audit_1.action == "MERGE_MANUAL_LOT"
+
+    # Full merge of remaining 3 shares at $45.00
+    merged_state_2 = build_infinite_buying_initial_state(qty=15, avg_price=48.2, total_budget_usd=10_000.0, division_count=40)
+    upd_lots_2, new_fills_2, _ = merge_manual_lot_into_existing(
+        manual_lot=rem_manual,
+        target_lot=merged_target,
+        existing_fills=all_fills,
+        merge_qty=3,
+        merge_price=45.0,
+        buy_date="2026-11-29",
+        algo_state_override=merged_state_2,
+    )
+    all_fills.extend(new_fills_2)
+    closed_manual, final_target = upd_lots_2
+
+    assert closed_manual.status == LotStatus.CLOSED
+    assert closed_manual.qty == 0
+    assert final_target.status == LotStatus.OPEN
+    assert final_target.qty == 15
+    assert round(final_target.avg_price, 2) == 48.2  # (588 + 135) / 15 = 723 / 15 = 48.2
+
+    # Verify append-only Fills accounting matches both lots cleanly (0 realized PnL on manual lot)
+    m_manual = recalculate_lot_from_fills(closed_manual, all_fills)
+    m_target = recalculate_lot_from_fills(final_target, all_fills)
+    assert m_manual.remaining_qty == 0
+    assert m_manual.realized_pnl == 0.0
+    assert m_target.remaining_qty == 15
+    assert round(m_target.avg_price, 2) == 48.2
+
+    # Re-reconcile against KIS (15 shares) -> 100% matched with only 1 OPEN lot!
+    rec2 = reconcile_holdings(kis_holdings, sheet_lots=[closed_manual, final_target])
+    assert rec2.is_matched

@@ -9,8 +9,9 @@ Supports:
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from core.ledger.calculator import apply_fills_to_lot
 from core.ledger.models import (
     AuditRecord,
     Fill,
@@ -254,3 +255,140 @@ def assign_algorithm_to_manual_lot(
     )
 
     return [reduced_manual_lot, new_lot], [transfer_out_fill, new_buy_fill], audit
+
+
+def merge_manual_lot_into_existing(
+    manual_lot: Lot,
+    target_lot: Lot,
+    existing_fills: Sequence[Fill],
+    merge_qty: Optional[int] = None,
+    merge_price: Optional[float] = None,
+    buy_date: Optional[str] = None,
+    algo_state_override: Optional[Dict[str, Any]] = None,
+    note: str = "미할당 보유분 기존 Lot 병합",
+    actor: str = "user",
+) -> Tuple[List[Lot], List[Fill], AuditRecord]:
+    """
+    Merge all or part of an OPEN `manual_lot` into an existing OPEN `target_lot` of the same
+    (market, symbol) using append-only Fills:
+    - Appends a zero-PnL transfer-out SELL Fill on `manual_lot` (closing it if fully merged).
+    - Appends a BUY Fill on `target_lot` at `merge_price` (default `manual_lot.avg_price`)
+      and recalculates `target_lot.qty` & weighted `target_lot.avg_price` from Fills.
+    - Updates `target_lot.algo_state` if `algo_state_override` is provided.
+    """
+    if manual_lot.status != LotStatus.OPEN or manual_lot.qty <= 0:
+        raise ValueError("Only OPEN manual lots with qty > 0 can be merged")
+    if target_lot.status != LotStatus.OPEN or target_lot.qty <= 0:
+        raise ValueError("Only OPEN target lots with qty > 0 can receive a merge")
+    if manual_lot.lot_id == target_lot.lot_id:
+        raise ValueError("Cannot merge a lot into itself")
+
+    m_mkt = manual_lot.market.strip().upper()
+    t_mkt = target_lot.market.strip().upper()
+    m_sym = manual_lot.symbol.strip().upper()
+    t_sym = target_lot.symbol.strip().upper()
+    if m_mkt == "KR" and m_sym.isdigit() and len(m_sym) < 6:
+        m_sym = m_sym.zfill(6)
+    if t_mkt == "KR" and t_sym.isdigit() and len(t_sym) < 6:
+        t_sym = t_sym.zfill(6)
+    if (m_mkt, m_sym) != (t_mkt, t_sym):
+        raise ValueError(f"Symbol/market mismatch: ({m_mkt}, {m_sym}) != ({t_mkt}, {t_sym})")
+
+    effective_qty = manual_lot.qty if merge_qty is None else int(merge_qty)
+    if effective_qty <= 0 or effective_qty > manual_lot.qty:
+        raise ValueError(f"merge_qty ({effective_qty}) must be between 1 and {manual_lot.qty}")
+
+    unit_price = float(manual_lot.avg_price if merge_price is None else merge_price)
+    if unit_price <= 0:
+        raise ValueError("merge_price must be > 0")
+
+    today_str = date.today().strftime("%Y-%m-%d")
+    effective_buy_date = buy_date or manual_lot.buy_date or today_str
+    transfer_out_date = max(today_str, manual_lot.buy_date or "")
+
+    transfer_out_fill = Fill(
+        fill_id=generate_id("fill"),
+        lot_id=manual_lot.lot_id,
+        side=FillSide.SELL,
+        date=transfer_out_date,
+        qty=effective_qty,
+        price=float(manual_lot.avg_price),
+        fee=0.0,
+        tax=0.0,
+        order_no=f"MERGE_TO_{target_lot.lot_id}",
+        note=f"Merge {effective_qty} shares into {target_lot.algo_id} ({target_lot.lot_id})",
+    )
+    transfer_in_fill = Fill(
+        fill_id=generate_id("fill"),
+        lot_id=target_lot.lot_id,
+        side=FillSide.BUY,
+        date=effective_buy_date,
+        qty=effective_qty,
+        price=unit_price,
+        fee=0.0,
+        tax=0.0,
+        order_no=f"MERGE_FROM_{manual_lot.lot_id}",
+        note=f"{note} (from {manual_lot.lot_id})",
+    )
+    new_fills = [transfer_out_fill, transfer_in_fill]
+
+    remainder_qty = manual_lot.qty - effective_qty
+    updated_manual = Lot(
+        lot_id=manual_lot.lot_id,
+        symbol=manual_lot.symbol,
+        market=manual_lot.market,
+        algo_id=manual_lot.algo_id,
+        algo_version=manual_lot.algo_version,
+        buy_date=manual_lot.buy_date,
+        qty=remainder_qty,
+        avg_price=manual_lot.avg_price,
+        status=LotStatus.CLOSED if remainder_qty == 0 else LotStatus.OPEN,
+        params_snapshot=dict(manual_lot.params_snapshot),
+        algo_state=dict(manual_lot.algo_state),
+        entry_conditions=list(manual_lot.entry_conditions),
+        note=f"{manual_lot.note} (병합 이관: -{effective_qty}주 -> {target_lot.lot_id})".strip(),
+    )
+
+    combined_fills = list(existing_fills) + new_fills
+    target_has_prior_fills = any(f.lot_id == target_lot.lot_id for f in existing_fills)
+    if target_has_prior_fills:
+        synced_target = apply_fills_to_lot(target_lot, combined_fills)
+    else:
+        new_qty = int(target_lot.qty) + effective_qty
+        new_avg = (
+            (int(target_lot.qty) * float(target_lot.avg_price) + effective_qty * unit_price) / new_qty
+            if new_qty > 0
+            else unit_price
+        )
+        synced_target = Lot(
+            lot_id=target_lot.lot_id,
+            symbol=target_lot.symbol,
+            market=target_lot.market,
+            algo_id=target_lot.algo_id,
+            algo_version=target_lot.algo_version,
+            buy_date=target_lot.buy_date,
+            qty=new_qty,
+            avg_price=round(new_avg, 4),
+            status=LotStatus.OPEN,
+            params_snapshot=dict(target_lot.params_snapshot),
+            algo_state=dict(target_lot.algo_state),
+            entry_conditions=list(target_lot.entry_conditions),
+            note=target_lot.note,
+        )
+
+    if algo_state_override is not None:
+        synced_target.algo_state = dict(algo_state_override)
+    if note:
+        synced_target.note = f"{synced_target.note} | {note} (+{effective_qty}주)".strip(" |")
+
+    audit = AuditRecord(
+        ts=utc_now_iso(),
+        actor=actor,
+        action="MERGE_MANUAL_LOT",
+        detail=(
+            f"source_lot={manual_lot.lot_id} (rem={remainder_qty}), "
+            f"target_lot={target_lot.lot_id} (algo={target_lot.algo_id}, merged_qty={effective_qty}@{unit_price}, "
+            f"new_qty={synced_target.qty}, new_avg={synced_target.avg_price:.4f})"
+        ),
+    )
+    return [updated_manual, synced_target], new_fills, audit
