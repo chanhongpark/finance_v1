@@ -361,7 +361,7 @@ class KISClient:
             return ""
 
         if market.upper() == "KR":
-            tr_id = "VTTC8001R" if self.ctx.is_mock else "TTTC8001R"
+            tr_id = "VTTC0081R" if self.ctx.is_mock else "TTTC0081R"
             url = f"{self.base_url}/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
             params = {
                 "CANO": self.ctx.credentials.account_prefix,
@@ -378,6 +378,7 @@ class KISClient:
                 "INQR_DVSN_1": "",
                 "CTX_AREA_FK100": "",
                 "CTX_AREA_NK100": "",
+                "EXCG_ID_DVSN_CD": "KRX",
             }
             resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
             resp.raise_for_status()

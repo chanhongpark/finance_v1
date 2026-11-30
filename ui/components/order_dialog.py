@@ -471,20 +471,30 @@ def open_order_confirmation_dialog(
     st.caption(f"담당 알고리즘 `{signal.algo_id}` (v{signal.algo_version}) · 판단 사유: {signal.reason_text}")
 
     # --- Order type & price ---
-    # Pin after-hours phase when the dialog first opens so crossing a time boundary
-    # (e.g. 15:39->15:40 or 15:59->16:00) never silently swaps the user's selected order type.
+    # Sync with live phase on every render (fixes stale phase after X/ESC close),
+    # while blocking order submission on the exact rerun where a phase transition occurs
+    # so a boundary crossing never silently submits a different order type.
+    live_phase = kr_after_hours_phase() if is_kr else None
     phase_key = f"ah_phase_{k}"
+    ptype_key = f"ptype_{k}_{action.value}"
+    phase_switched = False
     if phase_key not in st.session_state:
-        st.session_state[phase_key] = kr_after_hours_phase() if is_kr else None
+        st.session_state[phase_key] = live_phase
+    elif st.session_state[phase_key] != live_phase:
+        st.session_state[phase_key] = live_phase
+        st.session_state.pop(ptype_key, None)
+        phase_switched = True
+
     opened_phase = st.session_state[phase_key]
     supported = get_supported_price_types(market, action.value, kr_after_hours=opened_phase)
+    if phase_switched:
+        st.warning("🕒 장 운영 시간대가 변경되어 주문유형을 현재 시간대에 맞게 갱신했습니다. 확인 후 다시 주문해 주세요.")
     if opened_phase is not None:
         default_type = supported[0]
         st.caption("🕒 현재 국내 장마감 이후 시간외/애프터마켓 시간입니다 (15:40~16:00 장후시간외종가 · 16:00~20:00 KRX 애프터마켓).")
     else:
         default_type = signal.price_type if signal.price_type in supported else supported[0]
     base_price = float(signal.price or 0.0)
-    ptype_key = f"ptype_{k}_{action.value}"
     price_key = f"price_{k}"
     qty_key = f"qty_{k}_{action.value}"
     amt_key = f"amt_{k}_{action.value}"
@@ -605,11 +615,11 @@ def open_order_confirmation_dialog(
         st.rerun()
 
     if c_ok.button("확인 후 주문 실행", type="primary", width="stretch", disabled=qty <= 0 or live_kis_without_sheet):
-        # Re-check the live phase right before submission so boundary crossings block instead of silently switching.
-        # Clear stale phase/ptype keys on mismatch so reopening (even after X/ESC close) immediately refreshes.
+        # Never execute on the exact rerun where a phase transition just happened
+        if phase_switched:
+            return
         if is_kr:
-            live_phase = kr_after_hours_phase()
-            phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=live_phase)
+            phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=kr_after_hours_phase())
             if phase_err:
                 st.session_state.pop(phase_key, None)
                 st.session_state.pop(ptype_key, None)

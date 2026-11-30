@@ -300,6 +300,27 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
         price=71_000.0,
         qty=1,
     )
+    sent_before = len(sent_bodies)
     out = svc.execute_signal(bad_sig, user_confirmed=True)
     assert out.executed is False
     assert out.decision == "ORDER_FAILED"
+    assert len(sent_bodies) == sent_before  # blocked before calling KIS API!
+
+    # 5. KISClient.inquire_ccnl uses new TR ID TTTC0081R and EXCG_ID_DVSN_CD="KRX"
+    ccnl_calls: list[tuple[str, dict]] = []
+
+    class FakeGetResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"output1": []}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        ccnl_calls.append((str((headers or {}).get("tr_id", "")), dict(params or {})))
+        return FakeGetResp()
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    client.inquire_ccnl(order_no="99999", market="KR")
+    assert ccnl_calls[-1][0] == "TTTC0081R"
+    assert ccnl_calls[-1][1]["EXCG_ID_DVSN_CD"] == "KRX"
