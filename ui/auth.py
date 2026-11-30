@@ -106,7 +106,7 @@ def _authenticate_multi_user(raw_secrets: Dict[str, Any], users: Dict[str, Dict[
         with st.form("multi_user_login_form", clear_on_submit=False):
             login_id = st.text_input("아이디 또는 이메일")
             password = st.text_input("비밀번호", type="password")
-            submitted = st.form_submit_button("로그인", type="primary", use_container_width=True)
+            submitted = st.form_submit_button("로그인", type="primary", width="stretch")
 
         if submitted:
             matched_key = _find_matching_user_key(users, login_id)
@@ -152,7 +152,7 @@ def _authenticate_single_user(raw_secrets: Dict[str, Any]) -> None:
             password = st.text_input("비밀번호", type="password")
         else:
             st.caption("💡 보안을 위해 Secrets에 `APP_PASSWORD`를 함께 설정하는 것을 권장합니다.")
-        submitted = st.form_submit_button("로그인", type="primary", use_container_width=True)
+        submitted = st.form_submit_button("로그인", type="primary", width="stretch")
 
     if submitted:
         id_ok = True
@@ -173,7 +173,7 @@ def render_logout_button() -> None:
     """Render a sidebar logout button when session authentication is active."""
     if st.session_state.get("authenticated_user"):
         st.sidebar.divider()
-        if st.sidebar.button("🚪 로그아웃", use_container_width=True):
+        if st.sidebar.button("🚪 로그아웃", width="stretch"):
             st.session_state.pop("authenticated_user", None)
             st.session_state.pop("app_services", None)
             st.rerun()

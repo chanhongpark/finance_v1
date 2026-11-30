@@ -169,7 +169,7 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         pw_col1.warning(
             "⚠️ 미반영 로컬 대기열(pending_writes)이 남아 있어 중복 반영 방지를 위해 변경 저장이 일시 차단됩니다."
         )
-        if pw_col2.button("🔄 지금 동기화", use_container_width=True, key=f"flush_pw_{dialog_key}"):
+        if pw_col2.button("🔄 지금 동기화", width="stretch", key=f"flush_pw_{dialog_key}"):
             flushed = services.sheet.flush_pending_writes()
             if services.sheet.has_pending_writes():
                 st.toast(f"⚠️ {flushed}건 반영되었으나 남은 대기열이 있습니다. 잠시 후 다시 시도해 주세요.")
@@ -359,7 +359,7 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
     )
 
     save_disabled = is_mapping and has_pending
-    if st.button("저장하기", type="primary", use_container_width=True, disabled=save_disabled):
+    if st.button("저장하기", type="primary", width="stretch", disabled=save_disabled):
         if not symbol_val:
             st.error("종목코드를 입력해 주세요.")
             return
@@ -470,7 +470,7 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         st.divider()
         if st.button(
             "🗑️ 이 미할당(manual) 보유 건 삭제(중복 정리)",
-            use_container_width=True,
+            width="stretch",
             disabled=has_pending,
             help="중복 생성된 미할당 보유 건을 원장에서 청산(CLOSED, 잔량 0주) 처리합니다. 실제 계좌 주문은 발생하지 않습니다.",
         ):

@@ -193,10 +193,10 @@ def render_lot_card(
         symbol_title = _format_symbol_title(lot.symbol, lot.market, symbol_name)
         top_l.markdown(f"**{symbol_title}** ({lot.market}) · {algo_badge} · 보유 {metrics.holding_days}일")
         if show_map:
-            if top_m.button("알고리즘 연결", key=f"map_{lot.lot_id}", use_container_width=True):
+            if top_m.button("알고리즘 연결", key=f"map_{lot.lot_id}", width="stretch"):
                 on_map_click(lot)
         if show_order:
-            if top_r.button("주문 확인", key=f"lot_ord_{lot.lot_id}", type="primary", use_container_width=True):
+            if top_r.button("주문 확인", key=f"lot_ord_{lot.lot_id}", type="primary", width="stretch"):
                 on_order_click(lot)
 
         is_kr = lot.market.upper() == "KR"
@@ -237,7 +237,7 @@ def render_signal_card(
         c1.markdown(
             f"**{action_icon} {symbol_title}** ({signal.market.value}) · `{signal.algo_id}` (점수 {signal.score:.0f})"
         )
-        if c2.button("주문 확인", key=f"ord_{signal.algo_id}_{signal.symbol}_{idx}", type="primary", use_container_width=True):
+        if c2.button("주문 확인", key=f"ord_{signal.algo_id}_{signal.symbol}_{idx}", type="primary", width="stretch"):
             on_order_click(signal)
 
         st.caption(

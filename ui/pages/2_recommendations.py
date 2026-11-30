@@ -60,8 +60,8 @@ def render_recommendations(services: AppServices) -> None:
         )
 
         btn_kr_run, btn_kr_save = st.columns([2, 1])
-        run_kr_clicked = btn_kr_run.button("🔍 국내 추천 스크리닝 실행", type="primary", use_container_width=True)
-        save_kr_clicked = btn_kr_save.button("💾 종목 목록 저장", use_container_width=True)
+        run_kr_clicked = btn_kr_run.button("🔍 국내 추천 스크리닝 실행", type="primary", width="stretch")
+        save_kr_clicked = btn_kr_save.button("💾 종목 목록 저장", width="stretch")
 
         if save_kr_clicked:
             symbols = _parse_symbols(watchlist_input)
@@ -138,8 +138,8 @@ def render_recommendations(services: AppServices) -> None:
         )
 
         btn_us_scr_run, btn_us_scr_save = st.columns([2, 1])
-        run_us_scr_clicked = btn_us_scr_run.button("🔍 미국 추천 스크리닝 실행", type="primary", use_container_width=True)
-        save_us_scr_clicked = btn_us_scr_save.button("💾 미국 종목 목록 저장", use_container_width=True)
+        run_us_scr_clicked = btn_us_scr_run.button("🔍 미국 추천 스크리닝 실행", type="primary", width="stretch")
+        save_us_scr_clicked = btn_us_scr_save.button("💾 미국 종목 목록 저장", width="stretch")
 
         if save_us_scr_clicked:
             us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
@@ -206,8 +206,8 @@ def render_recommendations(services: AppServices) -> None:
         )
 
         btn_us_run, btn_us_save = st.columns([2, 1])
-        run_us_clicked = btn_us_run.button("🔎 미국 당일 LOC/익절 주문 미리보기", type="primary", use_container_width=True)
-        save_us_clicked = btn_us_save.button("💾 티커 목록 저장", use_container_width=True)
+        run_us_clicked = btn_us_run.button("🔎 미국 당일 LOC/익절 주문 미리보기", type="primary", width="stretch")
+        save_us_clicked = btn_us_save.button("💾 티커 목록 저장", width="stretch")
 
         if save_us_clicked:
             us_syms = _parse_symbols(us_syms_str, upper=True)

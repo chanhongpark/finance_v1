@@ -69,7 +69,7 @@ def render_dashboard(services: AppServices) -> None:
         with st.container(border=True):
             p_l, p_r = st.columns([4, 1])
             p_l.markdown(f"**⏳ 체결 대기 / 미정산 주문 ({len(pending_orders)}건)** — 체결 완료 시 아래 버튼 또는 KIS 보유잔고 동기화로 원장에 반영됩니다.")
-            if p_r.button("🔄 체결 정산 확인", key="sync_pending_btn", type="primary", use_container_width=True):
+            if p_r.button("🔄 체결 정산 확인", key="sync_pending_btn", type="primary", width="stretch"):
                 order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
                 settled = order_svc.sync_pending_orders(markets=("KR", "US"))
                 if order_svc.last_sync_had_errors:
@@ -82,9 +82,11 @@ def render_dashboard(services: AppServices) -> None:
             for po in pending_orders:
                 sym_disp = services.data_provider.format_symbol_display(po.symbol, po.market)
                 side_icon = "🟢 매수" if po.side == "BUY" else "🔴 매도"
+                # limit_price is the submitted reference price (broker-determined for 장후시간외종가 / 최유리 / 최우선 types)
+                price_disp = f"{po.limit_price:,.0f}원" if po.market.upper() == "KR" else f"${po.limit_price:,.2f}"
                 st.caption(
                     f"- {side_icon} **{sym_disp}** ({po.market}) · `{po.algo_id}` · "
-                    f"체결 {po.recorded_filled_qty}/{po.req_qty}주 @ {po.limit_price:,.2f} · "
+                    f"체결 {po.recorded_filled_qty}/{po.req_qty}주 · 주문 기준가 {price_disp} · "
                     f"주문번호 `{po.order_no}` ({po.order_date})"
                 )
 
