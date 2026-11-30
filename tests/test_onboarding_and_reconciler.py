@@ -454,20 +454,38 @@ def test_partial_then_remaining_merge_passes_ui_guard_and_same_day_sell_and_outl
     _, _, _, err_broken = validate_fresh_manual_lot(sheet, m_broken.lot_id, 4)
     assert err_broken is not None and "불일치" in err_broken
 
-    # 4. Same-day SELL on target lot must reject merge on that same date, but allow next day
-    sell_fill = Fill(generate_id("fill"), target_lot.lot_id, FillSide.SELL, "2026-11-30", 5, 60.0, 0.0, 0.0, "S_TODAY")
+    # 4. Same-day SELL + same-day merge succeeds WITHOUT altering same-day realized PnL,
+    #    and future buy_date is rejected
+    today_str = date.today().strftime("%Y-%m-%d")
+    tomorrow_str = (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
+    sell_fill = Fill(generate_id("fill"), target_lot.lot_id, FillSide.SELL, today_str, 5, 60.0, 0.0, 0.0, "S_TODAY")
     sheet.append_fills([sell_fill])
-    extra_m, extra_mf, _ = register_existing_holding(
-        symbol="TQQQ", market="US", qty=2, avg_price=40.0, algo_id="manual", algo_version="0.0.0", buy_date="2026-11-30"
-    )
     fresh_t = next(l for l in sheet.load_lots(use_cache=False) if l.lot_id == target_lot.lot_id)
-    fresh_fills = sheet.load_fills(use_cache=False) + [extra_mf]
+    fills_before_merge = sheet.load_fills(use_cache=False)
+    pnl_before_merge = recalculate_lot_from_fills(fresh_t, fills_before_merge).realized_pnl
 
-    with pytest.raises(ValueError, match="마지막 매도일"):
-        merge_manual_lot_into_existing(extra_m, fresh_t, fresh_fills, buy_date="2026-11-30")
+    extra_m, extra_mf, _ = register_existing_holding(
+        symbol="TQQQ", market="US", qty=2, avg_price=40.0, algo_id="manual", algo_version="0.0.0", buy_date=today_str
+    )
+    fresh_fills = fills_before_merge + [extra_mf]
 
-    upd_next, _, _ = merge_manual_lot_into_existing(extra_m, fresh_t, fresh_fills, buy_date="2026-12-01")
-    assert upd_next[0].status == LotStatus.CLOSED
+    with pytest.raises(ValueError, match="미래 날짜"):
+        merge_manual_lot_into_existing(extra_m, fresh_t, fresh_fills, buy_date=tomorrow_str)
+
+    upd_same_day, nf_same_day, _ = merge_manual_lot_into_existing(extra_m, fresh_t, fresh_fills, buy_date=today_str)
+    assert upd_same_day[0].status == LotStatus.CLOSED
+    # Realized PnL from today's SELL must be completely unchanged by same-day MERGE_FROM_* BUY!
+    metrics_after_same_day = recalculate_lot_from_fills(upd_same_day[1], fresh_fills + nf_same_day)
+    assert round(metrics_after_same_day.realized_pnl, 4) == round(pnl_before_merge, 4)
+    assert metrics_after_same_day.remaining_qty == 12  # 15 - 5 sold + 2 merged
+
+    # 4b. validate_fresh_manual_lot rejects a lot whose algo_id was already assigned in another tab
+    assigned_lot, _, _ = register_existing_holding(
+        symbol="AAPL", market="US", qty=3, avg_price=200.0, algo_id="us_monthly_trend", algo_version="1.0.0"
+    )
+    sheet.upsert_lots([assigned_lot])
+    _, _, _, err_assigned = validate_fresh_manual_lot(sheet, assigned_lot.lot_id, 1)
+    assert err_assigned is not None and "이미 알고리즘" in err_assigned
 
     # 5. Reconciler implied price outlier (> ±50% of kis_avg) falls back to kis_avg with audit log
     skewed_lot, _, _ = register_existing_holding(

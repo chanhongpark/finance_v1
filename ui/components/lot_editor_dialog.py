@@ -11,7 +11,7 @@ Allows users to:
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import streamlit as st
@@ -68,6 +68,13 @@ def validate_fresh_manual_lot(
             fresh_lots,
             existing_fills,
             "미할당 보유 건이 이미 처리되었거나 잔량이 부족합니다. 화면을 새로고침해 확인해 주세요.",
+        )
+    if fresh_manual.algo_id != "manual":
+        return (
+            None,
+            fresh_lots,
+            existing_fills,
+            "이 보유 건은 이미 알고리즘이 연결되었습니다. 화면을 새로고침해 주세요.",
         )
 
     manual_fills = [f for f in existing_fills if f.lot_id == fresh_manual.lot_id]
@@ -168,34 +175,25 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
                 st.toast(f"⚠️ {flushed}건 반영되었으나 남은 대기열이 있습니다. 잠시 후 다시 시도해 주세요.")
             else:
                 st.toast(f"✅ 로컬 대기열({flushed}건) 동기화가 완료되었습니다.")
-            st.rerun()
+            st.rerun(scope="fragment")
 
     c1, c2, c3 = st.columns(3)
-    default_date = date.today()
+    today_dt = date.today()
+    default_date = today_dt
     if is_mapping and manual_lot and manual_lot.buy_date:
         parsed_buy = parse_date_str(manual_lot.buy_date)
         if parsed_buy is not None:
-            default_date = parsed_buy
+            default_date = min(parsed_buy, today_dt)
 
     min_merge_date: Optional[date] = None
     if merge_target_lot is not None:
         prior_dates = [d for d in (parse_date_str(f.date) for f in target_fills_preview) if d is not None]
-        sell_dates = [
-            d for d in (parse_date_str(f.date) for f in target_fills_preview if f.side == FillSide.SELL)
-            if d is not None
-        ]
         if not prior_dates:
             t_buy_dt = parse_date_str(merge_target_lot.buy_date)
             if t_buy_dt is not None:
                 prior_dates.append(t_buy_dt)
-        candidates = []
         if prior_dates:
-            candidates.append(max(prior_dates))
-        if sell_dates:
-            # Same-day BUY sorts before SELL in calculator; require strictly after latest SELL date
-            candidates.append(max(sell_dates) + timedelta(days=1))
-        if candidates:
-            min_merge_date = max(candidates)
+            min_merge_date = min(max(prior_dates), today_dt)
             if default_date < min_merge_date:
                 default_date = min_merge_date
 
@@ -203,8 +201,9 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
         "추가 매수일" if merge_target_lot is not None else "최초 매수일",
         value=default_date,
         min_value=min_merge_date,
+        max_value=today_dt,
         help=(
-            f"병합 시 추가 매수 체결일로 기록됩니다 (대상 건 마지막 체결일 {min_merge_date} 이후)."
+            f"병합 시 추가 매수 체결일로 기록됩니다 (대상 건 마지막 체결일 {min_merge_date} ~ 오늘)."
             if min_merge_date is not None
             else "보유일수 계산에 사용됩니다."
         ),

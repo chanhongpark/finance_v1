@@ -310,27 +310,19 @@ def merge_manual_lot_into_existing(
     effective_buy_date = buy_date or manual_lot.buy_date or today_str
     effective_buy_dt = parse_date_str(effective_buy_date)
 
-    # Guard against backdating a merge before target_lot's latest fill:
-    # - Any fill: buy_date must be >= latest_prior_dt
-    # - SELL fill: buy_date must be STRICTLY > latest_sell_dt (because same-day BUY sorts before SELL
-    #   in recalculate_lot_from_fills and would retroactively change realized PnL)
+    # Guard against future dates and backdating a merge before target_lot's latest fill
+    # (same-day MERGE_FROM_* BUY sorts after same-day SELL in calculator, so same-day merge is safe)
     target_prior_fills = [f for f in existing_fills if f.lot_id == target_lot.lot_id]
     prior_dates = [d for d in (parse_date_str(f.date) for f in target_prior_fills) if d is not None]
-    sell_dates = [
-        d for d in (parse_date_str(f.date) for f in target_prior_fills if f.side == FillSide.SELL)
-        if d is not None
-    ]
     if not prior_dates:
         buy_dt_parsed = parse_date_str(target_lot.buy_date)
         if buy_dt_parsed is not None:
             prior_dates.append(buy_dt_parsed)
     if effective_buy_dt is not None:
-        if sell_dates:
-            latest_sell_dt = max(sell_dates)
-            if effective_buy_dt <= latest_sell_dt:
-                raise ValueError(
-                    f"추가 매수일({effective_buy_date})은 대상 보유 건의 마지막 매도일({latest_sell_dt.strftime('%Y-%m-%d')})보다 이후여야 합니다."
-                )
+        if effective_buy_dt > date.today():
+            raise ValueError(
+                f"추가 매수일({effective_buy_date})은 오늘({today_str}) 이후의 미래 날짜일 수 없습니다."
+            )
         if prior_dates:
             latest_prior_dt = max(prior_dates)
             if effective_buy_dt < latest_prior_dt:
