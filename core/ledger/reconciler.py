@@ -11,15 +11,12 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Dict, List, Sequence
 
-from core.ledger.models import AuditRecord, Fill, FillSide, Lot, LotStatus, generate_id, utc_now_iso
+from core.ledger.models import AuditRecord, Fill, FillSide, Lot, LotStatus, generate_id, normalize_symbol, utc_now_iso
 from core.ledger.onboarding import register_existing_holding
 
 
 def _norm_reconcile_symbol(symbol: Any, market: str) -> str:
-    s = str(symbol or "").strip().upper()
-    if market.upper() == "KR" and s.isdigit() and len(s) < 6:
-        return s.zfill(6)
-    return s
+    return normalize_symbol(symbol, market)
 
 
 @dataclass
@@ -99,8 +96,14 @@ def reconcile_holdings(
             continue
 
         if diff > 0:
-            # Untracked shares exist in KIS -> create manual lot so user can map algorithm
-            eff_price = kis_avg if kis_avg > 0 else 1.0
+            # Untracked shares exist in KIS -> create manual lot so user can map algorithm.
+            # Reverse-calculate implied incremental buy price from KIS total cost minus existing OPEN lots.
+            existing_cost = sum(
+                int(l.qty) * float(l.avg_price or 0.0)
+                for l in open_lots_by_key.get((market, symbol), [])
+            )
+            implied_price = ((kis_qty * kis_avg) - existing_cost) / diff if (kis_avg > 0 and sheet_qty > 0) else 0.0
+            eff_price = round(implied_price, 4) if implied_price > 0 else (kis_avg if kis_avg > 0 else 1.0)
             lot, fill, audit = register_existing_holding(
                 symbol=symbol,
                 market=market,

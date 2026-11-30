@@ -236,3 +236,154 @@ def test_merge_manual_lot_into_existing_us_infinite_lot_full_and_partial() -> No
     # Re-reconcile against KIS (15 shares) -> 100% matched with only 1 OPEN lot!
     rec2 = reconcile_holdings(kis_holdings, sheet_lots=[closed_manual, final_target])
     assert rec2.is_matched
+
+
+def test_merge_backfills_missing_target_fills_so_subsequent_sell_preserves_qty(tmp_path) -> None:
+    from core.algorithms.base import Market, PriceType, Signal, SignalAction
+    from core.context import ExecutionMode, UserContext, UserCredentials, UserSettings
+    from core.execution.order_service import OrderService
+    from core.kis.client import MockKISClient
+    from core.ledger.models import Lot, LotStatus
+    from core.ledger.onboarding import merge_manual_lot_into_existing
+    from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+
+    ctx = UserContext(
+        "u_bf",
+        UserCredentials(is_mock=True),
+        "sheet_bf",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data",
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+
+    # Target lot exists in Lots sheet with 10 shares @ $50, but has NO prior rows in Fills!
+    target_lot = Lot(
+        lot_id="lot_no_fills",
+        symbol="TQQQ",
+        market="US",
+        algo_id="us_infinite_buying",
+        algo_version="2.2.0",
+        buy_date="2026-11-01",
+        qty=10,
+        avg_price=50.0,
+        status=LotStatus.OPEN,
+    )
+    manual_lot, manual_fill, _ = register_existing_holding(
+        symbol="TQQQ",
+        market="US",
+        qty=5,
+        avg_price=44.0,
+        algo_id="manual",
+        algo_version="0.0.0",
+        buy_date="2026-11-28",
+    )
+    sheet.upsert_lots([target_lot, manual_lot])
+    sheet.append_fills([manual_fill])
+
+    updated_lots, new_fills, _ = merge_manual_lot_into_existing(
+        manual_lot=manual_lot,
+        target_lot=target_lot,
+        existing_fills=sheet.load_fills(use_cache=False),
+        merge_qty=5,
+        merge_price=44.0,
+        buy_date="2026-11-28",
+    )
+    assert any(f.order_no == "MANUAL_INIT_BACKFILL" for f in new_fills)
+    sheet.append_fills(new_fills)
+    sheet.upsert_lots(updated_lots)
+
+    merged_target = next(l for l in sheet.load_lots(use_cache=False) if l.lot_id == "lot_no_fills")
+    assert merged_target.qty == 15
+    assert round(merged_target.avg_price, 2) == 48.0
+
+    # Subsequent 3-share SELL via OrderService must leave 12 shares (NOT 5 - 3 = 2!)
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis)
+    sell_sig = Signal(
+        action=SignalAction.SELL,
+        algo_id="us_infinite_buying",
+        algo_version="2.2.0",
+        symbol="TQQQ",
+        market=Market.US,
+        price_type=PriceType.LIMIT,
+        price=55.0,
+        qty=3,
+        lot_id="lot_no_fills",
+    )
+    out = svc.execute_signal(sell_sig, user_confirmed=True)
+    assert out.executed is True
+    after_sell = next(l for l in sheet.load_lots(use_cache=False) if l.lot_id == "lot_no_fills")
+    assert after_sell.qty == 12
+    assert after_sell.status == LotStatus.OPEN
+
+
+def test_merge_preserves_paused_status_custom_keys_rejects_backdate_and_normalizes_kr_symbol() -> None:
+    import pytest
+    from core.ledger.models import Lot, LotStatus
+    from core.ledger.onboarding import merge_manual_lot_into_existing
+
+    # 1. Reconciler reverse-calculates implied incremental unit price: (15*48 - 10*50) / 5 = 44.0
+    target_lot, target_fill, _ = register_existing_holding(
+        symbol="TQQQ",
+        market="US",
+        qty=10,
+        avg_price=50.0,
+        algo_id="us_infinite_buying",
+        algo_version="2.2.0",
+        buy_date="2026-11-10",
+        algo_state={
+            "current_round": 2.0,
+            "division_count": 40,
+            "total_budget_usd": 10_000.0,
+            "status": "PAUSED",
+            "target_roi": 0.12,
+            "exhaust_action": "LOWER_TARGET",
+            "exhaust_target_roi": 0.06,
+            "max_loc_premium_ratio": 0.10,
+        },
+    )
+    rec = reconcile_holdings(
+        [{"symbol": "TQQQ", "market": "US", "qty": 15, "avg_price": 48.0}],
+        sheet_lots=[target_lot],
+    )
+    assert len(rec.created_manual_lots) == 1
+    manual_lot = rec.created_manual_lots[0]
+    assert round(manual_lot.avg_price, 2) == 44.0
+
+    all_fills = [target_fill] + list(rec.created_fills)
+
+    # 2. Backdated buy_date before target's latest fill date (2026-11-10) must raise ValueError
+    with pytest.raises(ValueError, match="마지막 체결일"):
+        merge_manual_lot_into_existing(
+            manual_lot=manual_lot,
+            target_lot=target_lot,
+            existing_fills=all_fills,
+            buy_date="2026-11-05",
+        )
+
+    # 3. Merging preserves PAUSED status and all custom per-lot keys even if override tries to set status=RUNNING
+    upd_lots, _, _ = merge_manual_lot_into_existing(
+        manual_lot=manual_lot,
+        target_lot=target_lot,
+        existing_fills=all_fills,
+        buy_date="2026-11-28",
+        algo_state_override={"current_round": 2.88, "status": "RUNNING"},
+        preserve_status=True,
+    )
+    merged_target = upd_lots[1]
+    assert merged_target.algo_state["status"] == "PAUSED"
+    assert merged_target.algo_state["current_round"] == 2.88
+    assert merged_target.algo_state["target_roi"] == 0.12
+    assert merged_target.algo_state["exhaust_action"] == "LOWER_TARGET"
+    assert merged_target.algo_state["exhaust_target_roi"] == 0.06
+    assert merged_target.algo_state["max_loc_premium_ratio"] == 0.10
+
+    # 4. KR symbol "5930" and "005930" match cleanly; mismatched symbol or market raises ValueError
+    kr_target = Lot("lot_kr_t", "005930", "KR", "kr_monthly_trend", "1.0.0", "2026-11-01", qty=5, avg_price=70_000.0)
+    kr_manual = Lot("lot_kr_m", "5930", "KR", "manual", "0.0.0", "2026-11-20", qty=2, avg_price=72_000.0)
+    upd_kr, _, _ = merge_manual_lot_into_existing(kr_manual, kr_target, existing_fills=[], buy_date="2026-11-20")
+    assert upd_kr[1].qty == 7
+
+    with pytest.raises(ValueError, match="mismatch"):
+        merge_manual_lot_into_existing(manual_lot, kr_target, existing_fills=[], buy_date="2026-11-28")

@@ -51,6 +51,14 @@ def normalize_date_str(date_str: str) -> str:
     return str(date_str or "").strip()
 
 
+def normalize_symbol(symbol: Any, market: str) -> str:
+    """Normalize KR/US symbol for consistent matching (6-digit zero-pad for numeric KR symbols)."""
+    s = str(symbol or "").strip().upper()
+    if str(market or "").strip().upper() == "KR" and s.isdigit() and len(s) < 6:
+        return s.zfill(6)
+    return s
+
+
 class LotStatus(str, Enum):
     OPEN = "OPEN"
     CLOSED = "CLOSED"

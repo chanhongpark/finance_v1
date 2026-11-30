@@ -9,7 +9,7 @@ Supports:
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.ledger.calculator import apply_fills_to_lot
 from core.ledger.models import (
@@ -19,6 +19,8 @@ from core.ledger.models import (
     Lot,
     LotStatus,
     generate_id,
+    normalize_symbol,
+    parse_date_str,
     utc_now_iso,
 )
 
@@ -265,16 +267,22 @@ def merge_manual_lot_into_existing(
     merge_price: Optional[float] = None,
     buy_date: Optional[str] = None,
     algo_state_override: Optional[Dict[str, Any]] = None,
+    algo_state_builder: Optional[Callable[[int, float, Dict[str, Any]], Dict[str, Any]]] = None,
+    preserve_status: bool = True,
     note: str = "미할당 보유분 기존 Lot 병합",
     actor: str = "user",
 ) -> Tuple[List[Lot], List[Fill], AuditRecord]:
     """
     Merge all or part of an OPEN `manual_lot` into an existing OPEN `target_lot` of the same
     (market, symbol) using append-only Fills:
-    - Appends a zero-PnL transfer-out SELL Fill on `manual_lot` (closing it if fully merged).
-    - Appends a BUY Fill on `target_lot` at `merge_price` (default `manual_lot.avg_price`)
-      and recalculates `target_lot.qty` & weighted `target_lot.avg_price` from Fills.
-    - Updates `target_lot.algo_state` if `algo_state_override` is provided.
+    - If `target_lot` has no prior Fills in `existing_fills`, backfills an initial BUY Fill
+      (`MANUAL_INIT_BACKFILL`) so subsequent fill-based recalculations never lose existing shares.
+    - Rejects `buy_date` earlier than `target_lot`'s last fill date to avoid retroactively
+      altering previously realized PnL.
+    - Appends a zero-PnL transfer-out SELL Fill on `manual_lot` (closing it if fully merged)
+      and a BUY Fill on `target_lot`, recalculating `target_lot` via `apply_fills_to_lot`.
+    - Shallow-merges `algo_state` onto existing `target_lot.algo_state` and preserves `status`
+      (e.g. PAUSED / STOPPED) unless `preserve_status=False`.
     """
     if manual_lot.status != LotStatus.OPEN or manual_lot.qty <= 0:
         raise ValueError("Only OPEN manual lots with qty > 0 can be merged")
@@ -285,12 +293,8 @@ def merge_manual_lot_into_existing(
 
     m_mkt = manual_lot.market.strip().upper()
     t_mkt = target_lot.market.strip().upper()
-    m_sym = manual_lot.symbol.strip().upper()
-    t_sym = target_lot.symbol.strip().upper()
-    if m_mkt == "KR" and m_sym.isdigit() and len(m_sym) < 6:
-        m_sym = m_sym.zfill(6)
-    if t_mkt == "KR" and t_sym.isdigit() and len(t_sym) < 6:
-        t_sym = t_sym.zfill(6)
+    m_sym = normalize_symbol(manual_lot.symbol, m_mkt)
+    t_sym = normalize_symbol(target_lot.symbol, t_mkt)
     if (m_mkt, m_sym) != (t_mkt, t_sym):
         raise ValueError(f"Symbol/market mismatch: ({m_mkt}, {m_sym}) != ({t_mkt}, {t_sym})")
 
@@ -304,8 +308,42 @@ def merge_manual_lot_into_existing(
 
     today_str = date.today().strftime("%Y-%m-%d")
     effective_buy_date = buy_date or manual_lot.buy_date or today_str
-    transfer_out_date = max(today_str, manual_lot.buy_date or "")
+    effective_buy_dt = parse_date_str(effective_buy_date)
 
+    # Guard against backdating a merge before target_lot's latest fill (would alter past realized PnL)
+    target_prior_fills = [f for f in existing_fills if f.lot_id == target_lot.lot_id]
+    prior_dates = [d for d in (parse_date_str(f.date) for f in target_prior_fills) if d is not None]
+    if not prior_dates:
+        buy_dt_parsed = parse_date_str(target_lot.buy_date)
+        if buy_dt_parsed is not None:
+            prior_dates.append(buy_dt_parsed)
+    if prior_dates and effective_buy_dt is not None:
+        latest_prior_dt = max(prior_dates)
+        if effective_buy_dt < latest_prior_dt:
+            raise ValueError(
+                f"추가 매수일({effective_buy_date})은 대상 보유 건의 마지막 체결일({latest_prior_dt.strftime('%Y-%m-%d')}) 이후여야 합니다."
+            )
+
+    new_fills: List[Fill] = []
+    # Backfill initial BUY Fill if target_lot has no Fills yet so apply_fills_to_lot never loses original qty
+    if not target_prior_fills:
+        backfill_date = target_lot.buy_date or effective_buy_date
+        new_fills.append(
+            Fill(
+                fill_id=generate_id("fill"),
+                lot_id=target_lot.lot_id,
+                side=FillSide.BUY,
+                date=backfill_date,
+                qty=int(target_lot.qty),
+                price=float(target_lot.avg_price),
+                fee=0.0,
+                tax=0.0,
+                order_no="MANUAL_INIT_BACKFILL",
+                note="병합 전 기존 보유분 최초 체결 보정",
+            )
+        )
+
+    transfer_out_date = max(today_str, manual_lot.buy_date or "")
     transfer_out_fill = Fill(
         fill_id=generate_id("fill"),
         lot_id=manual_lot.lot_id,
@@ -330,7 +368,7 @@ def merge_manual_lot_into_existing(
         order_no=f"MERGE_FROM_{manual_lot.lot_id}",
         note=f"{note} (from {manual_lot.lot_id})",
     )
-    new_fills = [transfer_out_fill, transfer_in_fill]
+    new_fills.extend([transfer_out_fill, transfer_in_fill])
 
     remainder_qty = manual_lot.qty - effective_qty
     updated_manual = Lot(
@@ -346,41 +384,33 @@ def merge_manual_lot_into_existing(
         params_snapshot=dict(manual_lot.params_snapshot),
         algo_state=dict(manual_lot.algo_state),
         entry_conditions=list(manual_lot.entry_conditions),
-        note=f"{manual_lot.note} (병합 이관: -{effective_qty}주 -> {target_lot.lot_id})".strip(),
+        note=f"병합 이관: -{effective_qty}주 -> {target_lot.lot_id}",
     )
 
-    combined_fills = list(existing_fills) + new_fills
-    target_has_prior_fills = any(f.lot_id == target_lot.lot_id for f in existing_fills)
-    if target_has_prior_fills:
-        synced_target = apply_fills_to_lot(target_lot, combined_fills)
+    # Always recalculate target_lot from append-only Fills (single source of truth)
+    synced_target = apply_fills_to_lot(target_lot, list(existing_fills) + new_fills)
+
+    # Merge algo_state without clobbering existing per-lot keys or PAUSED/STOPPED status
+    base_state = dict(target_lot.algo_state or {})
+    if algo_state_builder is not None:
+        override_state = dict(algo_state_builder(synced_target.qty, synced_target.avg_price, base_state) or {})
+    elif algo_state_override is not None:
+        override_state = dict(algo_state_override)
     else:
-        new_qty = int(target_lot.qty) + effective_qty
-        new_avg = (
-            (int(target_lot.qty) * float(target_lot.avg_price) + effective_qty * unit_price) / new_qty
-            if new_qty > 0
-            else unit_price
-        )
-        synced_target = Lot(
-            lot_id=target_lot.lot_id,
-            symbol=target_lot.symbol,
-            market=target_lot.market,
-            algo_id=target_lot.algo_id,
-            algo_version=target_lot.algo_version,
-            buy_date=target_lot.buy_date,
-            qty=new_qty,
-            avg_price=round(new_avg, 4),
-            status=LotStatus.OPEN,
-            params_snapshot=dict(target_lot.params_snapshot),
-            algo_state=dict(target_lot.algo_state),
-            entry_conditions=list(target_lot.entry_conditions),
-            note=target_lot.note,
-        )
+        override_state = {}
 
-    if algo_state_override is not None:
-        synced_target.algo_state = dict(algo_state_override)
+    if override_state:
+        merged_state = {**base_state, **override_state}
+        if preserve_status and "status" in base_state:
+            merged_state["status"] = base_state["status"]
+        synced_target.algo_state = merged_state
+    else:
+        synced_target.algo_state = base_state
+
     if note:
-        synced_target.note = f"{synced_target.note} | {note} (+{effective_qty}주)".strip(" |")
+        synced_target.note = f"{note} (+{effective_qty}주 @ {unit_price:,.2f})"
 
+    cost_delta = (unit_price - float(manual_lot.avg_price)) * effective_qty
     audit = AuditRecord(
         ts=utc_now_iso(),
         actor=actor,
@@ -388,7 +418,7 @@ def merge_manual_lot_into_existing(
         detail=(
             f"source_lot={manual_lot.lot_id} (rem={remainder_qty}), "
             f"target_lot={target_lot.lot_id} (algo={target_lot.algo_id}, merged_qty={effective_qty}@{unit_price}, "
-            f"new_qty={synced_target.qty}, new_avg={synced_target.avg_price:.4f})"
+            f"new_qty={synced_target.qty}, new_avg={synced_target.avg_price:.4f}, cost_delta={cost_delta:+.4f})"
         ),
     )
     return [updated_manual, synced_target], new_fills, audit
