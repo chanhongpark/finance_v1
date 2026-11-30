@@ -374,7 +374,8 @@ def test_order_dialog_phase_transition_blocks_click_and_refreshes_options(tmp_pa
 
         open_order_confirmation_dialog(st.session_state["_test_services"], st.session_state["_test_sig"], allow_action_switch=True)
 
-    at = AppTest.from_function(_app_script)
+    # Cold first run imports order_dialog/plotly; the default 3s AppTest timeout is flaky on slower machines/CI
+    at = AppTest.from_function(_app_script, default_timeout=30)
     at.session_state["_test_services"] = services
     at.session_state["_test_sig"] = sig
 
