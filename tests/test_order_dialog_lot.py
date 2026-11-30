@@ -324,3 +324,78 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
     client.inquire_ccnl(order_no="99999", market="KR")
     assert ccnl_calls[-1][0] == "TTTC0081R"
     assert ccnl_calls[-1][1]["EXCG_ID_DVSN_CD"] == "KRX"
+
+
+def test_order_dialog_phase_transition_blocks_click_and_refreshes_options(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from core.algorithms.base import Signal
+    from core.data.cache_store import SharedMarketCache
+    from core.data.market_data_provider import HybridMarketDataProvider
+    from core.notifier.telegram import TelegramNotifier
+    from ui.auth import AppServices
+
+    ctx = UserContext(
+        "u_at",
+        UserCredentials(is_mock=True),
+        "sheet_at",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data",
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    kis = MockKISClient(ctx)
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(tmp_path / "shared"),
+        kis_client=kis,
+        fdr_listing_fn=lambda _m: pd.DataFrame([{"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"}]),
+    )
+    provider.register_symbol_names("KR", {"005930": "삼성전자"})
+    services = AppServices(ctx=ctx, sheet=sheet, kis=kis, data_provider=provider, notifier=TelegramNotifier(ctx, dry_run=True))
+
+    sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="kr_monthly_trend",
+        algo_version="1.0.0",
+        symbol="005930",
+        market=Market.KR,
+        price_type=PriceType.LIMIT,
+        price=70_000.0,
+        qty=2,
+        ts="2026-11-30T06:50:00Z",
+    )
+
+    current_phase = {"val": "AFTER_CLOSE"}
+    monkeypatch.setattr("ui.components.order_dialog.kr_after_hours_phase", lambda: current_phase["val"])
+    monkeypatch.setattr("ui.components.order_dialog._render_evidence_chart", lambda *a, **kw: None)
+
+    def _app_script():
+        import streamlit as st
+        from ui.components.order_dialog import open_order_confirmation_dialog
+
+        open_order_confirmation_dialog(st.session_state["_test_services"], st.session_state["_test_sig"], allow_action_switch=True)
+
+    at = AppTest.from_function(_app_script)
+    at.session_state["_test_services"] = services
+    at.session_state["_test_sig"] = sig
+
+    # 1. Open at 15:50 (AFTER_CLOSE) -> selectbox shows 장후시간외종가
+    at.run()
+    assert not at.exception
+    assert at.selectbox[0].value == PriceType.AFTER_HOURS_CLOSE
+
+    # 2. Time crosses 16:00 (AFTER_MARKET) right as user clicks "확인 후 주문 실행"
+    #    -> MUST refresh options to 애프터마켓지정가, show warning, and NOT submit any order!
+    current_phase["val"] = "AFTER_MARKET"
+    ok_btn = next(b for b in at.button if b.label == "확인 후 주문 실행")
+    ok_btn.click().run()
+    assert not at.exception
+    assert at.selectbox[0].value == PriceType.AFTER_MARKET_LIMIT
+    assert any("시간대가 변경" in w.value for w in at.warning)
+    assert len(kis.placed_orders) == 0
+
+    # 3. User reviews updated option and clicks "확인 후 주문 실행" again -> now executes cleanly!
+    ok_btn2 = next(b for b in at.button if b.label == "확인 후 주문 실행")
+    ok_btn2.click().run()
+    assert not at.exception
+    assert len(kis.placed_orders) == 1
+    assert kis.placed_orders[0]["price_type"] == PriceType.AFTER_MARKET_LIMIT.value

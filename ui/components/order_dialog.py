@@ -482,7 +482,8 @@ def open_order_confirmation_dialog(
         st.session_state[phase_key] = live_phase
     elif st.session_state[phase_key] != live_phase:
         st.session_state[phase_key] = live_phase
-        st.session_state.pop(ptype_key, None)
+        for side_name in ("BUY", "SELL"):
+            st.session_state.pop(f"ptype_{k}_{side_name}", None)
         phase_switched = True
 
     opened_phase = st.session_state[phase_key]
@@ -554,6 +555,9 @@ def open_order_confirmation_dialog(
             default_buy_qty = 1 if (allow_action_switch and signal.action == SignalAction.SELL) else int(signal.qty or 0)
             st.session_state[qty_key] = default_buy_qty
             st.session_state[amt_key] = float(default_buy_qty * ref_price)
+        elif phase_switched:
+            # Keep buy amount input in sync when phase transition resets the order type / ref price
+            st.session_state[amt_key] = float(int(st.session_state[qty_key]) * ref_price)
 
         c_qty, c_amt = st.columns(2)
         c_qty.number_input("주문 수량 (주)", min_value=0, step=1, key=qty_key, on_change=_on_qty_change)
@@ -608,10 +612,21 @@ def open_order_confirmation_dialog(
             "KIS 주문을 실행할 수 없습니다. Secrets 설정을 확인해 주세요."
         )
 
+    def _clear_dialog_state() -> None:
+        for key in (
+            qty_key,
+            amt_key,
+            action_key,
+            price_key,
+            phase_key,
+            f"ptype_{k}_BUY",
+            f"ptype_{k}_SELL",
+        ):
+            st.session_state.pop(key, None)
+
     c_cancel, c_ok = st.columns(2)
     if c_cancel.button("취소", width="stretch"):
-        for key in (qty_key, amt_key, action_key, ptype_key, price_key, phase_key):
-            st.session_state.pop(key, None)
+        _clear_dialog_state()
         st.rerun()
 
     if c_ok.button("확인 후 주문 실행", type="primary", width="stretch", disabled=qty <= 0 or live_kis_without_sheet):
@@ -622,7 +637,8 @@ def open_order_confirmation_dialog(
             phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=kr_after_hours_phase())
             if phase_err:
                 st.session_state.pop(phase_key, None)
-                st.session_state.pop(ptype_key, None)
+                for side_name in ("BUY", "SELL"):
+                    st.session_state.pop(f"ptype_{k}_{side_name}", None)
                 st.error(phase_err)
                 return
 
@@ -642,6 +658,5 @@ def open_order_confirmation_dialog(
             st.toast(f"✅ {outcome.message} (주문번호: {outcome.order_no})")
         else:
             st.toast(f"⚠️ [{outcome.decision}] {outcome.message}")
-        for key in (qty_key, amt_key, action_key, ptype_key, price_key, phase_key):
-            st.session_state.pop(key, None)
+        _clear_dialog_state()
         st.rerun()
