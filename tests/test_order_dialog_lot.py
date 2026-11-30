@@ -199,8 +199,8 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
     assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 40, 0, tzinfo=KST)) == "AFTER_CLOSE"
     assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 59, 59, tzinfo=KST)) == "AFTER_CLOSE"
     assert kr_after_hours_phase(datetime(2026, 11, 30, 16, 0, 0, tzinfo=KST)) == "AFTER_MARKET"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 20, 0, 0, tzinfo=KST)) == "AFTER_MARKET"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 20, 0, 1, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 19, 59, 59, tzinfo=KST)) == "AFTER_MARKET"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 20, 0, 0, tzinfo=KST)) is None
     assert kr_after_hours_phase(datetime(2026, 11, 28, 15, 50, tzinfo=KST)) is None  # Saturday
 
     # 2. Only phase-valid order types are offered (hidden during regular hours, exclusive per after-hours phase)
@@ -236,6 +236,7 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
     monkeypatch.setattr(client, "get_access_token", lambda: "tok")
 
     sent_bodies: list[dict] = []
+    sent_tr_ids: list[str] = []
 
     class FakeResp:
         def raise_for_status(self) -> None:
@@ -246,21 +247,59 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
 
     def fake_post(url, headers=None, json=None, timeout=None):
         sent_bodies.append(dict(json))
+        sent_tr_ids.append(str((headers or {}).get("tr_id", "")))
         return FakeResp()
 
     monkeypatch.setattr("core.kis.client.requests.post", fake_post)
 
     res1 = client.place_order("005930", "SELL", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_HOURS_CLOSE.value)
     assert res1["success"] is True
+    assert sent_tr_ids[-1] == "TTTC0011U"
     assert sent_bodies[-1]["ORD_DVSN"] == "06"
     assert sent_bodies[-1]["ORD_UNPR"] == "0"
+    assert sent_bodies[-1]["EXCG_ID_DVSN_CD"] == "KRX"
 
     res2 = client.place_order("005930", "BUY", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_MARKET_LIMIT.value)
     assert res2["success"] is True
+    assert sent_tr_ids[-1] == "TTTC0012U"
     assert sent_bodies[-1]["ORD_DVSN"] == "41"
     assert sent_bodies[-1]["ORD_UNPR"] == "71000"
+    assert sent_bodies[-1]["EXCG_ID_DVSN_CD"] == "KRX"
 
     res3 = client.place_order("005930", "SELL", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_MARKET_BEST.value)
     assert res3["success"] is True
     assert sent_bodies[-1]["ORD_DVSN"] == "44"
     assert sent_bodies[-1]["ORD_UNPR"] == "0"
+
+    # 4. OrderService live-KIS 3b guard blocks after-hours order types outside their valid window
+    class FakePersistentSheet(UserSheetManager):
+        @property
+        def is_in_memory(self) -> bool:
+            return False
+
+    ctx_live = UserContext(
+        "u_live_guard",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_live_guard",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data_live",
+    )
+    sheet_live = FakePersistentSheet(ctx_live, InMemorySheetBackend(ctx_live.sheet_id))
+    sheet_live.save_user_settings(ctx_live.settings)
+    svc = OrderService(ctx_live, sheet_live, client)
+
+    monkeypatch.setattr("core.execution.order_service.kr_after_hours_phase", lambda: None)
+    from core.algorithms.base import Signal
+    bad_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="kr_monthly_trend",
+        algo_version="1.0.0",
+        symbol="005930",
+        market=Market.KR,
+        price_type=PriceType.AFTER_MARKET_LIMIT,
+        price=71_000.0,
+        qty=1,
+    )
+    out = svc.execute_signal(bad_sig, user_confirmed=True)
+    assert out.executed is False
+    assert out.decision == "ORDER_FAILED"

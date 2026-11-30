@@ -278,9 +278,9 @@ class KISClient:
         side_u = side.upper()
         if market.upper() == "KR":
             if side_u == "BUY":
-                tr_id = "VTTC0802U" if self.ctx.is_mock else "TTTC0802U"
+                tr_id = "VTTC0012U" if self.ctx.is_mock else "TTTC0012U"
             else:
-                tr_id = "VTTC0801U" if self.ctx.is_mock else "TTTC0801U"
+                tr_id = "VTTC0011U" if self.ctx.is_mock else "TTTC0011U"
             ord_dvsn = KR_ORD_DVSN.get(price_type)
             if ord_dvsn is None:
                 return {"success": False, "order_no": "", "message": f"국내 주식에서 지원하지 않는 주문유형: {price_type}"}
@@ -292,6 +292,7 @@ class KISClient:
                 "ORD_DVSN": ord_dvsn,
                 "ORD_QTY": str(int(qty)),
                 "ORD_UNPR": str(int(round(price))) if send_price else "0",
+                "EXCG_ID_DVSN_CD": "KRX",
             }
             url = f"{self.base_url}/uapi/domestic-stock/v1/trading/order-cash"
             resp = requests.post(url, headers=self._headers(tr_id), json=body, timeout=self.timeout)

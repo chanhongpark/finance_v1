@@ -605,11 +605,14 @@ def open_order_confirmation_dialog(
         st.rerun()
 
     if c_ok.button("확인 후 주문 실행", type="primary", width="stretch", disabled=qty <= 0 or live_kis_without_sheet):
-        # Re-check the live phase right before submission so boundary crossings block instead of silently switching
+        # Re-check the live phase right before submission so boundary crossings block instead of silently switching.
+        # Clear stale phase/ptype keys on mismatch so reopening (even after X/ESC close) immediately refreshes.
         if is_kr:
             live_phase = kr_after_hours_phase()
             phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=live_phase)
             if phase_err:
+                st.session_state.pop(phase_key, None)
+                st.session_state.pop(ptype_key, None)
                 st.error(phase_err)
                 return
 

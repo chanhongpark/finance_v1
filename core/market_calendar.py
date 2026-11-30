@@ -131,7 +131,7 @@ def kr_after_hours_phase(dt: Optional[datetime] = None) -> Optional[str]:
     t = kst_dt.time()
     if time(15, 40) <= t < time(16, 0):
         return "AFTER_CLOSE"
-    if time(16, 0) <= t <= time(20, 0):
+    if time(16, 0) <= t < time(20, 0):
         return "AFTER_MARKET"
     return None
 
