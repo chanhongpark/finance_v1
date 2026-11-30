@@ -323,7 +323,7 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
     monkeypatch.setattr("core.kis.client.requests.get", fake_get)
     client.inquire_ccnl(order_no="99999", market="KR")
     assert ccnl_calls[-1][0] == "TTTC0081R"
-    assert ccnl_calls[-1][1]["EXCG_ID_DVSN_CD"] == "KRX"
+    assert ccnl_calls[-1][1]["EXCG_ID_DVSN_CD"] == "ALL"
 
 
 def test_order_dialog_phase_transition_blocks_click_and_refreshes_options(tmp_path, monkeypatch):

@@ -4,9 +4,10 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from core.execution.order_service import OrderService
 from core.execution.runner import run_daily_reconciliation
 from core.ledger.calculator import calculate_algorithm_performance, recalculate_lot_from_fills
-from core.ledger.models import LotStatus
+from core.ledger.models import LotStatus, PendingOrderStatus
 from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
@@ -59,6 +60,33 @@ def render_dashboard(services: AppServices) -> None:
 
     if b2.button("➕ 기존 보유종목 수동 등록", width="stretch", help="매수 히스토리가 없는 기존 보유 종목을 원장에 직접 등록합니다."):
         open_lot_editor_dialog(services, manual_lot=None)
+
+    pending_orders = [
+        po for po in services.sheet.load_pending_orders()
+        if po.status in {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+    ]
+    if pending_orders:
+        with st.container(border=True):
+            p_l, p_r = st.columns([4, 1])
+            p_l.markdown(f"**⏳ 체결 대기 / 미정산 주문 ({len(pending_orders)}건)** — 체결 완료 시 아래 버튼 또는 KIS 보유잔고 동기화로 원장에 반영됩니다.")
+            if p_r.button("🔄 체결 정산 확인", key="sync_pending_btn", type="primary", use_container_width=True):
+                order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
+                settled = order_svc.sync_pending_orders(markets=("KR", "US"))
+                if order_svc.last_sync_had_errors:
+                    st.toast("⚠️ 일부 체결 조회 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+                elif settled:
+                    st.toast(f"✅ {len(settled)}건의 체결이 원장에 반영되었습니다.")
+                else:
+                    st.toast("ℹ️ 아직 새로 체결 확인된 주문이 없습니다.")
+                st.rerun()
+            for po in pending_orders:
+                sym_disp = services.data_provider.format_symbol_display(po.symbol, po.market)
+                side_icon = "🟢 매수" if po.side == "BUY" else "🔴 매도"
+                st.caption(
+                    f"- {side_icon} **{sym_disp}** ({po.market}) · `{po.algo_id}` · "
+                    f"체결 {po.recorded_filled_qty}/{po.req_qty}주 @ {po.limit_price:,.2f} · "
+                    f"주문번호 `{po.order_no}` ({po.order_date})"
+                )
 
     lots = services.sheet.load_lots()
     fills = services.sheet.load_fills()

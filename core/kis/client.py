@@ -378,7 +378,7 @@ class KISClient:
                 "INQR_DVSN_1": "",
                 "CTX_AREA_FK100": "",
                 "CTX_AREA_NK100": "",
-                "EXCG_ID_DVSN_CD": "KRX",
+                "EXCG_ID_DVSN_CD": "KRX" if self.ctx.is_mock else "ALL",
             }
             resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
             resp.raise_for_status()
