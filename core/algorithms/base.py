@@ -83,17 +83,36 @@ def get_supported_price_types(
 ) -> List[PriceType]:
     """
     Return selectable PriceTypes for (market, side).
-    For KR, after-hours types (장후시간외종가 / 시간외단일가) are hidden during regular hours
-    and prepended only when `kr_after_hours` is 'AFTER_CLOSE' or 'SINGLE_PRICE'.
+    For KR, returns ONLY the order type(s) actually accepted in the active session phase:
+    - 'AFTER_CLOSE' (15:40~16:00): [AFTER_HOURS_CLOSE]
+    - 'SINGLE_PRICE' (16:00~18:00): [AFTER_HOURS_SINGLE]
+    - None (regular / other): regular 5 types
     """
     mkt = market.upper()
-    base = list(SUPPORTED_PRICE_TYPES[(mkt, side.upper())])
     if mkt == "KR":
         if kr_after_hours == "AFTER_CLOSE":
-            return [PriceType.AFTER_HOURS_CLOSE, PriceType.AFTER_HOURS_SINGLE] + base
+            return [PriceType.AFTER_HOURS_CLOSE]
         if kr_after_hours == "SINGLE_PRICE":
-            return [PriceType.AFTER_HOURS_SINGLE, PriceType.AFTER_HOURS_CLOSE] + base
-    return base
+            return [PriceType.AFTER_HOURS_SINGLE]
+    return list(SUPPORTED_PRICE_TYPES[(mkt, side.upper())])
+
+
+def validate_price_type_for_phase(
+    market: str,
+    side: str,
+    price_type: PriceType,
+    *,
+    kr_after_hours: Optional[str] = None,
+) -> Optional[str]:
+    """Return an error message if `price_type` is not allowed in the current phase, else None."""
+    allowed = get_supported_price_types(market, side, kr_after_hours=kr_after_hours)
+    if price_type not in allowed:
+        allowed_labels = ", ".join(p.value for p in allowed)
+        return (
+            f"현재 시간대에서는 '{price_type.value}' 주문을 제출할 수 없습니다 "
+            f"(현재 허용 유형: {allowed_labels}). 팝업을 닫고 다시 열어 주세요."
+        )
+    return None
 
 
 @dataclass(frozen=True)

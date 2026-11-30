@@ -27,6 +27,7 @@ from core.algorithms.base import (
     Signal,
     SignalAction,
     get_supported_price_types,
+    validate_price_type_for_phase,
 )
 from core.execution.order_service import OrderService
 from core.indicators import calculate_technical_indicators, resample_to_monthly
@@ -469,16 +470,20 @@ def open_order_confirmation_dialog(
     st.caption(f"담당 알고리즘 `{signal.algo_id}` (v{signal.algo_version}) · 판단 사유: {signal.reason_text}")
 
     # --- Order type & price ---
-    after_hours_phase = kr_after_hours_phase() if is_kr else None
-    supported = get_supported_price_types(market, action.value, kr_after_hours=after_hours_phase)
-    if after_hours_phase is not None:
-        # After KR regular close, default to the active after-hours order type (index 0)
+    # Pin after-hours phase when the dialog first opens so crossing a time boundary
+    # (e.g. 15:39->15:40 or 15:59->16:00) never silently swaps the user's selected order type.
+    phase_key = f"ah_phase_{k}"
+    if phase_key not in st.session_state:
+        st.session_state[phase_key] = kr_after_hours_phase() if is_kr else None
+    opened_phase = st.session_state[phase_key]
+    supported = get_supported_price_types(market, action.value, kr_after_hours=opened_phase)
+    if opened_phase is not None:
         default_type = supported[0]
         st.caption("🕒 현재 국내 장마감 이후 시간외 매매 시간입니다 (15:40~16:00 장후시간외종가 · 16:00~18:00 시간외단일가).")
     else:
         default_type = signal.price_type if signal.price_type in supported else supported[0]
     base_price = float(signal.price or 0.0)
-    ptype_key = f"ptype_{k}_{action.value}_{after_hours_phase or 'reg'}"
+    ptype_key = f"ptype_{k}_{action.value}"
     price_key = f"price_{k}"
     qty_key = f"qty_{k}_{action.value}"
     amt_key = f"amt_{k}_{action.value}"
@@ -594,9 +599,19 @@ def open_order_confirmation_dialog(
 
     c_cancel, c_ok = st.columns(2)
     if c_cancel.button("취소", width="stretch"):
+        for key in (qty_key, amt_key, action_key, ptype_key, price_key, phase_key):
+            st.session_state.pop(key, None)
         st.rerun()
 
     if c_ok.button("확인 후 주문 실행", type="primary", width="stretch", disabled=qty <= 0 or live_kis_without_sheet):
+        # Re-check the live phase right before submission so boundary crossings block instead of silently switching
+        if is_kr:
+            live_phase = kr_after_hours_phase()
+            phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=live_phase)
+            if phase_err:
+                st.error(phase_err)
+                return
+
         reason = active_signal.reason_text
         if allow_action_switch:
             reason = "대시보드 보유종목 직접 매도" if action == SignalAction.SELL else "대시보드 보유종목 직접 추가매수"
@@ -613,6 +628,6 @@ def open_order_confirmation_dialog(
             st.toast(f"✅ {outcome.message} (주문번호: {outcome.order_no})")
         else:
             st.toast(f"⚠️ [{outcome.decision}] {outcome.message}")
-        for key in (qty_key, amt_key, action_key, ptype_key, price_key):
+        for key in (qty_key, amt_key, action_key, ptype_key, price_key, phase_key):
             st.session_state.pop(key, None)
         st.rerun()

@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
-from core.algorithms.base import Market, PriceType, Signal, SignalAction
+from core.algorithms.base import Market, PriceType, Signal, SignalAction, validate_price_type_for_phase
 from core.context import ExecutionMode, UserContext
 from core.kis.client import MockKISClient
 from core.ledger.calculator import allocate_sell_across_lots, apply_fills_to_lot
+from core.market_calendar import kr_after_hours_phase
 from core.ledger.models import (
     AuditRecord,
     Fill,
@@ -200,6 +201,22 @@ class OrderService:
                 AuditRecord(utc_now_iso(), self.ctx.user_id, "ORDER_BLOCKED_NO_SHEET", msg)
             )
             return ExecutionOutcome(False, "BLOCKED_NO_SHEET", msg)
+
+        # 3b. Block KR after-hours order types outside their valid KRX time windows on live KIS
+        if (
+            not isinstance(self.kis, MockKISClient)
+            and signal.market == Market.KR
+            and signal.price_type in {PriceType.AFTER_HOURS_CLOSE, PriceType.AFTER_HOURS_SINGLE}
+        ):
+            phase_err = validate_price_type_for_phase(
+                signal.market.value,
+                signal.action.value,
+                signal.price_type,
+                kr_after_hours=kr_after_hours_phase(),
+            )
+            if phase_err:
+                self._record_signal(signal, "ORDER_FAILED")
+                return ExecutionOutcome(False, "ORDER_FAILED", phase_err)
 
         # 4. Place broker order
         qty = int(signal.qty or 0)

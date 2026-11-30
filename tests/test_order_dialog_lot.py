@@ -188,32 +188,40 @@ def test_dashboard_lot_order_executes_partial_sell_and_additional_buy():
 
 def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch):
     from datetime import datetime
-    from core.algorithms.base import get_supported_price_types
+    from core.algorithms.base import get_supported_price_types, validate_price_type_for_phase
     from core.kis.client import KISClient
     from core.market_calendar import KST, kr_after_hours_phase
 
-    # 1. Phase detection
+    # 1. Exact boundary phase detection
     assert kr_after_hours_phase(datetime(2026, 11, 30, 10, 0, tzinfo=KST)) is None
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 30, tzinfo=KST)) is None
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 50, tzinfo=KST)) == "AFTER_CLOSE"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 16, 10, tzinfo=KST)) == "SINGLE_PRICE"
-    assert kr_after_hours_phase(datetime(2026, 11, 30, 18, 30, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 30, 0, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 39, 59, tzinfo=KST)) is None
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 40, 0, tzinfo=KST)) == "AFTER_CLOSE"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 15, 59, 59, tzinfo=KST)) == "AFTER_CLOSE"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 16, 0, 0, tzinfo=KST)) == "SINGLE_PRICE"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 18, 0, 0, tzinfo=KST)) == "SINGLE_PRICE"
+    assert kr_after_hours_phase(datetime(2026, 11, 30, 18, 0, 1, tzinfo=KST)) is None
     assert kr_after_hours_phase(datetime(2026, 11, 28, 15, 50, tzinfo=KST)) is None  # Saturday
 
-    # 2. Hidden during regular hours, shown & prioritized after close
+    # 2. Only phase-valid order types are offered (hidden during regular hours, exclusive per after-hours phase)
     reg = get_supported_price_types("KR", "BUY", kr_after_hours=None)
     assert PriceType.AFTER_HOURS_CLOSE not in reg
     assert PriceType.AFTER_HOURS_SINGLE not in reg
 
     ac = get_supported_price_types("KR", "SELL", kr_after_hours="AFTER_CLOSE")
-    assert ac[0] == PriceType.AFTER_HOURS_CLOSE
-    assert ac[1] == PriceType.AFTER_HOURS_SINGLE
+    assert ac == [PriceType.AFTER_HOURS_CLOSE]
     assert PriceType.AFTER_HOURS_CLOSE.requires_price is False
     assert PriceType.AFTER_HOURS_SINGLE.requires_price is True
 
     sp = get_supported_price_types("KR", "BUY", kr_after_hours="SINGLE_PRICE")
-    assert sp[0] == PriceType.AFTER_HOURS_SINGLE
-    assert sp[1] == PriceType.AFTER_HOURS_CLOSE
+    assert sp == [PriceType.AFTER_HOURS_SINGLE]
+
+    # 2b. Boundary-crossing validation blocks mismatched order types instead of silently swapping
+    assert validate_price_type_for_phase("KR", "BUY", PriceType.LIMIT, kr_after_hours="AFTER_CLOSE") is not None
+    assert validate_price_type_for_phase("KR", "SELL", PriceType.AFTER_HOURS_CLOSE, kr_after_hours="SINGLE_PRICE") is not None
+    assert validate_price_type_for_phase("KR", "BUY", PriceType.AFTER_HOURS_SINGLE, kr_after_hours=None) is not None
+    assert validate_price_type_for_phase("KR", "SELL", PriceType.AFTER_HOURS_CLOSE, kr_after_hours="AFTER_CLOSE") is None
+    assert validate_price_type_for_phase("KR", "BUY", PriceType.AFTER_HOURS_SINGLE, kr_after_hours="SINGLE_PRICE") is None
 
     # 3. KISClient sends ORD_DVSN 06 (ORD_UNPR="0") and 07 (priced)
     ctx = UserContext(
