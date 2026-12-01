@@ -73,7 +73,8 @@ def render_dashboard(services: AppServices) -> None:
                 order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
                 settled = order_svc.sync_pending_orders(markets=("KR", "US"))
                 if order_svc.last_sync_had_errors:
-                    st.toast("⚠️ 일부 체결 조회 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+                    err_detail = " / ".join(order_svc.last_sync_errors[:2])
+                    st.toast(f"⚠️ 체결 조회 오류: {err_detail}" if err_detail else "⚠️ 일부 체결 조회 중 오류가 발생했습니다.")
                 elif settled:
                     st.toast(f"✅ {len(settled)}건의 체결이 원장에 반영되었습니다.")
                 else:

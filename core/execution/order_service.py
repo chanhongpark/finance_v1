@@ -19,7 +19,7 @@ from core.algorithms.base import (
 from core.context import ExecutionMode, UserContext
 from core.kis.client import MockKISClient
 from core.ledger.calculator import allocate_sell_across_lots, apply_fills_to_lot
-from core.market_calendar import kr_after_hours_phase
+from core.market_calendar import kr_after_hours_phase, market_now
 from core.ledger.models import (
     AuditRecord,
     Fill,
@@ -154,6 +154,7 @@ class OrderService:
         self.risk = risk_manager or RiskManager(ctx, sheet_manager.load_user_settings())
         self.notifier = notifier or TelegramNotifier(ctx, dry_run=not ctx.credentials.telegram_bot_token)
         self.last_sync_had_errors: bool = False
+        self.last_sync_errors: List[str] = []
 
     def execute_signal(
         self,
@@ -247,7 +248,11 @@ class OrderService:
         order_no = str(order_res.get("order_no", "")).strip()
 
         # 5. Confirm filled quantity via inquire_ccnl (R5.5) — never assume filled when unmatched
-        today_str = date.today().strftime("%Y-%m-%d")
+        today_str = (
+            market_now("KR").date().strftime("%Y-%m-%d")
+            if signal.market == Market.KR
+            else date.today().strftime("%Y-%m-%d")
+        )
         now_iso = utc_now_iso()
         matched_row: Optional[Dict[str, Any]] = None
         filled_price = float(signal.price)
@@ -359,6 +364,7 @@ class OrderService:
         Persists each order's state immediately after settlement so partial loop failures never duplicate fills.
         """
         self.last_sync_had_errors = False
+        self.last_sync_errors = []
         if not hasattr(self.kis, "inquire_ccnl"):
             return []
         if getattr(self.sheet, "is_in_memory", False) and not isinstance(self.kis, MockKISClient):
@@ -373,8 +379,8 @@ class OrderService:
         if not pending:
             return []
 
-        today = date.today()
-        today_str = today.strftime("%Y-%m-%d")
+        today_kst = market_now("KR").date()
+        today_str = today_kst.strftime("%Y-%m-%d")
         now_iso = utc_now_iso()
         outcomes: List[ExecutionOutcome] = []
 
@@ -383,6 +389,7 @@ class OrderService:
                 ccnl_rows = self.kis.inquire_ccnl(order_no=po.order_no, market=po.market)
             except Exception as exc:
                 self.last_sync_had_errors = True
+                self.last_sync_errors.append(f"{po.symbol} ({po.order_no}): {exc}")
                 self.sheet.append_audit(
                     AuditRecord(now_iso, self.ctx.user_id, "PENDING_SYNC_ERROR", f"order_key={po.order_key}: {exc}")
                 )
@@ -401,6 +408,7 @@ class OrderService:
                     )
                 ]
                 order_dt = parse_date_str(po.order_date)
+                today = today_kst if po.market.upper() == "KR" else date.today()
                 if order_dt is not None:
                     # Day orders (LOC/limit) do not roll over across sessions;
                     # US session closes next morning KST, so allow +1 day buffer for US

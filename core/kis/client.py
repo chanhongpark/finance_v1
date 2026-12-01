@@ -17,6 +17,7 @@ import requests
 
 from core.context import UserContext
 from core.kis.rate_limiter import AccountRateLimiter
+from core.market_calendar import market_now
 
 logger = logging.getLogger(__name__)
 
@@ -342,9 +343,10 @@ class KISClient:
     def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
         """Query executions across a lookback window so timezone/LOC next-day fills are captured (R5.5)."""
         self.rate_limiter.acquire()
-        now = datetime.now()
-        start_str = (now - timedelta(days=max(0, int(lookback_days)))).strftime("%Y%m%d")
-        end_str = now.strftime("%Y%m%d")
+        mkt = market.upper()
+        now_local = market_now("KR") if mkt == "KR" else datetime.now()
+        start_str = (now_local - timedelta(days=max(0, int(lookback_days)))).strftime("%Y%m%d")
+        end_str = now_local.strftime("%Y%m%d")
 
         def _fmt_ord_dt(raw_dt: Any) -> str:
             s = str(raw_dt or "").strip()
@@ -360,9 +362,11 @@ class KISClient:
                 return "SELL"
             return ""
 
-        if market.upper() == "KR":
+        if mkt == "KR":
             tr_id = "VTTC0081R" if self.ctx.is_mock else "TTTC0081R"
             url = f"{self.base_url}/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
+            # Leave ODNO blank in KIS query because passing ODNO without ORD_GNO_BRNO
+            # or with stripped leading zeros causes KIS to return 0 rows; caller matches order_no in Python.
             params = {
                 "CANO": self.ctx.credentials.account_prefix,
                 "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
@@ -373,7 +377,7 @@ class KISClient:
                 "PDNO": "",
                 "CCLD_DVSN": "00",
                 "ORD_GNO_BRNO": "",
-                "ODNO": order_no,
+                "ODNO": "",
                 "INQR_DVSN_3": "00",
                 "INQR_DVSN_1": "",
                 "CTX_AREA_FK100": "",
@@ -382,7 +386,10 @@ class KISClient:
             }
             resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
             resp.raise_for_status()
-            rows = resp.json().get("output1", [])
+            body = resp.json()
+            if body.get("rt_cd") not in (None, "0"):
+                raise RuntimeError(f"KIS inquire-daily-ccld error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
+            rows = body.get("output1", [])
             return [
                 {
                     "order_no": str(r.get("odno", "")).strip(),
