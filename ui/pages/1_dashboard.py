@@ -1,6 +1,10 @@
 """Page 1: Dashboard — Open Lots, Manual Holding Onboarding/Reconciliation, Per-Algo Performance (R3.1, R5.7)."""
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Callable
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import streamlit as st
 
@@ -8,11 +12,18 @@ from core.execution.order_service import OrderService
 from core.execution.runner import run_daily_reconciliation
 from core.ledger.calculator import calculate_algorithm_performance, recalculate_lot_from_fills
 from core.ledger.models import LotStatus, PendingOrderStatus
+from core.market_calendar import is_market_regular_session_open, kr_after_hours_phase
 from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
 from ui.components.responsive_cards import compute_lot_guidance, render_lot_card
 
+
+_KST = ZoneInfo("Asia/Seoul")
+_PRICE_REFRESH_INTERVAL = "60s"
+_PENDING_DIALOG_KEY = "_dashboard_pending_dialog"
+# {(market, symbol): (price, fetched_at_kst)} — last fetched quote, reused while the market is closed
+_PRICE_CACHE_KEY = "_dashboard_live_price_cache"
 
 _DASHBOARD_COMPACT_CSS = """
 <style>
@@ -37,6 +48,8 @@ _DASHBOARD_COMPACT_CSS = """
 def render_dashboard(services: AppServices) -> None:
     st.markdown(_DASHBOARD_COMPACT_CSS, unsafe_allow_html=True)
     st.title("📊 대시보드")
+    # Filled by the auto-refreshing price fragment below (st.empty is replaced in place on each run).
+    last_updated_slot = st.empty()
 
     # Action bar: Reconcile KIS holdings + Manual holding registration
     b1, b2, _ = st.columns([2, 2, 3])
@@ -104,15 +117,6 @@ def render_dashboard(services: AppServices) -> None:
             "아래 카드의 **[알고리즘 연결]** 버튼을 눌러 담당 알고리즘과 초기 단계를 설정해 주세요."
         )
 
-    # Fetch live prices for open lots (cached via data_provider TTL)
-    live_prices: dict[tuple[str, str], float] = {}
-    for lot in open_lots:
-        key = (lot.market.upper(), lot.symbol)
-        if key not in live_prices:
-            quote = services.data_provider.get_live_quote(lot.symbol, market=lot.market)
-            price = float(quote.get("price", 0.0) or 0.0) if quote else 0.0
-            live_prices[key] = price
-
     # Overall summary (counts only — KRW/USD amounts are never summed together)
     kr_open = [l for l in open_lots if l.market.upper() == "KR"]
     us_open = [l for l in open_lots if l.market.upper() == "US"]
@@ -121,11 +125,87 @@ def render_dashboard(services: AppServices) -> None:
     s2.metric("🇰🇷 한국 주식", f"{len(kr_open)}건")
     s3.metric("🇺🇸 미국 주식", f"{len(us_open)}건")
 
+    _render_live_price_section(
+        services,
+        last_updated_slot,
+        lots,
+        fills,
+        kr_open,
+        us_open,
+        algo_configs,
+        user_settings.global_hard_stop_loss_pct,
+    )
+
+    # Dialogs requested from inside the auto-refresh fragment are opened here, at app scope,
+    # so the 1-minute fragment rerun does not close a dialog the user is working in.
+    pending_dialog: Callable[[], None] | None = st.session_state.pop(_PENDING_DIALOG_KEY, None)
+    if pending_dialog is not None:
+        pending_dialog()
+
+
+def _request_dialog(opener: Callable[[], None]) -> None:
+    """Queue a dialog to open at app scope and trigger a full rerun (escapes the fragment)."""
+    st.session_state[_PENDING_DIALOG_KEY] = opener
+    st.rerun()
+
+
+@st.fragment(run_every=_PRICE_REFRESH_INTERVAL)
+def _render_live_price_section(
+    services: AppServices,
+    last_updated_slot,
+    lots: list,
+    fills: list,
+    kr_open: list,
+    us_open: list,
+    algo_configs: dict,
+    global_hard_stop_loss_pct: float,
+) -> None:
+    """Partial rerun every minute: refresh live quotes and re-render only the price-dependent sections."""
+    # Fetch live quotes only while each market is trading (KR regular 09:00~15:30 + after-hours
+    # 15:40~20:00 KST, US regular 09:30~16:00 ET, holidays excluded). Outside the session the last fetched price is reused;
+    # a symbol with no cached price yet is fetched once so the cards still show a price.
+    now = datetime.now(_KST)
+    session_open = {
+        "KR": is_market_regular_session_open("KR") or kr_after_hours_phase() is not None,
+        "US": is_market_regular_session_open("US"),
+    }
+    price_cache: dict[tuple[str, str], tuple[float, datetime]] = st.session_state.setdefault(_PRICE_CACHE_KEY, {})
+    live_prices: dict[tuple[str, str], float] = {}
+    failed = 0
+    for lot in [*kr_open, *us_open]:
+        key = (lot.market.upper(), lot.symbol)
+        if key in live_prices:
+            continue
+        cached = price_cache.get(key)
+        if cached is not None and cached[0] > 0 and not session_open.get(key[0], False):
+            live_prices[key] = cached[0]
+            continue
+        quote = services.data_provider.get_live_quote(lot.symbol, market=lot.market)
+        price = float(quote.get("price", 0.0) or 0.0) if quote else 0.0
+        if price > 0:
+            price_cache[key] = (price, now)
+            live_prices[key] = price
+        else:
+            failed += 1
+            live_prices[key] = cached[0] if cached is not None else 0.0
+
+    def _market_status(mkt: str, flag: str, lots_in_market: list) -> str:
+        times = [price_cache[(mkt, l.symbol)][1] for l in lots_in_market if (mkt, l.symbol) in price_cache]
+        last = max(times).strftime("%m-%d %H:%M:%S") if times else "-"
+        state = "장중 · 1분마다 갱신" if session_open[mkt] else "장 마감 · 조회 중지"
+        return f"{flag} {last} ({state})"
+
+    fail_note = f" · ⚠️ 시세 조회 실패 {failed}종목" if failed else ""
+    last_updated_slot.caption(
+        "🕒 마지막 시세 업데이트 (KST): "
+        f"{_market_status('KR', '🇰🇷', kr_open)} · {_market_status('US', '🇺🇸', us_open)}{fail_note}"
+    )
+
     tab_kr, tab_us = st.tabs([f"🇰🇷 한국 주식 ({len(kr_open)})", f"🇺🇸 미국 주식 ({len(us_open)})"])
     with tab_kr:
-        _render_market_section(services, "KR", lots, fills, kr_open, live_prices, algo_configs, user_settings.global_hard_stop_loss_pct)
+        _render_market_section(services, "KR", lots, fills, kr_open, live_prices, algo_configs, global_hard_stop_loss_pct)
     with tab_us:
-        _render_market_section(services, "US", lots, fills, us_open, live_prices, algo_configs, user_settings.global_hard_stop_loss_pct)
+        _render_market_section(services, "US", lots, fills, us_open, live_prices, algo_configs, global_hard_stop_loss_pct)
 
 
 def _render_market_section(
@@ -189,18 +269,22 @@ def _render_market_section(
                     algo_configs=algo_configs,
                     global_hard_stop_loss_pct=global_hard_stop_loss_pct,
                 )
-                open_order_confirmation_dialog(
-                    services,
-                    sig,
-                    allow_action_switch=True,
-                    max_sell_qty=target_metrics.remaining_qty,
+                _request_dialog(
+                    lambda: open_order_confirmation_dialog(
+                        services,
+                        sig,
+                        allow_action_switch=True,
+                        max_sell_qty=target_metrics.remaining_qty,
+                    )
                 )
 
             render_lot_card(
                 lot=lot,
                 metrics=metrics,
                 current_price=curr_price if curr_price > 0 else None,
-                on_map_click=lambda target_lot: open_lot_editor_dialog(services, manual_lot=target_lot),
+                on_map_click=lambda target_lot: _request_dialog(
+                    lambda: open_lot_editor_dialog(services, manual_lot=target_lot)
+                ),
                 on_order_click=_open_lot_order,
                 symbol_name=services.data_provider.get_symbol_name(lot.symbol, lot.market),
                 guidance_items=guidance,
