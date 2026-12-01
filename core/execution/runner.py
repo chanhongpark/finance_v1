@@ -146,6 +146,29 @@ def _run_market_screening(
         if exit_sig is not None:
             sell_signals.append(exit_sig)
 
+    # Drop staged split signals (Fujimoto) whose (symbol, algo, side) already has an unfilled order,
+    # since the lot's stage is only advanced once that order fills.
+    pending_keys = {
+        (
+            po.symbol.strip().upper() if market == Market.US else po.symbol.strip(),
+            po.algo_id,
+            po.side.upper(),
+        )
+        for po in sheet_manager.load_pending_orders()
+        if po.status in {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+        and po.market.upper() == mkt_str
+    }
+
+    def _not_pending(sig: Signal) -> bool:
+        if "next_entry_stage" not in sig.metadata and "next_exit_stage" not in sig.metadata:
+            return True
+        sym = sig.symbol.strip().upper() if market == Market.US else sig.symbol.strip()
+        return (sym, sig.algo_id, sig.action.value) not in pending_keys
+
+    if pending_keys:
+        buy_signals = [s for s in buy_signals if _not_pending(s)]
+        sell_signals = [s for s in sell_signals if _not_pending(s)]
+
     return {"buy": buy_signals, "sell": sell_signals}
 
 

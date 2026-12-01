@@ -102,6 +102,66 @@ def test_kr_fujimoto_126_split_entry_and_exit_stages() -> None:
     assert exit_sig.metadata["next_exit_stage"] == 3
 
 
+def _fujimoto_df(prices):
+    base = date(2026, 6, 1)
+    return pd.DataFrame(
+        [
+            {"date": (base + timedelta(days=i)).strftime("%Y-%m-%d"), "open": p, "high": p + 50, "low": p - 50, "close": p, "volume": 1000}
+            for i, p in enumerate(prices)
+        ]
+    )
+
+
+def test_kr_fujimoto_126_cloud_exit_only_after_stage3_entry() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+    # Long downtrend then small rebound: price stays well below cloud_bottom, MACD hist turning positive
+    df = _fujimoto_df([20000 - i * 100 for i in range(80)] + [12100, 12150])
+
+    # Stage 1 lot entered below the cloud (as Stage 1 always is) -> no cloud-bottom exit, no stop loss
+    stage1_lot = Lot("l_s1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=12100.0, algo_state={"entry_stage": 1, "exit_stage": 0})
+    assert algo.evaluate_exit(stage1_lot, df) is None
+
+    stage2_lot = Lot("l_s2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=12100.0, algo_state={"entry_stage": 2, "exit_stage": 0})
+    assert algo.evaluate_exit(stage2_lot, df) is None
+
+    # After Stage 3 (cloud breakout) entry, falling below cloud_bottom ends the trend -> full exit
+    stage3_lot = Lot("l_s3", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=12100.0, algo_state={"entry_stage": 3, "exit_stage": 0})
+    sig = algo.evaluate_exit(stage3_lot, df)
+    assert sig is not None
+    assert sig.action.value == "SELL"
+    assert sig.qty == 9
+    assert sig.metadata["next_exit_stage"] == 3
+    assert "구름대 하단" in sig.reason_text
+
+    # US variant inherits the same gating
+    us_algo = default_registry.require("us_fujimoto_126")
+    us_lot = Lot("l_us_s1", "NVDA", "US", "us_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=12100.0, algo_state={"entry_stage": 1, "exit_stage": 0})
+    assert us_algo.evaluate_exit(us_lot, df) is None
+
+
+def test_kr_fujimoto_126_macd_negative_fallback_only_after_stage2_entry() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+    # Rebound pushes MACD hist positive, then a pullback: hist crossed below 0 one bar ago and stays negative now
+    df = _fujimoto_df(
+        [20000 - i * 100 for i in range(80)]
+        + [12100, 12300, 12500, 12700, 12600, 12400, 12200, 12000, 11800, 11600, 11500, 11450, 11420]
+    )
+
+    stage1_lot = Lot("l_m1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=11500.0, algo_state={"entry_stage": 1, "exit_stage": 0})
+    assert algo.evaluate_exit(stage1_lot, df) is None
+
+    stage2_lot = Lot("l_m2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 0})
+    sig = algo.evaluate_exit(stage2_lot, df)
+    assert sig is not None
+    assert sig.metadata["next_exit_stage"] == 2
+
+    # A fresh MACD cross-down still triggers the 2nd exit at any entry stage
+    cross_df = df.iloc[:-1].reset_index(drop=True)
+    sig_cross = algo.evaluate_exit(stage1_lot, cross_df)
+    assert sig_cross is not None
+    assert sig_cross.metadata["next_exit_stage"] == 2
+
+
 def test_us_monthly_trend_and_fujimoto_use_usd_pricing() -> None:
     # US Monthly Trend: 12 monthly bars in USD with decimal prices
     closes = [100.0] * 10 + [98.5, 106.25]
@@ -210,3 +270,62 @@ def test_run_us_screening_generates_buy_and_sell_excluding_infinite_buying(tmp_p
         include_live_quotes_for_candidates=False,
     )
     assert any(s.symbol == "MSFT" and s.algo_id == "us_fujimoto_126" and s.market == Market.US for s in result2["buy"])
+
+
+def test_kr_fujimoto_126_no_addon_buy_after_exit_started() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+    # Bar 80 is a MACD golden cross (hist -1.34 -> +5.14) -> Stage 2 add-on for a Stage 1 lot
+    df = _fujimoto_df([20000 - i * 100 for i in range(80)] + [12100])
+
+    fresh = Lot("l_g1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=4, avg_price=12000.0, algo_state={"entry_stage": 1, "exit_stage": 0})
+    sig = algo.evaluate_entry("005930", df, extra={"existing_lot": fresh})
+    assert sig is not None
+    assert sig.metadata["next_entry_stage"] == 2
+
+    # Exits already started on the lot -> no more split-buys (option A)
+    exiting = Lot("l_g2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=3, avg_price=12000.0, algo_state={"entry_stage": 1, "exit_stage": 1})
+    assert algo.evaluate_entry("005930", df, extra={"existing_lot": exiting}) is None
+
+
+def test_screening_skips_fujimoto_signal_with_pending_order(tmp_path) -> None:
+    from core.context import UserContext, UserCredentials
+    from core.data.cache_store import SharedMarketCache
+    from core.data.market_data_provider import HybridMarketDataProvider
+    from core.execution.runner import run_us_screening
+    from core.ledger.models import PendingOrder, PendingOrderStatus
+    from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+
+    ctx = UserContext(
+        user_id="tester_po",
+        sheet_id="sheet_po",
+        credentials=UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01"),
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend("sheet_po"))
+    sheet.ensure_schema()
+
+    base = date(2026, 9, 1)
+    prices = [100.0 - i * 2.5 for i in range(28)] + [30.0, 34.5]
+    df = pd.DataFrame([
+        {"date": (base + timedelta(days=i)).strftime("%Y-%m-%d"), "open": p, "high": p + 0.5, "low": p - 0.5, "close": p, "volume": 1000}
+        for i, p in enumerate(prices)
+    ])
+
+    def _screen(cache_dir):
+        return run_us_screening(
+            ctx=ctx,
+            sheet_manager=sheet,
+            data_provider=HybridMarketDataProvider(
+                cache=SharedMarketCache(shared_dir=cache_dir), kis_client=None, fdr_reader=lambda sym, s, e: df
+            ),
+            universe_symbols=["msft"],
+            include_live_quotes_for_candidates=False,
+        )
+
+    assert any(s.symbol == "MSFT" and s.algo_id == "us_fujimoto_126" for s in _screen(tmp_path / "a")["buy"])
+
+    sheet.upsert_pending_orders([
+        PendingOrder("0001", "MSFT", "US", "us_fujimoto_126", "1.0.0", "BUY", req_qty=1, limit_price=34.5,
+                     status=PendingOrderStatus.SUBMITTED, order_date="2026-10-01", metadata={"next_entry_stage": 1})
+    ])
+    result = _screen(tmp_path / "b")
+    assert not any(s.symbol == "MSFT" and s.algo_id == "us_fujimoto_126" for s in result["buy"])

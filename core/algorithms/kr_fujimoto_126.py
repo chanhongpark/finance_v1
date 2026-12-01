@@ -10,6 +10,17 @@ Exit stages (reverse 1 : 2 : 6, migrated from dalpan_kis/core/indicators.py):
 - Exit 1 (1/9): RSI(14) overbought >= 70 then drops below 70 (or profit >= 3% & RSI turning down below tenkan)
 - Exit 2 (2/9): MACD Dead Cross (macd_hist < 0)
 - Exit 3 (6/9, all remaining): Close breaks below Ichimoku cloud_bottom or stop loss
+
+Exit gating by entry stage:
+- Cloud-bottom exit applies only once Stage 3 (cloud breakout) has been entered. Stage 1/2 entries
+  happen below the cloud by design, so "below cloud_bottom" is not a trend-end signal for them.
+- The "MACD was positive within the last 10 bars and is now negative" fallback applies only once
+  Stage 2 (MACD golden cross) has been entered. A fresh MACD cross-down still counts at any stage.
+- Emergency stop loss applies at every stage and protects Stage 1/2 positions.
+
+Once any split exit has been executed on a lot (exit_stage > 0), no further split-buy stages are
+recommended for that lot; otherwise a later full position would keep a stale exit_stage and skip
+the 1st/2nd partial exits.
 """
 from __future__ import annotations
 
@@ -86,6 +97,10 @@ class KRFujimoto126Algorithm(Algorithm):
 
         existing_lot: Optional[Lot] = (extra or {}).get("existing_lot")
         curr_entry_stage = int(existing_lot.algo_state.get("entry_stage", 0)) if existing_lot else 0
+
+        # Once split exits have started on this lot, no further split-buys (avoids exit_stage lock-out)
+        if existing_lot is not None and int(existing_lot.algo_state.get("exit_stage", 0) or 0) > 0:
+            return None
 
         rsi_th = float(p["rsi_oversold"])
         unit_budget = float(p[self._budget_param_key]) / 9.0
@@ -210,12 +225,21 @@ class KRFujimoto126Algorithm(Algorithm):
         stop_loss = float(p["stop_loss_rate"])
         rsi_ob = float(p["rsi_overbought"])
         current_exit_stage = int(lot.algo_state.get("exit_stage", 0))
+        entry_stage = int(lot.algo_state.get("entry_stage", 1) or 1)
 
         recent_max_rsi = float(df["rsi14"].tail(6).iloc[:-1].max())
 
-        stage3_cloud = curr_price < cloud_bottom
+        # Cloud-bottom exit is a trend-end signal only after the cloud breakout entry (Stage 3).
+        stage3_cloud = entry_stage >= 3 and curr_price < cloud_bottom
         stage3_stop = pnl_rate <= stop_loss
-        stage2_macd = (prev_macd_hist >= 0.0 and macd_hist < 0.0) or (macd_hist < 0.0 and current_exit_stage < 2 and float(df["macd_hist"].tail(10).max()) > 0.0)
+        macd_cross_down = prev_macd_hist >= 0.0 and macd_hist < 0.0
+        macd_stayed_negative = (
+            entry_stage >= 2
+            and macd_hist < 0.0
+            and current_exit_stage < 2
+            and float(df["macd_hist"].tail(10).max()) > 0.0
+        )
+        stage2_macd = macd_cross_down or macd_stayed_negative
         stage1_rsi = (recent_max_rsi >= rsi_ob and curr_rsi < rsi_ob) or (
             pnl_rate >= 0.03 and recent_max_rsi >= (rsi_ob - 5.0) and curr_rsi < prev_rsi and curr_price < tenkan
         )

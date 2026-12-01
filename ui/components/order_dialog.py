@@ -75,6 +75,22 @@ def _signal_key(signal: Signal) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
 
 
+ORDERED_SIGNAL_KEYS = "ordered_signal_keys"
+# Outcomes after which a recommendation card must not be offered again in the same screening result
+_CONSUMED_DECISIONS = {"SUBMITTED", "REJECTED_STALE"}
+
+
+def is_signal_consumed(signal: Signal) -> bool:
+    """True when this recommendation was already ordered (or found stale) in this session."""
+    return _signal_key(signal) in st.session_state.get(ORDERED_SIGNAL_KEYS, set())
+
+
+def _mark_signal_consumed(signal: Signal) -> None:
+    keys = set(st.session_state.get(ORDERED_SIGNAL_KEYS, set()))
+    keys.add(_signal_key(signal))
+    st.session_state[ORDERED_SIGNAL_KEYS] = keys
+
+
 def _build_price_chart(
     df: pd.DataFrame,
     signal: Signal,
@@ -654,6 +670,8 @@ def open_order_confirmation_dialog(
         )
         svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
         outcome = svc.execute_signal(final_signal, user_confirmed=True)
+        if not allow_action_switch and (outcome.executed or outcome.decision in _CONSUMED_DECISIONS):
+            _mark_signal_consumed(signal)
         if outcome.executed:
             st.toast(f"✅ {outcome.message} (주문번호: {outcome.order_no})")
         else:

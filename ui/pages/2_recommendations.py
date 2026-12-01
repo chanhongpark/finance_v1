@@ -7,7 +7,7 @@ from core.algorithms import Market, USInfiniteBuyingAlgorithm, default_registry
 from core.execution.runner import run_kr_screening, run_us_screening
 from core.ledger.models import LotStatus
 from ui.auth import AppServices
-from ui.components.order_dialog import open_order_confirmation_dialog
+from ui.components.order_dialog import is_signal_consumed, open_order_confirmation_dialog
 from ui.components.responsive_cards import render_signal_card
 from ui.components.tooltips import build_algorithm_tooltip
 
@@ -27,6 +27,13 @@ def _parse_symbols(raw: str, *, upper: bool = False) -> list[str]:
             seen.add(sym)
             symbols.append(sym)
     return symbols
+
+
+def _visible_result(result):
+    """Hide recommendation cards already ordered (or found stale) in this session's screening result."""
+    if not result:
+        return result
+    return {side: [s for s in result.get(side, []) if not is_signal_consumed(s)] for side in ("buy", "sell")}
 
 
 def render_recommendations(services: AppServices) -> None:
@@ -89,7 +96,7 @@ def render_recommendations(services: AppServices) -> None:
                     )
                 st.session_state["kr_screening_result"] = result
 
-        result = st.session_state.get("kr_screening_result")
+        result = _visible_result(st.session_state.get("kr_screening_result"))
         if result:
             st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")
             if not result["sell"]:
@@ -167,7 +174,7 @@ def render_recommendations(services: AppServices) -> None:
                     )
                 st.session_state["us_screening_result"] = us_result
 
-        us_result = st.session_state.get("us_screening_result")
+        us_result = _visible_result(st.session_state.get("us_screening_result"))
         if us_result:
             st.subheader(f"🔴 미국 매도 / 청산 제안 ({len(us_result['sell'])}건)")
             if not us_result["sell"]:

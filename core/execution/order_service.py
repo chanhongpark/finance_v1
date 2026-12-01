@@ -173,6 +173,15 @@ class OrderService:
         open_lots = [l for l in self.sheet.load_lots() if l.status == LotStatus.OPEN and l.qty > 0]
         is_risk_override = bool(signal.metadata.get("risk_override"))
 
+        # 0. Stage-sequence guard for staged split algorithms (stale recommendation / pending duplicate)
+        stage_err = self._check_stage_guard(signal, open_lots)
+        if stage_err:
+            self._record_signal(signal, "REJECTED_STALE")
+            self.sheet.append_audit(
+                AuditRecord(utc_now_iso(), self.ctx.user_id, "ORDER_REJECTED_STALE", f"{signal.symbol} {signal.algo_id}: {stage_err}")
+            )
+            return ExecutionOutcome(False, "REJECTED_STALE", stage_err)
+
         # 1. Risk check on BUY
         if signal.action == SignalAction.BUY:
             risk_res = self.risk.check_buy_signal(
@@ -654,7 +663,11 @@ class OrderService:
                     continue
                 lot_obj = lot_by_id[alloc_lot_id]
                 if apply_algo_state and "next_exit_stage" in signal.metadata:
-                    lot_obj.algo_state["exit_stage"] = int(signal.metadata["next_exit_stage"])
+                    # Never move exit_stage backwards (e.g. a stale/late-settled lower-stage exit)
+                    lot_obj.algo_state["exit_stage"] = max(
+                        int(lot_obj.algo_state.get("exit_stage", 0) or 0),
+                        int(signal.metadata["next_exit_stage"]),
+                    )
                 fee, tax = _estimate_fee_and_tax(signal.market.value, FillSide.SELL, alloc_qty, filled_price, matched_row)
                 fill = Fill(
                     fill_id=det_fill_id,
@@ -740,11 +753,58 @@ class OrderService:
                     return lot
         return None
 
+    def _check_stage_guard(self, signal: Signal, open_lots: List[Lot]) -> Optional[str]:
+        """
+        For signals carrying split-stage metadata (Fujimoto 1:2:6), reject before placing a broker order when:
+        - an OPEN/PARTIAL pending order of the same (symbol, algo_id, side) is still awaiting fills,
+        - the BUY stage was already applied, is out of sequence, or exits have already started on the lot,
+        - the SELL exit stage was already applied on the lot.
+        Returns a user-facing reason, or None when the order may proceed.
+        """
+        meta = signal.metadata or {}
+        has_entry_stage = "next_entry_stage" in meta and signal.action == SignalAction.BUY
+        has_exit_stage = "next_exit_stage" in meta and signal.action == SignalAction.SELL
+        if not (has_entry_stage or has_exit_stage):
+            return None
+
+        market = signal.market.value
+        sym = _norm_symbol(signal.symbol, market)
+        for po in self.sheet.load_pending_orders(use_cache=False):
+            if (
+                po.status in {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+                and po.algo_id == signal.algo_id
+                and po.side.upper() == signal.action.value
+                and po.market.upper() == market
+                and _norm_symbol(po.symbol, market) == sym
+            ):
+                return f"같은 종목·알고리즘의 미체결 {signal.action.value} 주문이 있습니다 (order_no={po.order_no}). 체결/만료 후 다시 시도하세요."
+
+        if has_entry_stage:
+            next_stage = int(meta["next_entry_stage"])
+            target = self._find_target_buy_lot(signal, open_lots)
+            curr_stage = int(target.algo_state.get("entry_stage", 0) or 0) if target else 0
+            if target is not None and int(target.algo_state.get("exit_stage", 0) or 0) > 0:
+                return "분할 청산이 이미 시작된 보유 건이라 추가 매수를 하지 않습니다."
+            if next_stage != curr_stage + 1:
+                return f"이미 반영되었거나 순서가 맞지 않는 매수 단계입니다 (현재 {curr_stage}단계 → 요청 {next_stage}단계). 스크리닝을 다시 실행하세요."
+        else:
+            next_exit = int(meta["next_exit_stage"])
+            lot = next((l for l in open_lots if l.lot_id == signal.lot_id), None) if signal.lot_id else None
+            if lot is not None:
+                curr_exit = int(lot.algo_state.get("exit_stage", 0) or 0)
+                if next_exit <= curr_exit:
+                    return f"이미 반영된 청산 단계입니다 (현재 {curr_exit}차 → 요청 {next_exit}차). 스크리닝을 다시 실행하세요."
+        return None
+
     @staticmethod
     def _next_algo_state(current: Dict[str, Any], signal: Signal) -> Dict[str, Any]:
         updated = dict(current)
         if "next_entry_stage" in signal.metadata:
-            updated["entry_stage"] = int(signal.metadata["next_entry_stage"])
+            # Never move entry_stage backwards (a stale lower-stage buy merged into an advanced lot)
+            updated["entry_stage"] = max(
+                int(updated.get("entry_stage", 0) or 0),
+                int(signal.metadata["next_entry_stage"]),
+            )
         if "round_inc" in signal.metadata:
             curr_r = float(updated.get("current_round", 0.0) or 0.0)
             updated["current_round"] = round(curr_r + float(signal.metadata["round_inc"]), 2)

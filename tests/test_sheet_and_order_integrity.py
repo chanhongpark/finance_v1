@@ -760,3 +760,69 @@ def test_unmatched_order_waits_5_days_before_expiring_and_backfill_error_does_no
     svc = OrderService(ctx, sheet, EmptyKIS(ctx), notifier=TelegramNotifier(ctx, dry_run=True))
     svc.sync_pending_orders(markets=("US",))
     assert sheet.load_pending_orders(use_cache=False)[0].status == PendingOrderStatus.SUBMITTED
+
+
+def _fujimoto_svc(tmp_path: Path, kis: Any = None):
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    svc = OrderService(ctx, sheet, kis or MockKISClient(ctx), notifier=TelegramNotifier(ctx, dry_run=True))
+    return svc, sheet
+
+
+def _fuj_buy(stage: int, qty: int, lot_id: str | None = None) -> Signal:
+    return Signal(SignalAction.BUY, "kr_fujimoto_126", "1.0.0", "005930", Market.KR, PriceType.LIMIT, 50_000,
+                  qty=qty, lot_id=lot_id, metadata={"next_entry_stage": stage})
+
+
+def test_fujimoto_stale_stage_buy_is_rejected_and_stage_never_regresses(tmp_path: Path) -> None:
+    svc, sheet = _fujimoto_svc(tmp_path)
+    assert svc.execute_signal(_fuj_buy(1, 4), user_confirmed=True).executed
+    lot = sheet.load_lots(use_cache=False)[0]
+    assert svc.execute_signal(_fuj_buy(2, 8, lot.lot_id), user_confirmed=True).executed
+
+    # Re-clicking the old Stage 1 card (or Stage 2 again) must not place an order
+    for stale in (_fuj_buy(1, 4), _fuj_buy(2, 8, lot.lot_id)):
+        out = svc.execute_signal(stale, user_confirmed=True)
+        assert out.decision == "REJECTED_STALE"
+    lot = sheet.load_lots(use_cache=False)[0]
+    assert lot.qty == 12
+    assert lot.algo_state["entry_stage"] == 2
+
+    # entry_stage merge is monotonic even when a lower stage is applied
+    assert OrderService._next_algo_state({"entry_stage": 2}, _fuj_buy(1, 1))["entry_stage"] == 2
+
+
+def test_fujimoto_buy_rejected_after_exit_started_and_stale_exit_rejected(tmp_path: Path) -> None:
+    svc, sheet = _fujimoto_svc(tmp_path)
+    assert svc.execute_signal(_fuj_buy(1, 9), user_confirmed=True).executed
+    lot = sheet.load_lots(use_cache=False)[0]
+
+    sell = Signal(SignalAction.SELL, "kr_fujimoto_126", "1.0.0", "005930", Market.KR, PriceType.LIMIT, 50_000,
+                  qty=3, lot_id=lot.lot_id, metadata={"next_exit_stage": 2})
+    assert svc.execute_signal(sell, user_confirmed=True).executed
+    lot = sheet.load_lots(use_cache=False)[0]
+    assert lot.qty == 6 and lot.algo_state["exit_stage"] == 2
+
+    # Same/lower exit stage again -> rejected (no double sell)
+    assert svc.execute_signal(sell, user_confirmed=True).decision == "REJECTED_STALE"
+    # Add-on buy after exits started -> rejected (option A)
+    assert svc.execute_signal(_fuj_buy(2, 2, lot.lot_id), user_confirmed=True).decision == "REJECTED_STALE"
+    assert sheet.load_lots(use_cache=False)[0].qty == 6
+
+
+def test_fujimoto_buy_rejected_while_same_order_pending(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path)
+
+    class DeferredKIS(MockKISClient):
+        def inquire_ccnl(self, order_no: str = "", market: str = "KR", **kwargs: Any) -> List[Dict[str, Any]]:
+            return []
+
+    kis = DeferredKIS(ctx)
+    svc, sheet = _fujimoto_svc(tmp_path, kis=kis)
+    first = svc.execute_signal(_fuj_buy(1, 4), user_confirmed=True)
+    assert first.decision == "SUBMITTED"
+
+    dup = svc.execute_signal(_fuj_buy(1, 4), user_confirmed=True)
+    assert dup.decision == "REJECTED_STALE"
+    assert "미체결" in dup.message

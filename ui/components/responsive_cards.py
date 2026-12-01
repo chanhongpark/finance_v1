@@ -90,7 +90,9 @@ def compute_lot_guidance(
                 if cb > 0:
                     cloud_bottom = cb
 
-        if entry_stage == 0:
+        if exit_stage > 0 and entry_stage < 3:
+            items.append(f"⏸️ 추가매수 중단: 분할 청산 진행 중 ({entry_stage}/3단계에서 종료)")
+        elif entry_stage == 0:
             items.append("🕒 추매대기(1단계): RSI≤30 반등 시 (1/9)")
         elif entry_stage == 1:
             items.append("🕒 추매대기(2단계): MACD 골든크로스 시 (2/9)")
@@ -108,7 +110,10 @@ def compute_lot_guidance(
             sell_txt = "(2차): MACD 데드크로스 시(2/9)"
         else:
             sell_txt = "(3차): 전량청산"
-        if cloud_bottom is not None:
+        if entry_stage < 3:
+            # Cloud-bottom full exit only applies after the Stage 3 cloud-breakout entry
+            items.append(f"🕒 매도대기{sell_txt} · 구름하단 청산은 3단계 매수 후 적용")
+        elif cloud_bottom is not None:
             items.append(f"🕒 매도대기{sell_txt} · 구름하단 **{_fmt_mkt_price(cloud_bottom, is_kr)}**")
         else:
             items.append(f"🕒 매도대기{sell_txt} · 구름하단 이탈")
