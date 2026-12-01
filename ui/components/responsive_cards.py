@@ -91,27 +91,27 @@ def compute_lot_guidance(
                     cloud_bottom = cb
 
         if entry_stage == 0:
-            items.append("🟢 추가매수: 1단계 RSI≤30 반등 (1/9)")
+            items.append("🕒 추매대기(1단계): RSI≤30 반등 시 (1/9)")
         elif entry_stage == 1:
-            items.append("🟢 추가매수: 2단계 MACD 골든크로스 (2/9)")
+            items.append("🕒 추매대기(2단계): MACD 골든크로스 시 (2/9)")
         elif entry_stage == 2:
             if cloud_top is not None:
-                items.append(f"🟢 추가매수: 3단계 구름상단 **{_fmt_mkt_price(cloud_top, is_kr)}** 돌파 (6/9)")
+                items.append(f"🕒 추매대기(3단계): 구름상단 **{_fmt_mkt_price(cloud_top, is_kr)}** 돌파 시 (6/9)")
             else:
-                items.append("🟢 추가매수: 3단계 구름상단 돌파 (6/9)")
+                items.append("🕒 추매대기(3단계): 구름상단 돌파 시 (6/9)")
         else:
-            items.append("🟢 매수완료 (3/3)")
+            items.append("✅ 매수완료 (3/3)")
 
         if exit_stage == 0:
-            sell_txt = "1차 RSI≥70 이탈(1/9)"
+            sell_txt = "(1차): RSI≥70 이탈 시(1/9)"
         elif exit_stage == 1:
-            sell_txt = "2차 MACD 데드크로스(2/9)"
+            sell_txt = "(2차): MACD 데드크로스 시(2/9)"
         else:
-            sell_txt = "3차 전량청산"
+            sell_txt = "(3차): 전량청산"
         if cloud_bottom is not None:
-            items.append(f"🔴 매도: {sell_txt} · 구름하단 **{_fmt_mkt_price(cloud_bottom, is_kr)}**")
+            items.append(f"🕒 매도대기{sell_txt} · 구름하단 **{_fmt_mkt_price(cloud_bottom, is_kr)}**")
         else:
-            items.append(f"🔴 매도: {sell_txt} · 구름하단 이탈")
+            items.append(f"🕒 매도대기{sell_txt} · 구름하단 이탈")
         items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_rate*100:.1f}%)")
 
     elif algo_id == "us_infinite_buying":
