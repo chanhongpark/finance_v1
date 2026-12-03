@@ -72,6 +72,7 @@ class HybridMarketDataProvider:
         fdr_reader: Optional[Callable[[str, str, str], pd.DataFrame]] = None,
         fdr_listing_fn: Optional[Callable[[str], pd.DataFrame]] = None,
         quote_ttl_seconds: float = 30.0,
+        quote_failure_backoff_seconds: float = 120.0,
         max_workers: int = 8,
         holiday_recheck_seconds: float = 4 * 3600.0,
         post_close_recheck_seconds: float = 15 * 60.0,
@@ -85,6 +86,8 @@ class HybridMarketDataProvider:
         self._fdr_reader = fdr_reader or _default_fdr_reader
         self._fdr_listing_fn = fdr_listing_fn or _default_fdr_listing
         self.quote_ttl_seconds = quote_ttl_seconds
+        self.quote_failure_backoff_seconds = quote_failure_backoff_seconds
+        self._quote_failures: Dict[Tuple[str, str], float] = {}
         self.max_workers = max_workers
         self.holiday_recheck_seconds = holiday_recheck_seconds
         self.post_close_recheck_seconds = post_close_recheck_seconds
@@ -472,6 +475,12 @@ class HybridMarketDataProvider:
             if (now - ts) < self.quote_ttl_seconds:
                 return dict(cached_quote)
 
+        # Back off after a failure (e.g. KIS read timeout) so one slow symbol does not stall
+        # every 1-minute dashboard refresh; callers fall back to their last known price.
+        failed_at = self._quote_failures.get(key)
+        if failed_at is not None and (now - failed_at) < self.quote_failure_backoff_seconds:
+            return None
+
         try:
             quote = self.kis_client.get_current_price(norm_sym, market=mkt)
         except Exception as exc:
@@ -479,6 +488,9 @@ class HybridMarketDataProvider:
             quote = None
         if quote:
             self._quote_cache[key] = (now, dict(quote))
+            self._quote_failures.pop(key, None)
+        else:
+            self._quote_failures[key] = now
         return quote
 
     @staticmethod

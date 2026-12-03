@@ -54,9 +54,6 @@ def render_dashboard(services: AppServices) -> None:
             f"⛔ 킬스위치 발동 중 — 신규 매수 및 자동 주문 차단 "
             f"(사유: {halt_settings.trading_halted_reason or '잔고 대사 불일치'}). 설정 화면에서 확인 후 해제하세요."
         )
-    # Filled by the auto-refreshing price fragment below (st.empty is replaced in place on each run).
-    last_updated_slot = st.empty()
-
     # Action bar: Reconcile KIS holdings + Manual holding registration
     b1, b2, _ = st.columns([2, 2, 3])
     if b1.button("🔄 KIS 보유잔고 동기화 (일치 확인)", width="stretch", help="KIS 실제 잔고와 Sheet 원장을 대조하여 미등록 보유종목을 자동 감지합니다."):
@@ -137,7 +134,6 @@ def render_dashboard(services: AppServices) -> None:
 
     _render_live_price_section(
         services,
-        last_updated_slot,
         lots,
         fills,
         kr_open,
@@ -162,7 +158,6 @@ def _request_dialog(opener: Callable[[], None]) -> None:
 @st.fragment(run_every=_PRICE_REFRESH_INTERVAL)
 def _render_live_price_section(
     services: AppServices,
-    last_updated_slot,
     lots: list,
     fills: list,
     kr_open: list,
@@ -205,8 +200,10 @@ def _render_live_price_section(
         state = "장중 · 1분마다 갱신" if session_open[mkt] else "장 마감 · 조회 중지"
         return f"{flag} {last} ({state})"
 
-    fail_note = f" · ⚠️ 시세 조회 실패 {failed}종목" if failed else ""
-    last_updated_slot.caption(
+    fail_note = f" · ⚠️ 시세 조회 실패 {failed}종목 (직전 시세 표시)" if failed else ""
+    # Rendered inside the fragment: writing to a container created outside it raises
+    # StreamlitInvalidLayoutContextError whenever the last full run stopped before reaching the fragment.
+    st.caption(
         "🕒 마지막 시세 업데이트 (KST): "
         f"{_market_status('KR', '🇰🇷', kr_open)} · {_market_status('US', '🇺🇸', us_open)}{fail_note}"
     )

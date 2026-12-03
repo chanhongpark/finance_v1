@@ -71,10 +71,13 @@ class KISClient:
         ctx: UserContext,
         calls_per_second: float = 5.0,
         timeout: float = 10.0,
+        quote_timeout: float = 5.0,
     ) -> None:
         self.ctx = ctx
         self.base_url = KIS_MOCK_BASE if ctx.is_mock else KIS_REAL_BASE
         self.timeout = timeout
+        # Read-only quotes use a shorter timeout so slow responses don't stall dashboard refreshes
+        self.quote_timeout = quote_timeout
         self.rate_limiter = AccountRateLimiter(calls_per_second=calls_per_second)
         self._token_path: Path = ctx.resolve_user_path("kis_token.json")
         self._access_token: Optional[str] = None
@@ -196,7 +199,7 @@ class KISClient:
             url = f"{self.base_url}/uapi/domestic-stock/v1/quotations/inquire-price"
             headers = self._headers("FHKST01010100")
             params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": symbol}
-            resp = requests.get(url, headers=headers, params=params, timeout=self.timeout)
+            resp = requests.get(url, headers=headers, params=params, timeout=self.quote_timeout)
             resp.raise_for_status()
             out = resp.json().get("output", {})
             price = float(out.get("stck_prpr", 0) or 0)
@@ -224,7 +227,7 @@ class KISClient:
         for excd in candidates:
             self.rate_limiter.acquire()
             params = {"AUTH": "", "EXCD": excd, "SYMB": sym}
-            resp = requests.get(url, headers=headers, params=params, timeout=self.timeout)
+            resp = requests.get(url, headers=headers, params=params, timeout=self.quote_timeout)
             resp.raise_for_status()
             out = resp.json().get("output", {})
             price = float(out.get("last", 0) or out.get("base", 0) or 0)

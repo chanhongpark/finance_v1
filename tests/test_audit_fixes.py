@@ -597,3 +597,65 @@ def test_signal_notifications_carry_disclaimer(tmp_path: Path) -> None:
 
     assert "원금 손실" in COMPLIANCE_DISCLAIMER and "등록된 서비스가 아닙니다" in COMPLIANCE_DISCLAIMER
     assert "제445조" in MULTI_USER_COMPLIANCE_WARNING
+
+
+# ----------------------------------------------------------------------------------------------
+# Dashboard live-quote robustness (KIS read timeouts)
+# ----------------------------------------------------------------------------------------------
+def test_live_quote_failure_backs_off_then_retries(tmp_path: Path, monkeypatch) -> None:
+    from core.data.cache_store import SharedMarketCache
+    from core.data.market_data_provider import HybridMarketDataProvider
+
+    class FlakyKIS:
+        def __init__(self):
+            self.calls = 0
+            self.fail = True
+
+        def get_current_price(self, symbol, market="KR"):
+            self.calls += 1
+            if self.fail:
+                raise requests.ReadTimeout("Read timed out. (read timeout=5.0)")
+            return {"symbol": symbol, "price": 1000.0}
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("core.data.market_data_provider.time.monotonic", lambda: clock["t"])
+    kis = FlakyKIS()
+    provider = HybridMarketDataProvider(cache=SharedMarketCache(shared_dir=tmp_path), kis_client=kis, quote_failure_backoff_seconds=120.0)
+
+    assert provider.get_live_quote("237690") is None
+    clock["t"] += 60  # next 1-minute dashboard refresh: still backing off, no KIS call
+    assert provider.get_live_quote("237690") is None
+    assert kis.calls == 1
+
+    kis.fail = False
+    clock["t"] += 61  # backoff elapsed -> retried and recovered
+    assert provider.get_live_quote("237690")["price"] == 1000.0
+    assert kis.calls == 2
+
+
+def test_kis_quote_uses_short_timeout(tmp_path: Path, monkeypatch) -> None:
+    ctx = _ctx(tmp_path)
+    client = KISClient(ctx, calls_per_second=1000.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+    seen: List[float] = []
+
+    class Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"output": {"stck_prpr": "1000"}}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        seen.append(timeout)
+        return Resp()
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    client.get_current_price("237690", market="KR")
+    assert seen == [client.quote_timeout] and client.quote_timeout < client.timeout
+
+
+def test_dashboard_last_update_caption_is_rendered_inside_fragment() -> None:
+    src = Path(__file__).resolve().parent.parent.joinpath("ui", "pages", "1_dashboard.py").read_text(encoding="utf-8")
+    # Writing from the fragment into an st.empty() created outside it raises StreamlitInvalidLayoutContextError
+    assert "last_updated_slot" not in src
