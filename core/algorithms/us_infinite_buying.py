@@ -1,12 +1,13 @@
 """
-US Laor Infinite Buying v2.1 Algorithm (R4.4, R11, R15).
-Migrated from dalpan_kis/strategy.py into unified Algorithm interface.
-State (current_round / T, status, budget) is stored in Lot.algo_state (Google Sheet),
-eliminating all Git-committed JSON state files (R1.5).
+US Laor Infinite Buying V4.0 Algorithm (R4.4, R11, R15).
+Synced with KIS_Auto_Trader V4.0 (fill-based T, star% formula, quarter+limit split sell, reverse mode).
+State (current_round / T, v4_mode, reverse_first_sell_done, realized_pnl, status, budget)
+is stored in Lot.algo_state (Google Sheet), eliminating all Git-committed JSON state files (R1.5).
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import logging
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -23,25 +24,301 @@ from core.algorithms.registry import register_algorithm
 from core.indicators import normalize_ohlcv
 from core.ledger.models import Lot
 
+logger = logging.getLogger(__name__)
+
+# V4.0 종목별 기본 목표수익률 (지정가 매도 목표 = 별% 시작값 = 리버스 복귀 기준)
+V4_DEFAULT_TARGET_ROI: Dict[str, float] = {
+    "TQQQ": 0.15,
+    "SOXL": 0.20,
+}
+
+# V4.0 허용 분할수
+V4_DIVISION_CHOICES: Tuple[int, ...] = (20, 30, 40)
+
+# V4.0 전략 상태 기본 필드
+V4_STATE_DEFAULTS: Dict[str, Any] = {
+    "v4_mode": "NORMAL",               # "NORMAL" | "REVERSE"
+    "reverse_first_sell_done": False,  # 리버스모드 1일차 무조건 매도 체결 여부
+    "realized_pnl": 0.0,               # 현 사이클 실현손익 ($) - 잔금 = 예산 + 실현손익 - 보유원가
+}
+
+# v2.x 소진 대응 잔여 상태 키 (이관 시 자동 정리)
+LEGACY_STATE_KEYS: Tuple[str, ...] = (
+    "exhaust_action",
+    "exhaust_target_roi",
+    "exhausted",
+    "quarter_phase",
+    "quarter_base_qty",
+    "quarter_sell_qty",
+    "quarter_cash",
+    "quarter_round",
+    "quarter_last_qty",
+    "auto_decision",
+)
+
 
 @register_algorithm
 class USInfiniteBuyingAlgorithm(Algorithm):
     id = "us_infinite_buying"
-    version = "2.1.0"
-    name = "라오어 무한매수법 v2.1 (미국)"
+    version = "4.0.0"
+    name = "라오어 무한매수법 V4.0 (미국)"
     description = (
-        "미국 레버리지 ETF(TQQQ, SOXL 등) 대상 40분할 자동 LOC 매수 + 목표 수익률(+10%) 지정가 매도 전략. "
-        "전반전(T < 20)은 평단 LOC 0.5회차 + 별% LOC 0.5회차 분할 매수, 후반전(T >= 20)은 별% LOC 1.0회차 매수를 수행합니다."
+        "라오어 무한매수법 V4.0 (체결 기반 T값, 별% 공식, 리버스모드). "
+        "일반모드: 전반전(T < 분할수/2) 별지점·평단 LOC 절반씩 매수, 후반전(T >= 분할수/2) 별지점 LOC 1회 매수, "
+        "매도는 보유 1/4 별지점 LOC(쿼터매도) + 3/4 목표가 지정가. "
+        "원금 소진(T > 분할수-1) 시 리버스모드로 전환하여 1일차 무조건 매도 후 5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수를 수행합니다."
     )
     market = Market.US
     params_schema = [
-        ParamSpec("division_count", "총 분할 횟수", "int", 40, "원금 분할 횟수 (기본 40분할)", 10, 100, 5),
-        ParamSpec("total_budget_usd", "종목당 총 예산($)", "float", 10_000.0, "종목당 배정 총 USD 예산", 500.0, 200_000.0, 500.0),
-        ParamSpec("target_roi", "목표 익절률", "float", 0.10, "기본 목표 익절 수익률 (0.10 = +10%)", 0.03, 0.30, 0.01),
-        ParamSpec("exhaust_action", "40회차 소진 시 대응", "select", "AUTO", "원금 소진 시 대응 전략", options=["AUTO", "HOLD", "LOWER_TARGET", "REBALANCE_QUARTER"]),
-        ParamSpec("exhaust_target_roi", "소진 시 하향 목표률", "float", 0.05, "LOWER_TARGET 선택 시 하향 목표 수익률", 0.01, 0.15, 0.01),
-        ParamSpec("max_loc_premium_ratio", "LOC 상한 캡 비율", "float", 0.10, "현재가 대비 LOC 과도 괴리 방지 캡", 0.03, 0.25, 0.01),
+        ParamSpec(
+            "division_count",
+            "총 분할 횟수",
+            "select",
+            40,
+            "원금 분할 횟수 (V4.0: 20 / 30 / 40분할)",
+            options=[20, 30, 40],
+        ),
+        ParamSpec(
+            "total_budget_usd",
+            "종목당 총 예산($)",
+            "float",
+            10_000.0,
+            "종목당 배정 총 USD 예산",
+            500.0,
+            200_000.0,
+            500.0,
+        ),
+        ParamSpec(
+            "target_roi",
+            "목표 익절률",
+            "float",
+            0.15,
+            "기본 목표 익절 수익률 (0.15 = +15%, 종목별 미설정 시 TQQQ 15% / SOXL 20%)",
+            0.03,
+            0.30,
+            0.01,
+        ),
+        ParamSpec(
+            "max_loc_premium_ratio",
+            "LOC 상한 캡 비율",
+            "float",
+            0.10,
+            "현재가 대비 LOC 과도 괴리 방지 캡 (Limit Price too aggressive 방어)",
+            0.03,
+            0.25,
+            0.01,
+        ),
     ]
+
+    # ------------------------------------------------------------------
+    # V4.0 공식 및 유틸리티
+    # ------------------------------------------------------------------
+    @staticmethod
+    def default_target_roi(symbol: str, fallback: float = 0.15) -> float:
+        """V4.0 종목별 기본 목표수익률 (TQQQ 15%, SOXL 20%, 그 외 fallback)"""
+        return float(V4_DEFAULT_TARGET_ROI.get(str(symbol).strip().upper(), fallback))
+
+    @classmethod
+    def resolve_target_roi(
+        cls,
+        symbol: str,
+        state: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        """Lot 상태 > 명시적 파라미터 > 종목별 V4.0 기본 목표수익률 순으로 결정."""
+        if state and state.get("target_roi") not in (None, "", 0, 0.0):
+            return float(state["target_roi"])
+        if params and params.get("target_roi") not in (None, "", 0, 0.0):
+            return float(params["target_roi"])
+        return cls.default_target_roi(symbol, fallback=0.15)
+
+    @staticmethod
+    def star_percent(t_val: float, division: int, target_roi: float) -> float:
+        """별%(%) = 목표수익률(%) x (1 - 2T / 분할수)"""
+        div = max(1, int(division))
+        return float(target_roi) * 100.0 * (1.0 - 2.0 * float(t_val) / float(div))
+
+    @staticmethod
+    def available_cash(
+        state: Dict[str, Any],
+        total_qty: int,
+        avg_price: float,
+        default_budget: float = 10_000.0,
+    ) -> float:
+        """잔금 = 총 예산 + 현 사이클 실현손익 - 보유 원가"""
+        budget = float(state.get("total_budget_usd", default_budget) or default_budget)
+        realized = float(state.get("realized_pnl", 0.0) or 0.0)
+        cost = float(total_qty) * float(avg_price) if total_qty > 0 and avg_price > 0 else 0.0
+        return budget + realized - cost
+
+    @staticmethod
+    def reverse_sell_qty(total_qty: int, division: int) -> int:
+        """리버스 매도 수량: 보유 수량 x 2/분할수 내림 (20분할 1/10, 40분할 1/20), 최소 1주"""
+        if total_qty <= 0:
+            return 0
+        return min(total_qty, max(1, int(total_qty * 2 // max(1, int(division)))))
+
+    @staticmethod
+    def is_reverse_mode(state: Dict[str, Any], total_qty: int, division: int) -> bool:
+        """리버스모드 여부: 상태 기록 또는 T > 분할수 - 1 (보유 수량이 있을 때만)"""
+        if total_qty <= 0:
+            return False
+        if str(state.get("v4_mode", "NORMAL")).upper() == "REVERSE":
+            return True
+        return float(state.get("current_round", 0.0) or 0.0) > float(division) - 1.0
+
+    @staticmethod
+    def reverse_base_price(daily_candles: Any, session_date: Optional[str] = None) -> Optional[float]:
+        """리버스 기준가: 주문 세션 이전 5거래일 종가 평균 (진행 중인 당일 캔들 제외)"""
+        if daily_candles is None:
+            return None
+        if isinstance(daily_candles, pd.DataFrame):
+            if daily_candles.empty:
+                return None
+            rows = daily_candles.to_dict("records")
+        elif isinstance(daily_candles, list):
+            rows = daily_candles
+        else:
+            return None
+
+        cutoff = str(session_date or "").replace("-", "")[:8]
+        closes: List[float] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            d = str(row.get("date", "") or "").replace("-", "")[:8]
+            if cutoff and d and d >= cutoff:
+                continue
+            c = None
+            for col in ("close", "stck_clpr", "Close"):
+                if row.get(col) not in (None, ""):
+                    c = row.get(col)
+                    break
+            try:
+                c_val = float(c)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if c_val > 0:
+                closes.append(c_val)
+
+        if len(closes) < 5:
+            return None
+        return round(sum(closes[-5:]) / 5.0, 4)
+
+    @staticmethod
+    def clean_v4_state(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """v2.x 레거시 소진 대응 키를 제거하고 V4.0 기본 필드를 보장한 사본 반환."""
+        cleaned = dict(state or {})
+        for legacy_key in LEGACY_STATE_KEYS:
+            cleaned.pop(legacy_key, None)
+        for v_key, v_default in V4_STATE_DEFAULTS.items():
+            if v_key not in cleaned:
+                cleaned[v_key] = v_default
+        cleaned["v4_mode"] = str(cleaned.get("v4_mode", "NORMAL") or "NORMAL").upper()
+        if cleaned["v4_mode"] not in ("NORMAL", "REVERSE"):
+            cleaned["v4_mode"] = "NORMAL"
+        cleaned["reverse_first_sell_done"] = bool(cleaned.get("reverse_first_sell_done", False))
+        cleaned["realized_pnl"] = float(cleaned.get("realized_pnl", 0.0) or 0.0)
+        return cleaned
+
+    @classmethod
+    def evaluate_v4_mode_transition(
+        cls,
+        state: Dict[str, Any],
+        total_qty: int,
+        avg_price: float,
+        current_price: float,
+        division: int,
+        target_roi: float,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """
+        리버스모드 진입(T > 분할수 - 1) 및 일반모드 복귀 판정.
+        - 복귀 조건: reverse_first_sell_done == True AND T <= 분할수 - 1 AND 현재가 > 평단 x (1 - 목표수익률)
+          (T > 분할수 - 1 상태에서 복귀하면 직후 다시 리버스 진입하여 1일차 매도가 반복되므로 T <= 분할수 - 1 가드 필수)
+        """
+        updated = cls.clean_v4_state(state)
+        if total_qty <= 0:
+            return updated, None
+
+        div = float(max(1, int(division)))
+        t_val = float(updated.get("current_round", 0.0) or 0.0)
+        mode = updated["v4_mode"]
+
+        if mode != "REVERSE":
+            if t_val > div - 1.0:
+                updated["v4_mode"] = "REVERSE"
+                updated["reverse_first_sell_done"] = False
+                return updated, f"T={t_val:g} > {div - 1:g}: 원금 소진으로 리버스모드 진입 (1일차 무조건 매도)"
+            return updated, None
+
+        if not updated["reverse_first_sell_done"]:
+            return updated, None
+        if t_val > div - 1.0:
+            return updated, None
+        if avg_price > 0 and current_price > avg_price * (1.0 - float(target_roi)):
+            updated["v4_mode"] = "NORMAL"
+            updated["reverse_first_sell_done"] = False
+            return (
+                updated,
+                f"리버스 복귀 조건 충족: 현재가 ${current_price:.2f} > 평단 ${avg_price:.2f} x (1 - {target_roi*100:.0f}%) -> 일반모드 재개 (T={t_val:g} 유지)",
+            )
+        return updated, None
+
+    @classmethod
+    def apply_fill_to_state(
+        cls,
+        state: Dict[str, Any],
+        side: str,
+        v4_kind: str = "",
+        fill_qty: int = 0,
+        fill_price: float = 0.0,
+        prev_avg_price: float = 0.0,
+        division: int = 40,
+        round_inc: float = 0.0,
+    ) -> Dict[str, Any]:
+        """
+        V4.0 체결 결과에 따른 T값 / 실현손익 / 리버스 상태 갱신.
+        - 일반모드 매수: +1.0 (첫 매수/후반전) 또는 +0.5 (전반전 절반)
+        - 일반모드 매도: 쿼터매도(1/4) T x 0.75, 지정가매도(3/4) T x 0.25
+        - 리버스모드 매도: T x (1 - 2/분할수), reverse_first_sell_done = True
+        - 리버스모드 쿼터매수: T + (분할수 - T) x 0.25
+        """
+        updated = cls.clean_v4_state(state)
+        div = max(1, int(updated.get("division_count", division) or division))
+        t_before = float(updated.get("current_round", 0.0) or 0.0)
+        realized = float(updated.get("realized_pnl", 0.0) or 0.0)
+        side_u = str(side).strip().upper()
+        kind_u = str(v4_kind or "").strip().upper()
+        is_rev = updated["v4_mode"] == "REVERSE"
+
+        if side_u == "BUY":
+            if kind_u == "REV_BUY" or (not kind_u and is_rev):
+                t_val = t_before + (float(div) - t_before) * 0.25
+            else:
+                t_val = t_before + float(round_inc or 0.0)
+        else:
+            if prev_avg_price > 0 and fill_qty > 0 and fill_price > 0:
+                realized += float(fill_qty) * (float(fill_price) - float(prev_avg_price))
+            if kind_u == "SELL_QUARTER":
+                t_val = t_before * 0.75
+            elif kind_u == "SELL_LIMIT":
+                t_val = t_before * 0.25
+            elif kind_u in ("REV_SELL_FIRST", "REV_SELL") or (not kind_u and is_rev):
+                t_val = t_before * (1.0 - 2.0 / float(div))
+                updated["reverse_first_sell_done"] = True
+            else:
+                t_val = t_before
+
+        # 원문: T값 소수점 자릿수 제한 없음 (부동소수점 오차만 정리)
+        t_val = round(min(float(div), max(0.0, t_val)), 6)
+        updated["current_round"] = t_val
+        updated["realized_pnl"] = round(realized, 4)
+
+        if side_u == "BUY" and updated["v4_mode"] != "REVERSE" and t_val > float(div) - 1.0:
+            updated["v4_mode"] = "REVERSE"
+            updated["reverse_first_sell_done"] = False
+
+        return updated
 
     @staticmethod
     def _latest_price(data: pd.DataFrame, extra: Optional[Dict[str, Any]] = None) -> float:
@@ -52,31 +329,9 @@ class USInfiniteBuyingAlgorithm(Algorithm):
             return float(norm["close"].iloc[-1])
         return 0.0
 
-    @staticmethod
-    def determine_exhaust_action_auto(
-        current_price: float,
-        avg_price: float,
-        data: Optional[pd.DataFrame] = None,
-    ) -> tuple[str, str]:
-        if avg_price <= 0:
-            return "HOLD", "평단가 미확인 -> HOLD"
-        pnl_rate = (current_price - avg_price) / avg_price
-        ma5 = ma20 = None
-        if data is not None and not data.empty:
-            norm = normalize_ohlcv(data)
-            if len(norm) >= 5:
-                ma5 = float(norm["close"].tail(5).mean())
-            if len(norm) >= 20:
-                ma20 = float(norm["close"].tail(20).mean())
-
-        if pnl_rate >= -0.05:
-            return "HOLD", f"손실률 경미({pnl_rate*100:+.1f}%) -> HOLD"
-        if ma5 is not None and ma20 is not None and ma5 > ma20 and current_price >= ma5:
-            return "HOLD", f"단기 골든크로스(MA5 ${ma5:.2f} > MA20 ${ma20:.2f}) -> HOLD"
-        if pnl_rate >= -0.15:
-            return "LOWER_TARGET", f"박스권 조정({pnl_rate*100:+.1f}%) -> LOWER_TARGET"
-        return "REBALANCE_QUARTER", f"깊은 하락({pnl_rate*100:+.1f}%) -> REBALANCE_QUARTER"
-
+    # ------------------------------------------------------------------
+    # 당일 주문 생성 (V4.0)
+    # ------------------------------------------------------------------
     def generate_daily_signals(
         self,
         symbol: str,
@@ -86,51 +341,55 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         extra: Optional[Dict[str, Any]] = None,
     ) -> List[Signal]:
         """
-        Generate the full set of daily US Infinite Buying orders (0..2 LOC BUYs + 0..1 Limit SELL).
+        무한매수법 V4.0 당일 매도/매수 주문 시그널 생성.
+        - 일반모드: 쿼터매도(1/4 별지점 LOC) + 목표가 지정가(3/4) + (첫매수 / 전반전 2건 LOC / 후반전 1건 LOC)
+        - 리버스모드: 1일차 무조건 매도(현재가 하단 LOC, 매수 없음) / 2일차~ 5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수
         """
         p = self.merge_params(params)
         current_price = self._latest_price(data, extra)
         if current_price <= 0:
             return []
 
-        state = dict(lot.algo_state) if lot else {}
-        division = int(state.get("division_count", p["division_count"]))
-        total_budget = float(state.get("total_budget_usd", p["total_budget_usd"]))
-        target_roi = float(state.get("target_roi", p["target_roi"]))
-        exhaust_action = str(state.get("exhaust_action", p["exhaust_action"])).upper()
-        exhaust_target_roi = float(state.get("exhaust_target_roi", p["exhaust_target_roi"]))
-        max_loc_premium = float(state.get("max_loc_premium_ratio", p["max_loc_premium_ratio"]))
+        raw_state = dict(lot.algo_state) if lot else {}
+        state = self.clean_v4_state(raw_state)
+
+        division = int(state.get("division_count", p["division_count"]) or p["division_count"])
+        total_budget = float(state.get("total_budget_usd", p["total_budget_usd"]) or p["total_budget_usd"])
+        target_roi = self.resolve_target_roi(symbol, state=raw_state, params=params)
+        max_prem = float(state.get("max_loc_premium_ratio", p["max_loc_premium_ratio"]) or p["max_loc_premium_ratio"])
         status = str(state.get("status", "RUNNING")).upper()
+        paused_sell_price = float(state.get("paused_sell_price", 0.0) or 0.0)
+        session_date = (extra or {}).get("session_date")
 
         avg_price = float(lot.avg_price) if (lot and lot.qty > 0) else 0.0
         total_qty = int(lot.qty) if lot else 0
+        has_pos = total_qty > 0 and avg_price > 0
 
-        one_round_budget = total_budget / max(1, division)
-        if "current_round" in state:
-            curr_round = float(state["current_round"])
+        if "current_round" in raw_state:
+            t_val = float(raw_state["current_round"] or 0.0)
         else:
-            curr_round = round((avg_price * total_qty) / one_round_budget, 2) if (one_round_budget > 0 and total_qty > 0) else 0.0
+            one_round_init = total_budget / max(1, division)
+            t_val = round((avg_price * total_qty) / one_round_init, 2) if (one_round_init > 0 and has_pos) else 0.0
+        state["current_round"] = t_val
+        state["total_budget_usd"] = total_budget
+        state["division_count"] = division
 
-        is_exhausted = curr_round >= division
-        effective_exhaust = exhaust_action
-        auto_reason = ""
-        if is_exhausted and exhaust_action == "AUTO":
-            effective_exhaust, auto_reason = self.determine_exhaust_action_auto(current_price, avg_price, data)
+        # 프리뷰/실행 일치를 위해 현재가 기준 리버스 진입/복귀 상태 반영 (원본 lot는 변경하지 않음)
+        eff_state, _ = self.evaluate_v4_mode_transition(
+            state, total_qty=total_qty, avg_price=avg_price,
+            current_price=current_price, division=division, target_roi=target_roi,
+        )
+        reverse = has_pos and self.is_reverse_mode(eff_state, total_qty, division)
+        mode_str = "REVERSE" if reverse else "NORMAL"
+        cash = self.available_cash(eff_state, total_qty, avg_price, default_budget=total_budget)
+        cap_price = round(current_price * (1.0 + max_prem), 2)
 
         signals: List[Signal] = []
 
-        # 1. Limit SELL order (if holding)
-        if total_qty > 0 and avg_price > 0:
-            if is_exhausted and effective_exhaust == "LOWER_TARGET":
-                sell_price = round(avg_price * (1.0 + exhaust_target_roi), 2)
-                sell_qty = total_qty
-                sell_desc = f"전량 익절 매도 (소진 하향목표 +{exhaust_target_roi*100:.1f}%, ${sell_price:.2f})"
-            elif is_exhausted and effective_exhaust == "REBALANCE_QUARTER":
-                rebalance_qty = max(1, int(total_qty / division))
-                sell_qty = max(0, total_qty - rebalance_qty)
-                sell_price = round(avg_price * (1.0 + target_roi), 2)
-                sell_desc = f"잔여 익절 매도 ({sell_qty}주, 목표가 ${sell_price:.2f})"
-                # Also emit quarter rebalance sell
+        # 1. 매도 주문
+        if has_pos:
+            if status == "PAUSED" and paused_sell_price > 0:
+                sp = round(paused_sell_price, 2)
                 signals.append(
                     Signal(
                         action=SignalAction.SELL,
@@ -139,135 +398,173 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                         symbol=symbol,
                         market=self.market,
                         price_type=PriceType.LIMIT,
-                        price=round(current_price, 2),
-                        qty=rebalance_qty,
+                        price=sp,
+                        qty=total_qty,
+                        qty_ratio=1.0,
                         conditions=[
-                            Condition("회차(T)", curr_round, division, ">=", True, f"40회차 소진 쿼터순환 ({auto_reason})")
+                            Condition("일시중지 지정가($)", sp, round(avg_price, 2), ">", sp > avg_price, f"투자 일시중지 지정가 ${sp:.2f}")
                         ],
-                        score=90.0,
-                        reason_text=f"쿼터 순환 매도 ({rebalance_qty}주 @ ${current_price:.2f})",
+                        score=100.0,
+                        reason_text=f"전량 매도 (투자 일시중지 지정가: ${sp:.2f})",
                         lot_id=lot.lot_id if lot else None,
-                        metadata={"order_role": "QUARTER_REBALANCE_SELL"},
+                        metadata={
+                            "v4_kind": "SELL_PAUSED",
+                            "v4_mode": mode_str,
+                            "order_role": "SELL_PAUSED",
+                            "partial_sell": False,
+                        },
+                    )
+                )
+            elif reverse:
+                signals.extend(
+                    self._reverse_sell_signals(
+                        symbol, current_price, eff_state, total_qty, division,
+                        max_prem, data, session_date, lot,
                     )
                 )
             else:
-                sell_price = round(avg_price * (1.0 + target_roi), 2)
-                sell_qty = total_qty
-                sell_desc = f"전량 익절 지정가 매도 (+{target_roi*100:.1f}%, ${sell_price:.2f})"
-
-            if sell_qty > 0:
-                signals.append(
-                    Signal(
-                        action=SignalAction.SELL,
-                        algo_id=self.id,
-                        algo_version=self.version,
-                        symbol=symbol,
-                        market=self.market,
-                        price_type=PriceType.LIMIT,
-                        price=sell_price,
-                        qty=sell_qty,
-                        qty_ratio=round(sell_qty / total_qty, 4),
-                        conditions=[
-                            Condition("목표 익절가($)", sell_price, round(avg_price, 2), ">", True, sell_desc)
-                        ],
-                        score=100.0,
-                        reason_text=sell_desc,
-                        lot_id=lot.lot_id if lot else None,
-                        metadata={"order_role": "TAKE_PROFIT_SELL"},
+                signals.extend(
+                    self._normal_sell_signals(
+                        symbol, avg_price, total_qty, t_val, division, target_roi, lot,
                     )
                 )
 
         if status in {"STOPPED", "PAUSED"}:
             return signals
 
-        # 2. Daily LOC BUY order(s)
-        half_budget = one_round_budget / 2.0
-        half_division = division / 2.0
-        base_price = avg_price if avg_price > 0 else current_price
-        star_percent = 10.0 - (curr_round * (10.0 / half_division))
-        max_allowed_loc = round(current_price * (1.0 + max_loc_premium), 2)
-
-        if not is_exhausted:
-            if curr_round < half_division:
-                raw_loc1 = round(base_price, 2)
-                loc1 = round(min(raw_loc1, max_allowed_loc), 2)
-                raw_loc2 = round(base_price * 1.05, 2) if avg_price <= 0 else round(base_price * (1.0 + star_percent / 100.0), 2)
-                if raw_loc2 <= raw_loc1:
-                    raw_loc2 = round(raw_loc1 + 0.01, 2)
-                loc2 = round(min(raw_loc2, max_allowed_loc), 2)
-                if loc2 <= loc1 and loc1 > 0.01:
-                    loc1 = round(max(0.01, loc2 - 0.01), 2)
-
-                qty1 = max(1, int(half_budget / loc1))
-                qty2 = max(1, int(half_budget / loc2))
-
-                signals.append(
-                    Signal(
-                        action=SignalAction.BUY,
-                        algo_id=self.id,
-                        algo_version=self.version,
-                        symbol=symbol,
-                        market=self.market,
-                        price_type=PriceType.LOC,
-                        price=loc1,
-                        qty=qty1,
-                        conditions=[
-                            Condition("회차(T)", curr_round, half_division, "<", True, "전반전 0.5회차 평단가 LOC"),
-                            Condition("평단 LOC가($)", loc1, max_allowed_loc, "<=", True, "상한 캡 이내"),
-                        ],
-                        score=85.0,
-                        reason_text=f"전반전 0.5회차 평단가 LOC (${loc1:.2f}, {qty1}주)",
-                        lot_id=lot.lot_id if lot else None,
-                        metadata={"round_inc": 0.5, "order_role": "FIRST_HALF_AVG_LOC"},
-                    )
+        # 2. 매수 주문
+        if reverse:
+            signals.extend(
+                self._reverse_buy_signals(
+                    symbol, eff_state, cash, cap_price, data, session_date, lot,
                 )
-                signals.append(
-                    Signal(
-                        action=SignalAction.BUY,
-                        algo_id=self.id,
-                        algo_version=self.version,
-                        symbol=symbol,
-                        market=self.market,
-                        price_type=PriceType.LOC,
-                        price=loc2,
-                        qty=qty2,
-                        conditions=[
-                            Condition("회차(T)", curr_round, half_division, "<", True, f"전반전 0.5회차 큰수(☆{star_percent:+.1f}%) LOC"),
-                            Condition("큰수 LOC가($)", loc2, max_allowed_loc, "<=", True, "상한 캡 이내"),
-                        ],
-                        score=85.0,
-                        reason_text=f"전반전 0.5회차 큰수(☆{star_percent:+.1f}%) LOC (${loc2:.2f}, {qty2}주)",
-                        lot_id=lot.lot_id if lot else None,
-                        metadata={"round_inc": 0.5, "order_role": "FIRST_HALF_STAR_LOC"},
-                    )
+            )
+        else:
+            signals.extend(
+                self._normal_buy_signals(
+                    symbol, current_price, avg_price, total_qty, t_val,
+                    division, total_budget, target_roi, cash, cap_price, max_prem, lot,
                 )
-            else:
-                raw_loc = round(base_price * (1.0 + star_percent / 100.0), 2)
-                loc_price = round(min(raw_loc, max_allowed_loc), 2)
-                qty = max(1, int(one_round_budget / loc_price))
-                signals.append(
-                    Signal(
-                        action=SignalAction.BUY,
-                        algo_id=self.id,
-                        algo_version=self.version,
-                        symbol=symbol,
-                        market=self.market,
-                        price_type=PriceType.LOC,
-                        price=loc_price,
-                        qty=qty,
-                        conditions=[
-                            Condition("회차(T)", curr_round, division, "<", True, f"후반전 1.0회차(☆{star_percent:+.1f}%) LOC"),
-                            Condition("후반 LOC가($)", loc_price, max_allowed_loc, "<=", True, "상한 캡 이내"),
-                        ],
-                        score=80.0,
-                        reason_text=f"후반전 1.0회차(☆{star_percent:+.1f}%) LOC (${loc_price:.2f}, {qty}주)",
-                        lot_id=lot.lot_id if lot else None,
-                        metadata={"round_inc": 1.0, "order_role": "SECOND_HALF_STAR_LOC"},
-                    )
+            )
+
+        return signals
+
+    def _normal_sell_signals(
+        self,
+        symbol: str,
+        avg_price: float,
+        total_qty: int,
+        t_val: float,
+        division: int,
+        target_roi: float,
+        lot: Optional[Lot],
+    ) -> List[Signal]:
+        signals: List[Signal] = []
+        star_pct = self.star_percent(t_val, division, target_roi)
+        star_point = round(max(0.01, avg_price * (1.0 + star_pct / 100.0)), 2)
+        target_price = round(avg_price * (1.0 + target_roi), 2)
+        quarter_qty = total_qty // 4
+        limit_qty = total_qty - quarter_qty
+
+        if quarter_qty > 0:
+            desc_q = f"쿼터매도: 보유 1/4 별지점(☆{star_pct:+.2f}%) LOC 매도 ({quarter_qty}주, ${star_point:.2f})"
+            signals.append(
+                Signal(
+                    action=SignalAction.SELL,
+                    algo_id=self.id,
+                    algo_version=self.version,
+                    symbol=symbol,
+                    market=self.market,
+                    price_type=PriceType.LOC,
+                    price=star_point,
+                    qty=quarter_qty,
+                    qty_ratio=round(quarter_qty / total_qty, 4),
+                    conditions=[
+                        Condition("별지점(☆%)", round(star_pct, 2), round(star_point, 2), "==", True, desc_q)
+                    ],
+                    score=95.0,
+                    reason_text=desc_q,
+                    lot_id=lot.lot_id if lot else None,
+                    metadata={
+                        "v4_kind": "SELL_QUARTER",
+                        "v4_mode": "NORMAL",
+                        "order_role": "SELL_QUARTER",
+                        "partial_sell": True,
+                        "star_pct": round(star_pct, 4),
+                        "star_point": star_point,
+                    },
                 )
-        elif effective_exhaust == "REBALANCE_QUARTER":
-            loc_price = round(current_price * 1.02, 2)
-            buy_qty = max(1, int(one_round_budget / loc_price))
+            )
+
+        if limit_qty > 0:
+            desc_l = (
+                f"{'보유 3/4' if quarter_qty > 0 else '전량'} 목표가 지정가 매도 "
+                f"({limit_qty}주, ${target_price:.2f}, +{target_roi * 100:.1f}%)"
+            )
+            signals.append(
+                Signal(
+                    action=SignalAction.SELL,
+                    algo_id=self.id,
+                    algo_version=self.version,
+                    symbol=symbol,
+                    market=self.market,
+                    price_type=PriceType.LIMIT,
+                    price=target_price,
+                    qty=limit_qty,
+                    qty_ratio=round(limit_qty / total_qty, 4),
+                    conditions=[
+                        Condition("목표 익절가($)", target_price, round(avg_price, 2), ">", True, desc_l)
+                    ],
+                    score=100.0,
+                    reason_text=desc_l,
+                    lot_id=lot.lot_id if lot else None,
+                    metadata={
+                        "v4_kind": "SELL_LIMIT",
+                        "v4_mode": "NORMAL",
+                        "order_role": "SELL_LIMIT",
+                        "partial_sell": quarter_qty > 0,
+                        "target_price": target_price,
+                    },
+                )
+            )
+        return signals
+
+    def _normal_buy_signals(
+        self,
+        symbol: str,
+        current_price: float,
+        avg_price: float,
+        total_qty: int,
+        t_val: float,
+        division: int,
+        total_budget: float,
+        target_roi: float,
+        cash: float,
+        cap_price: float,
+        max_prem: float,
+        lot: Optional[Lot],
+    ) -> List[Signal]:
+        signals: List[Signal] = []
+        remaining_rounds = max(1.0, float(division) - t_val)
+        one_round = max(0.0, cash) / remaining_rounds
+        if one_round <= 0:
+            return signals
+
+        common_meta = {
+            "v4_mode": "NORMAL",
+            "division_count": division,
+            "total_budget_usd": total_budget,
+            "target_roi": target_roi,
+            "one_round": round(one_round, 2),
+        }
+
+        if total_qty <= 0 or avg_price <= 0:
+            # 첫 매수: 현재가 + max_prem LOC 매수로 당일 종가 체결 유도
+            price = cap_price
+            qty = int(one_round / price) if price > 0 else 0
+            if qty <= 0:
+                return signals
+            desc = f"첫 매수: 현재가 +{max_prem * 100:.0f}% LOC 매수 ({qty}주, ${price:.2f}, 1회매수금 ${one_round:,.2f})"
             signals.append(
                 Signal(
                     action=SignalAction.BUY,
@@ -276,19 +573,266 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                     symbol=symbol,
                     market=self.market,
                     price_type=PriceType.LOC,
-                    price=loc_price,
-                    qty=buy_qty,
+                    price=price,
+                    qty=qty,
                     conditions=[
-                        Condition("소진 대응", "REBALANCE_QUARTER", "40회차 소진", "==", True, "쿼터 순환 LOC 재매수")
+                        Condition("첫 매수 LOC($)", price, round(current_price, 2), ">=", True, desc)
                     ],
-                    score=75.0,
-                    reason_text=f"쿼터 순환 LOC 재매수 (${loc_price:.2f}, {buy_qty}주)",
+                    score=90.0,
+                    reason_text=desc,
                     lot_id=lot.lot_id if lot else None,
-                    metadata={"round_inc": 0.0, "order_role": "QUARTER_REBALANCE_BUY"},
+                    metadata={**common_meta, "v4_kind": "BUY_FIRST", "order_role": "BUY_FIRST", "round_inc": 1.0},
                 )
             )
+            return signals
 
+        star_pct = self.star_percent(t_val, division, target_roi)
+        star_point = round(max(0.01, avg_price * (1.0 + star_pct / 100.0)), 2)
+        raw_star_buy = round(max(0.01, star_point - 0.01), 2)
+        star_buy = round(min(raw_star_buy, cap_price), 2)
+        star_cap_str = " (상한캡)" if star_buy < raw_star_buy else ""
+        half_division = division / 2.0
+
+        if t_val < half_division:
+            # 전반전: 절반 별지점 LOC + 절반 평단 LOC
+            half = one_round / 2.0
+            raw_avg_buy = round(avg_price, 2)
+            avg_buy = round(min(raw_avg_buy, cap_price), 2)
+            if avg_buy >= star_buy:
+                avg_buy = round(max(0.01, star_buy - 0.01), 2)
+            avg_cap_str = " (상한캡)" if avg_buy < raw_avg_buy else ""
+
+            q_star = int(half / star_buy) if star_buy > 0 else 0
+            q_avg = int(half / avg_buy) if avg_buy > 0 else 0
+
+            if q_star > 0:
+                desc_s = f"전반전 0.5회 별지점(☆{star_pct:+.2f}%) LOC 매수 ({q_star}주, ${star_buy:.2f}){star_cap_str}"
+                signals.append(
+                    Signal(
+                        action=SignalAction.BUY,
+                        algo_id=self.id,
+                        algo_version=self.version,
+                        symbol=symbol,
+                        market=self.market,
+                        price_type=PriceType.LOC,
+                        price=star_buy,
+                        qty=q_star,
+                        conditions=[
+                            Condition("회차(T)", round(t_val, 2), half_division, "<", True, desc_s),
+                            Condition("별지점 LOC가($)", star_buy, cap_price, "<=", True, "상한 캡 이내"),
+                        ],
+                        score=85.0,
+                        reason_text=desc_s,
+                        lot_id=lot.lot_id if lot else None,
+                        metadata={
+                            **common_meta,
+                            "v4_kind": "BUY_STAR",
+                            "order_role": "BUY_STAR",
+                            "round_inc": 0.5,
+                            "star_pct": round(star_pct, 4),
+                            "star_point": star_point,
+                        },
+                    )
+                )
+            if q_avg > 0:
+                desc_a = f"전반전 0.5회 평단 LOC 매수 ({q_avg}주, ${avg_buy:.2f}){avg_cap_str}"
+                signals.append(
+                    Signal(
+                        action=SignalAction.BUY,
+                        algo_id=self.id,
+                        algo_version=self.version,
+                        symbol=symbol,
+                        market=self.market,
+                        price_type=PriceType.LOC,
+                        price=avg_buy,
+                        qty=q_avg,
+                        conditions=[
+                            Condition("회차(T)", round(t_val, 2), half_division, "<", True, desc_a),
+                            Condition("평단 LOC가($)", avg_buy, cap_price, "<=", True, "상한 캡 이내"),
+                        ],
+                        score=85.0,
+                        reason_text=desc_a,
+                        lot_id=lot.lot_id if lot else None,
+                        metadata={
+                            **common_meta,
+                            "v4_kind": "BUY_AVG",
+                            "order_role": "BUY_AVG",
+                            "round_inc": 0.5,
+                        },
+                    )
+                )
+        else:
+            # 후반전: 1회매수금 전체 별지점 LOC
+            qty = int(one_round / star_buy) if star_buy > 0 else 0
+            if qty <= 0:
+                return signals
+            desc = f"후반전 1회 별지점(☆{star_pct:+.2f}%) LOC 매수 ({qty}주, ${star_buy:.2f}){star_cap_str}"
+            signals.append(
+                Signal(
+                    action=SignalAction.BUY,
+                    algo_id=self.id,
+                    algo_version=self.version,
+                    symbol=symbol,
+                    market=self.market,
+                    price_type=PriceType.LOC,
+                    price=star_buy,
+                    qty=qty,
+                    conditions=[
+                        Condition("회차(T)", round(t_val, 2), division, "<", True, desc),
+                        Condition("별지점 LOC가($)", star_buy, cap_price, "<=", True, "상한 캡 이내"),
+                    ],
+                    score=80.0,
+                    reason_text=desc,
+                    lot_id=lot.lot_id if lot else None,
+                    metadata={
+                        **common_meta,
+                        "v4_kind": "BUY_STAR",
+                        "order_role": "BUY_STAR",
+                        "round_inc": 1.0,
+                        "star_pct": round(star_pct, 4),
+                        "star_point": star_point,
+                    },
+                )
+            )
         return signals
+
+    def _reverse_sell_signals(
+        self,
+        symbol: str,
+        current_price: float,
+        state: Dict[str, Any],
+        total_qty: int,
+        division: int,
+        max_prem: float,
+        data: pd.DataFrame,
+        session_date: Optional[str],
+        lot: Optional[Lot],
+    ) -> List[Signal]:
+        signals: List[Signal] = []
+        sell_qty = self.reverse_sell_qty(total_qty, division)
+        if sell_qty <= 0:
+            return signals
+
+        first_day = not bool(state.get("reverse_first_sell_done", False))
+        if first_day:
+            floor_price = round(max(0.01, current_price * (1.0 - max_prem)), 2)
+            desc = (
+                f"리버스 1일차 무조건 매도: 보유 {total_qty}주의 2/{division} "
+                f"({sell_qty}주, MOC 대용 LOC 하한 ${floor_price:.2f})"
+            )
+            signals.append(
+                Signal(
+                    action=SignalAction.SELL,
+                    algo_id=self.id,
+                    algo_version=self.version,
+                    symbol=symbol,
+                    market=self.market,
+                    price_type=PriceType.LOC,
+                    price=floor_price,
+                    qty=sell_qty,
+                    qty_ratio=round(sell_qty / total_qty, 4),
+                    conditions=[
+                        Condition("리버스모드", "1일차", "무조건 매도", "==", True, desc)
+                    ],
+                    score=95.0,
+                    reason_text=desc,
+                    lot_id=lot.lot_id if lot else None,
+                    metadata={
+                        "v4_kind": "REV_SELL_FIRST",
+                        "v4_mode": "REVERSE",
+                        "order_role": "REV_SELL_FIRST",
+                        "partial_sell": True,
+                    },
+                )
+            )
+            return signals
+
+        base = self.reverse_base_price(data, session_date=session_date)
+        if base is None:
+            logger.warning("[%s] 리버스 기준가(5일 종가 평균) 계산 불가: 일봉 데이터 부족", symbol)
+            return signals
+
+        price = round(base, 2)
+        desc = f"리버스 매도: 5일 평균 기준가 LOC 매도 ({sell_qty}주, ${price:.2f})"
+        signals.append(
+            Signal(
+                action=SignalAction.SELL,
+                algo_id=self.id,
+                algo_version=self.version,
+                symbol=symbol,
+                market=self.market,
+                price_type=PriceType.LOC,
+                price=price,
+                qty=sell_qty,
+                qty_ratio=round(sell_qty / total_qty, 4),
+                conditions=[
+                    Condition("리버스 기준가($)", price, round(current_price, 2), "==", True, desc)
+                ],
+                score=90.0,
+                reason_text=desc,
+                lot_id=lot.lot_id if lot else None,
+                metadata={
+                    "v4_kind": "REV_SELL",
+                    "v4_mode": "REVERSE",
+                    "order_role": "REV_SELL",
+                    "partial_sell": True,
+                    "base_price": base,
+                },
+            )
+        )
+        return signals
+
+    def _reverse_buy_signals(
+        self,
+        symbol: str,
+        state: Dict[str, Any],
+        cash: float,
+        cap_price: float,
+        data: pd.DataFrame,
+        session_date: Optional[str],
+        lot: Optional[Lot],
+    ) -> List[Signal]:
+        if not bool(state.get("reverse_first_sell_done", False)):
+            return []  # 리버스 1일차는 매수 없음
+
+        base = self.reverse_base_price(data, session_date=session_date)
+        if base is None:
+            return []
+
+        amount = max(0.0, cash) / 4.0
+        raw_price = round(max(0.01, base - 0.01), 2)
+        price = round(min(raw_price, cap_price), 2)
+        qty = int(amount / price) if price > 0 else 0
+        if qty <= 0:
+            return []
+
+        desc = f"리버스 쿼터매수: 잔금/4 기준가 LOC 매수 ({qty}주, ${price:.2f}, ${amount:,.2f})"
+        return [
+            Signal(
+                action=SignalAction.BUY,
+                algo_id=self.id,
+                algo_version=self.version,
+                symbol=symbol,
+                market=self.market,
+                price_type=PriceType.LOC,
+                price=price,
+                qty=qty,
+                conditions=[
+                    Condition("리버스 쿼터매수($)", round(amount, 2), price, ">=", True, desc)
+                ],
+                score=80.0,
+                reason_text=desc,
+                lot_id=lot.lot_id if lot else None,
+                metadata={
+                    "v4_kind": "REV_BUY",
+                    "v4_mode": "REVERSE",
+                    "order_role": "REV_BUY",
+                    "round_inc": 0.0,
+                    "base_price": base,
+                    "quarter_buy_amount": round(amount, 2),
+                },
+            )
+        ]
 
     def evaluate_entry(
         self,

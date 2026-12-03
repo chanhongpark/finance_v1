@@ -122,37 +122,63 @@ def compute_lot_guidance(
         items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_rate*100:.1f}%)")
 
     elif algo_id == "us_infinite_buying":
-        division = int(state.get("division_count", p.get("division_count", 40)))
-        total_budget = float(state.get("total_budget_usd", p.get("total_budget_usd", 10000.0)))
-        target_roi = float(state.get("target_roi", p.get("target_roi", 0.10)))
-        exhaust_action = str(state.get("exhaust_action", p.get("exhaust_action", "AUTO"))).upper()
-        exhaust_roi = float(state.get("exhaust_target_roi", p.get("exhaust_target_roi", 0.05)))
-        max_loc_prem = float(state.get("max_loc_premium_ratio", p.get("max_loc_premium_ratio", 0.15)))
-        one_round = total_budget / max(1, division)
+        from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+
+        v4_state = USInfiniteBuyingAlgorithm.clean_v4_state(state)
+        division = int(state.get("division_count", p.get("division_count", 40)) or 40)
+        total_budget = float(state.get("total_budget_usd", p.get("total_budget_usd", 10000.0)) or 10000.0)
+        target_roi = USInfiniteBuyingAlgorithm.resolve_target_roi(lot.symbol, state=state, params=raw_params)
+        max_loc_prem = float(state.get("max_loc_premium_ratio", p.get("max_loc_premium_ratio", 0.10)) or 0.10)
         if "current_round" in state:
-            curr_round = float(state["current_round"])
+            curr_round = float(state["current_round"] or 0.0)
         else:
-            curr_round = round((avg_price * lot.qty) / one_round, 2) if one_round > 0 else 0.0
+            one_round_init = total_budget / max(1, division)
+            curr_round = round((avg_price * lot.qty) / one_round_init, 2) if one_round_init > 0 else 0.0
+        v4_state["current_round"] = curr_round
+        v4_state["total_budget_usd"] = total_budget
+        v4_state["division_count"] = division
 
-        is_exhausted = curr_round >= division
-        eff_roi = exhaust_roi if (is_exhausted and exhaust_action == "LOWER_TARGET") else target_roi
-        sell_price = round(avg_price * (1.0 + eff_roi), 2)
-        items.append(f"🔴 익절(지정가): **${sell_price:,.2f}** (+{eff_roi*100:.1f}%)")
+        ref_curr = current_price if (current_price and current_price > 0) else avg_price
+        eff_state, _ = USInfiniteBuyingAlgorithm.evaluate_v4_mode_transition(
+            v4_state, total_qty=lot.qty, avg_price=avg_price,
+            current_price=ref_curr, division=division, target_roi=target_roi,
+        )
+        is_rev = USInfiniteBuyingAlgorithm.is_reverse_mode(eff_state, lot.qty, division)
+        cash = USInfiniteBuyingAlgorithm.available_cash(eff_state, lot.qty, avg_price, default_budget=total_budget)
 
-        if is_exhausted:
-            items.append(f"⏸️ 회차 소진 (T={curr_round:.1f}/{division})")
+        if is_rev:
+            first_done = bool(eff_state.get("reverse_first_sell_done", False))
+            sell_qty = USInfiniteBuyingAlgorithm.reverse_sell_qty(lot.qty, division)
+            recovery_px = round(avg_price * (1.0 - target_roi), 2)
+            stage_txt = "2일차~ (5일평균 LOC 매도 + 잔금/4 쿼터매수)" if first_done else f"1일차 무조건 매도 ({sell_qty}주)"
+            items.append(f"🔁 리버스모드 (T={curr_round:g}/{division}) · {stage_txt}")
+            items.append(f"📈 일반모드 복귀: **>${recovery_px:,.2f}** (평단 -{target_roi*100:.0f}%, T≤{division-1}) · 잔금 **${cash:,.2f}**")
         else:
-            half_div = division / 2.0
-            star_pct = 10.0 - (curr_round * (10.0 / half_div))
-            ref_curr = current_price if (current_price and current_price > 0) else avg_price
-            cap = round(ref_curr * (1.0 + max_loc_prem), 2)
-            if curr_round < half_div:
-                loc1 = round(min(avg_price, cap), 2)
-                loc2 = round(min(max(avg_price * (1.0 + star_pct / 100.0), avg_price + 0.01), cap), 2)
-                items.append(f"🟢 추가매수 LOC(T={curr_round:.1f}): 평단 **${loc1:,.2f}** · 큰수(☆{star_pct:+.1f}%) **${loc2:,.2f}**")
+            star_pct = USInfiniteBuyingAlgorithm.star_percent(curr_round, division, target_roi)
+            star_point = round(max(0.01, avg_price * (1.0 + star_pct / 100.0)), 2)
+            target_price = round(avg_price * (1.0 + target_roi), 2)
+            quarter_qty = lot.qty // 4
+            if quarter_qty > 0:
+                items.append(
+                    f"🔴 매도(V4): 쿼터 1/4 별지점(☆{star_pct:+.2f}%) **${star_point:,.2f}** · 지정가 3/4 **${target_price:,.2f}** (+{target_roi*100:.1f}%)"
+                )
             else:
-                star_loc = round(min(avg_price * (1.0 + star_pct / 100.0), cap), 2)
-                items.append(f"🟢 추가매수 LOC(T={curr_round:.1f}): 별지점(☆{star_pct:+.1f}%) **${star_loc:,.2f}**")
+                items.append(f"🔴 익절(지정가): **${target_price:,.2f}** (+{target_roi*100:.1f}%)")
+
+            one_round = max(0.0, cash) / max(1.0, float(division) - curr_round)
+            cap = round(ref_curr * (1.0 + max_loc_prem), 2)
+            star_buy = round(min(max(0.01, star_point - 0.01), cap), 2)
+            if curr_round < division / 2.0:
+                avg_buy = round(min(round(avg_price, 2), cap), 2)
+                if avg_buy >= star_buy:
+                    avg_buy = round(max(0.01, star_buy - 0.01), 2)
+                items.append(
+                    f"🟢 추가매수 LOC(T={curr_round:g}/{division} · 1회 ${one_round:,.0f}): 별지점 **${star_buy:,.2f}** · 평단 **${avg_buy:,.2f}**"
+                )
+            else:
+                items.append(
+                    f"🟢 추가매수 LOC(T={curr_round:g}/{division} · 1회 ${one_round:,.0f}): 별지점(☆{star_pct:+.2f}%) **${star_buy:,.2f}**"
+                )
 
     else:
         # manual or unregistered algorithm -> global hard stop-loss only

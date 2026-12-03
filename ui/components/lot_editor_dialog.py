@@ -293,12 +293,15 @@ def open_lot_editor_dialog(services: AppServices, manual_lot: Optional[Lot] = No
             }
 
     elif selected_algo_id == "us_infinite_buying":
-        st.markdown("##### 미국 무한매수법 초기 상태 설정")
+        st.markdown("##### 미국 무한매수법 V4.0 초기 상태 설정")
         ic1, ic2 = st.columns(2)
         default_budget = float(existing_state.get("total_budget_usd", 10000.0) or 10000.0)
         default_div = int(existing_state.get("division_count", 40) or 40)
+        div_choices = [20, 30, 40]
+        if default_div not in div_choices:
+            div_choices = sorted(set(div_choices + [default_div]))
         total_budget = ic1.number_input("종목 총 예산 ($)", min_value=100.0, value=default_budget, step=500.0)
-        division_cnt = int(ic2.number_input("총 분할 횟수", min_value=10, max_value=100, value=default_div, step=5))
+        division_cnt = int(ic2.selectbox("총 분할 횟수 (V4.0)", options=div_choices, index=div_choices.index(default_div)))
 
         if merge_target_lot is not None and "current_round" in existing_state:
             # Incremental T-round: preserve existing T (e.g. after quarter-sells or 0.5 adjustments) + added round

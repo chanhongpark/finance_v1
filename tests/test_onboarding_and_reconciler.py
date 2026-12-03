@@ -89,11 +89,16 @@ def test_manual_us_infinite_holding_auto_calculates_t_round_and_generates_orders
     )
     algo = USInfiniteBuyingAlgorithm()
     signals = algo.generate_daily_signals("TQQQ", df, lot=lot)
-    # First half (T=10 < 20): 1 Limit SELL (+10% = $55.00) + 2 LOC BUYs
+    # V4.0 First half (T=10 < 20, TQQQ default +15%):
+    # 2 SELLs (1/4 quarter LOC at star_point=$53.75 + 3/4 limit at +15%=$57.50) + 2 LOC BUYs
     sells = [s for s in signals if s.action.value == "SELL"]
     buys = [s for s in signals if s.action.value == "BUY"]
-    assert len(sells) == 1
-    assert sells[0].price == 55.0
+    assert len(sells) == 2
+    sell_by_kind = {s.metadata["v4_kind"]: s for s in sells}
+    assert sell_by_kind["SELL_QUARTER"].qty == 12
+    assert sell_by_kind["SELL_QUARTER"].price == 53.75
+    assert sell_by_kind["SELL_LIMIT"].qty == 38
+    assert sell_by_kind["SELL_LIMIT"].price == 57.5
     assert len(buys) == 2
 
 

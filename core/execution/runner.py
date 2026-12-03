@@ -15,6 +15,7 @@ from core.data.market_data_provider import HybridMarketDataProvider
 from core.execution.order_service import ExecutionOutcome, OrderService
 from core.ledger.models import AuditRecord, LotStatus, PendingOrderStatus, utc_now_iso
 from core.ledger.reconciler import ReconciliationReport, reconcile_holdings
+from core.market_calendar import market_now
 from core.notifier.telegram import TelegramNotifier
 from core.risk.risk_manager import RiskManager
 from core.sheets.user_sheet_manager import UserSheetManager
@@ -339,6 +340,7 @@ def run_us_infinite_buying(
         return []
 
     params = cfg.get("params", {})
+    merged_params = algo.merge_params(params)
     open_us_lots = [
         l for l in sheet_manager.load_lots()
         if l.status == LotStatus.OPEN and l.qty > 0 and l.market == "US" and l.algo_id == algo.id
@@ -346,6 +348,7 @@ def run_us_infinite_buying(
     lot_by_sym = {l.symbol.upper(): l for l in open_us_lots}
     order_svc = OrderService(ctx, sheet_manager, kis_client, notifier=notifier)
     outcomes: List[ExecutionOutcome] = []
+    us_session_date = market_now("US").strftime("%Y-%m-%d")
 
     for raw_sym in symbols:
         sym = raw_sym.strip().upper()
@@ -354,7 +357,29 @@ def run_us_infinite_buying(
         try:
             df = data_provider.get_daily_ohlcv(sym, market="US", lookback_days=90, include_live_quote=True)
             lot = lot_by_sym.get(sym)
-            signals = algo.generate_daily_signals(sym, df, lot=lot, params=params)
+            if lot is not None and not df.empty:
+                curr_price = algo._latest_price(df)
+                division = int(lot.algo_state.get("division_count", merged_params["division_count"]) or merged_params["division_count"])
+                target_roi = algo.resolve_target_roi(sym, state=lot.algo_state, params=params)
+                new_state, mode_note = algo.evaluate_v4_mode_transition(
+                    lot.algo_state,
+                    total_qty=lot.qty,
+                    avg_price=lot.avg_price,
+                    current_price=curr_price,
+                    division=division,
+                    target_roi=target_roi,
+                )
+                if new_state != lot.algo_state:
+                    lot.algo_state = new_state
+                    sheet_manager.upsert_lots([lot])
+                    if mode_note:
+                        logger.info("[%s] V4.0 모드 전환: %s", sym, mode_note)
+                        sheet_manager.append_audit(
+                            AuditRecord(utc_now_iso(), ctx.user_id, "V4_MODE_TRANSITION", f"{sym}: {mode_note}")
+                        )
+            signals = algo.generate_daily_signals(
+                sym, df, lot=lot, params=params, extra={"session_date": us_session_date}
+            )
             for sig in signals:
                 outcome = order_svc.execute_signal(sig, user_confirmed=False)
                 outcomes.append(outcome)

@@ -435,6 +435,15 @@ class OrderService:
         if not pending:
             return []
 
+        # V4.0: Same-day SELL_LIMIT (3/4) + LOC BUY must settle SELL before BUY so T = T*0.25 + round_inc
+        pending.sort(
+            key=lambda po: (
+                po.order_date or "",
+                0 if (po.algo_id == "us_infinite_buying" and po.side.upper() == "SELL") else 1,
+                po.created_at or "",
+            )
+        )
+
         today_kst = market_now("KR").date()
         today_str = today_kst.strftime("%Y-%m-%d")
         now_iso = utc_now_iso()
@@ -733,6 +742,25 @@ class OrderService:
                         int(lot_obj.algo_state.get("exit_stage", 0) or 0),
                         int(signal.metadata["next_exit_stage"]),
                     )
+                if signal.algo_id == "us_infinite_buying":
+                    if apply_algo_state:
+                        from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+
+                        lot_obj.algo_state = USInfiniteBuyingAlgorithm.apply_fill_to_state(
+                            lot_obj.algo_state,
+                            side="SELL",
+                            v4_kind=str(signal.metadata.get("v4_kind", "") or ""),
+                            fill_qty=alloc_qty,
+                            fill_price=filled_price,
+                            prev_avg_price=float(lot_obj.avg_price or 0.0),
+                        )
+                    elif alloc_qty > 0 and float(lot_obj.avg_price or 0.0) > 0 and filled_price > 0:
+                        # Subsequent partial fill chunk of same sell order: accumulate realized PnL without re-multiplying T
+                        prev_pnl = float(lot_obj.algo_state.get("realized_pnl", 0.0) or 0.0)
+                        lot_obj.algo_state["realized_pnl"] = round(
+                            prev_pnl + float(alloc_qty) * (float(filled_price) - float(lot_obj.avg_price)),
+                            4,
+                        )
                 fee, tax = _estimate_fee_and_tax(
                     signal.market.value, FillSide.SELL, alloc_qty, filled_price, matched_row,
                     symbol=signal.symbol, trade_date=fill_date, segment_resolver=self.segment_resolver,
@@ -1049,6 +1077,19 @@ class OrderService:
     @staticmethod
     def _next_algo_state(current: Dict[str, Any], signal: Signal) -> Dict[str, Any]:
         updated = dict(current)
+        if signal.algo_id == "us_infinite_buying":
+            from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+
+            for k in ("division_count", "total_budget_usd", "target_roi"):
+                if k not in updated and k in signal.metadata and signal.metadata[k] is not None:
+                    updated[k] = signal.metadata[k]
+            return USInfiniteBuyingAlgorithm.apply_fill_to_state(
+                updated,
+                side=signal.action.value,
+                v4_kind=str(signal.metadata.get("v4_kind", "") or ""),
+                round_inc=float(signal.metadata.get("round_inc", 0.0) or 0.0),
+                division=int(updated.get("division_count", 40) or 40),
+            )
         if "next_entry_stage" in signal.metadata:
             # Never move entry_stage backwards (a stale lower-stage buy merged into an advanced lot)
             updated["entry_stage"] = max(

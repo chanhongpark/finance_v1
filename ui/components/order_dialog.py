@@ -406,16 +406,9 @@ def build_lot_order_signal(
             sl_rate = float(p.get("stop_loss_rate", -0.05))
             meta["stop_loss_price"] = round_to_tick(avg_price * (1.0 + sl_rate), market_str)
         elif algo_id == "us_infinite_buying":
-            division = int(state.get("division_count", p.get("division_count", 40)))
-            total_budget = float(state.get("total_budget_usd", p.get("total_budget_usd", 10000.0)))
-            target_roi = float(state.get("target_roi", p.get("target_roi", 0.10)))
-            exhaust_action = str(state.get("exhaust_action", p.get("exhaust_action", "AUTO"))).upper()
-            exhaust_roi = float(state.get("exhaust_target_roi", p.get("exhaust_target_roi", 0.05)))
-            one_round = total_budget / max(1, division)
-            curr_round = float(state["current_round"]) if "current_round" in state else (
-                round((avg_price * metrics.remaining_qty) / one_round, 2) if one_round > 0 else 0.0
-            )
-            eff_roi = exhaust_roi if (curr_round >= division and exhaust_action == "LOWER_TARGET") else target_roi
+            from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+
+            eff_roi = USInfiniteBuyingAlgorithm.resolve_target_roi(lot.symbol, state=state, params=p)
             meta["target_price"] = round(avg_price * (1.0 + eff_roi), 2)
             if global_hard_stop_loss_pct < 0:
                 meta["stop_loss_price"] = round(avg_price * (1.0 + float(global_hard_stop_loss_pct)), 2)

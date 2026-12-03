@@ -261,10 +261,21 @@ def render_recommendations(services: AppServices) -> None:
                 params = algo_cfgs.get(us_algo.id, {}).get("params", {})
 
                 us_signals = []
+                from core.market_calendar import market_now
+
+                us_session_date = market_now("US").strftime("%Y-%m-%d")
                 for sym in us_syms:
                     df = services.data_provider.get_daily_ohlcv(sym, market="US", lookback_days=60, include_live_quote=True)
                     if not df.empty:
-                        us_signals.extend(us_algo.generate_daily_signals(sym, df, lot=open_us_lots.get(sym), params=params))
+                        us_signals.extend(
+                            us_algo.generate_daily_signals(
+                                sym,
+                                df,
+                                lot=open_us_lots.get(sym),
+                                params=params,
+                                extra={"session_date": us_session_date},
+                            )
+                        )
                 st.session_state["us_preview_signals"] = us_signals
 
         for idx, sig in enumerate(st.session_state.get("us_preview_signals", [])):

@@ -105,7 +105,13 @@ def render_settings(services: AppServices) -> None:
                     if spec.param_type == "bool":
                         updated_params[spec.key] = st.checkbox(spec.label, value=bool(cur), help=spec.description)
                     elif spec.param_type == "select" and spec.options:
-                        idx = spec.options.index(cur) if cur in spec.options else 0
+                        coerced_cur = cur
+                        if cur not in spec.options and all(isinstance(o, int) for o in spec.options):
+                            try:
+                                coerced_cur = int(float(cur))
+                            except (TypeError, ValueError):
+                                coerced_cur = cur
+                        idx = spec.options.index(coerced_cur) if coerced_cur in spec.options else 0
                         updated_params[spec.key] = st.selectbox(spec.label, options=spec.options, index=idx, help=spec.description)
                     elif spec.param_type == "int":
                         updated_params[spec.key] = int(

@@ -49,9 +49,11 @@ def build_infinite_buying_initial_state(
     division_count: int = 40,
     current_round_override: Optional[float] = None,
     status: str = "RUNNING",
+    target_roi: Optional[float] = None,
+    realized_pnl: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Build initial algo_state for US Infinite Buying existing holdings.
+    Build initial V4.0 algo_state for US Infinite Buying existing holdings.
     Automatically calculates current_round (T) from total invested / one_round_budget
     unless explicitly overridden by the user.
     """
@@ -59,14 +61,21 @@ def build_infinite_buying_initial_state(
     one_round_budget = float(total_budget_usd) / div if total_budget_usd > 0 else 250.0
     invested = float(qty) * float(avg_price)
     calc_round = round(invested / one_round_budget, 2) if one_round_budget > 0 else 0.0
-    curr_round = float(current_round_override) if current_round_override is not None else calc_round
+    curr_round = max(0.0, round(float(current_round_override) if current_round_override is not None else calc_round, 6))
+    v4_mode = "REVERSE" if (qty > 0 and curr_round > float(div) - 1.0) else "NORMAL"
 
-    return {
-        "current_round": max(0.0, round(curr_round, 2)),
+    state: Dict[str, Any] = {
+        "current_round": curr_round,
         "division_count": div,
         "total_budget_usd": round(float(total_budget_usd), 2),
         "status": status.upper(),
+        "v4_mode": v4_mode,
+        "reverse_first_sell_done": False,
+        "realized_pnl": round(float(realized_pnl), 4),
     }
+    if target_roi is not None and float(target_roi) > 0:
+        state["target_roi"] = float(target_roi)
+    return state
 
 
 def register_existing_holding(
