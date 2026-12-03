@@ -5,6 +5,7 @@ import streamlit as st
 
 from core.algorithms import default_registry
 from core.context import ExecutionMode
+from core.execution.runner import release_kill_switch
 from ui.auth import AppServices
 from ui.components.tooltips import build_algorithm_tooltip
 
@@ -15,9 +16,30 @@ def render_settings(services: AppServices) -> None:
 
     user_settings = services.sheet.load_user_settings()
 
+    if user_settings.trading_halted:
+        with st.container(border=True):
+            st.error(
+                f"⛔ 킬스위치 발동 중 — 신규 매수 및 자동 주문이 차단되어 있습니다.\n\n"
+                f"사유: {user_settings.trading_halted_reason or '잔고 대사 불일치'}"
+            )
+            confirm_release = st.checkbox(
+                "KIS 실제 잔고·미체결 내역과 Sheet 원장을 직접 대조했고, 불일치가 해소되었음을 확인했습니다.",
+                key="confirm_release_kill_switch",
+            )
+            if st.button("킬스위치 해제", type="primary", disabled=not confirm_release):
+                release_kill_switch(services.ctx, services.sheet, actor=f"user:{services.ctx.user_id}")
+                st.success("✅ 킬스위치가 해제되었습니다.")
+                st.rerun()
+
     st.subheader("1. 실행 모드 및 계좌 리스크 한도")
     with st.form("risk_settings_form"):
         mode_options = [ExecutionMode.PROPOSE_ONLY, ExecutionMode.SEMI_AUTO, ExecutionMode.FULL_AUTO]
+        if getattr(services, "is_multi_user", False):
+            # Multi-tenant: automatic stock selection + execution on others' accounts = 투자일임 risk (audit H-7)
+            mode_options = [ExecutionMode.PROPOSE_ONLY, ExecutionMode.SEMI_AUTO]
+            if user_settings.execution_mode == ExecutionMode.FULL_AUTO:
+                user_settings.execution_mode = ExecutionMode.SEMI_AUTO
+            st.caption("다중 사용자 모드에서는 완전자동 실행 모드를 선택할 수 없습니다 (본인 승인 주문만 허용).")
         mode_labels = {
             ExecutionMode.PROPOSE_ONLY: "제안만 (수동 승인 · 실주문 안 함)",
             ExecutionMode.SEMI_AUTO: "반자동 (UI 확인 모달 승인 후 주문)",
@@ -42,7 +64,16 @@ def render_settings(services: AppServices) -> None:
         cb_loss = c5.number_input("일일 서킷브레이커 손실률 (%)", min_value=-30.0, max_value=-1.0, value=float(user_settings.circuit_breaker_daily_loss_pct * 100), step=1.0) / 100.0
         hard_sl = c6.number_input("공통 강제 손절률 risk_override (%)", min_value=-30.0, max_value=-2.0, value=float(user_settings.global_hard_stop_loss_pct * 100), step=1.0) / 100.0
 
+        cash_buffer = st.slider(
+            "매수 후 최소 현금 유보 비율 (%)",
+            0,
+            80,
+            int(round(user_settings.min_cash_buffer_pct * 100)),
+            help="매수 후 주문가능 현금이 총평가금액 대비 이 비율 미만이 되면 매수를 차단합니다 (계좌 파산 방지).",
+        ) / 100.0
+
         if st.form_submit_button("리스크/실행 설정 저장", type="primary"):
+            user_settings.min_cash_buffer_pct = cash_buffer
             user_settings.execution_mode = selected_mode
             user_settings.max_daily_buy_amount_krw = max_daily_krw
             user_settings.max_daily_buy_amount_usd = max_daily_usd

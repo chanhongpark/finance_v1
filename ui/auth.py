@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 import streamlit as st
 
 from core.context import UserContext, load_user_context_from_mapping
+from core.data.fundamentals import DartFundamentalProvider
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.kis.client import KISClient, MockKISClient
 from core.notifier.telegram import TelegramNotifier
@@ -30,6 +31,7 @@ class AppServices:
     data_provider: HybridMarketDataProvider
     notifier: TelegramNotifier
     is_offline_demo: bool = False
+    is_multi_user: bool = False
 
 
 def _to_plain_obj(obj: Any) -> Any:
@@ -179,6 +181,17 @@ def render_logout_button() -> None:
             st.rerun()
 
 
+def _build_fundamental_provider(secrets: Dict[str, Any]) -> Optional[DartFundamentalProvider]:
+    """DART OpenAPI provider for the Fujimoto 3증 filter (None when DART_API_KEY is not configured)."""
+    api_key = str(secrets.get("DART_API_KEY", "")).strip()
+    if not api_key:
+        return None
+    try:
+        return DartFundamentalProvider(api_key=api_key)
+    except Exception:
+        return None
+
+
 def get_app_services() -> AppServices:
     """Initialize and cache per-session AppServices strictly bound to UserContext."""
     raw_secrets = _read_secrets_dict()
@@ -231,7 +244,11 @@ def get_app_services() -> AppServices:
         kis = MockKISClient(ctx)
         offline_demo = True
 
-    data_provider = HybridMarketDataProvider(kis_client=kis)
+    data_provider = HybridMarketDataProvider(
+        kis_client=kis,
+        # Per-user DART_API_KEY overrides a shared top-level key
+        fundamental_provider=_build_fundamental_provider({**raw_secrets, **effective_secrets}),
+    )
     notifier = TelegramNotifier(ctx, dry_run=not ctx.credentials.telegram_bot_token)
 
     services = AppServices(
@@ -241,6 +258,7 @@ def get_app_services() -> AppServices:
         data_provider=data_provider,
         notifier=notifier,
         is_offline_demo=offline_demo,
+        is_multi_user=bool(users),
     )
     st.session_state["app_services"] = services
     return services

@@ -45,8 +45,18 @@ def main() -> int:
     notifier = TelegramNotifier(ctx)
     provider = HybridMarketDataProvider(kis_client=kis)
 
-    # 1. Reconcile US holdings before placing today's orders
-    run_daily_reconciliation(ctx, sheet, kis, markets=("US",), notifier=notifier)
+    # 1. Reconcile US holdings before placing today's orders.
+    #    Any mismatch (kill-switch engaged) or skipped reconciliation blocks today's automatic orders.
+    report = run_daily_reconciliation(ctx, sheet, kis, markets=("US",), notifier=notifier)
+    if not report.is_matched:
+        reason = report.skipped_reason or f"잔고 대사 불일치 {len(report.discrepancies)}건 (킬스위치 발동)"
+        logger.error("Reconciliation not clean; skipping automatic orders: %s", reason)
+        notifier.send_text(f"⛔ [미국 무한매수 자동주문 중단]\n{reason}")
+        return 2
+    if sheet.load_user_settings().trading_halted:
+        logger.error("Kill-switch is engaged; skipping automatic orders.")
+        notifier.send_text("⛔ [미국 무한매수 자동주문 중단]\n킬스위치가 해제되지 않았습니다. 원장 확인 후 설정 화면에서 해제하세요.")
+        return 2
 
     # 2. Target US symbols from personal Sheet Settings or env fallback
     raw_settings = sheet.load_raw_settings()

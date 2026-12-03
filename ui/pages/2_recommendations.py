@@ -33,7 +33,9 @@ def _visible_result(result):
     """Hide recommendation cards already ordered (or found stale) in this session's screening result."""
     if not result:
         return result
-    return {side: [s for s in result.get(side, []) if not is_signal_consumed(s)] for side in ("buy", "sell")}
+    visible = {side: [s for s in result.get(side, []) if not is_signal_consumed(s)] for side in ("buy", "sell")}
+    visible["notes"] = list(result.get("notes", []))
+    return visible
 
 
 def render_recommendations(services: AppServices) -> None:
@@ -98,6 +100,8 @@ def render_recommendations(services: AppServices) -> None:
 
         result = _visible_result(st.session_state.get("kr_screening_result"))
         if result:
+            for note in result.get("notes", []):
+                st.warning(f"⚠️ {note}")
             st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")
             if not result["sell"]:
                 st.caption("현재 청산 조건에 도달한 보유 건이 없습니다.")

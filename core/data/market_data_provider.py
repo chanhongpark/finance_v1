@@ -76,9 +76,12 @@ class HybridMarketDataProvider:
         holiday_recheck_seconds: float = 4 * 3600.0,
         post_close_recheck_seconds: float = 15 * 60.0,
         split_divergence_threshold: float = 0.01,
+        fundamental_provider: Optional[Any] = None,
     ) -> None:
         self.cache = cache or SharedMarketCache()
         self.kis_client = kis_client
+        # Optional 3증 fundamentals source (e.g. DartFundamentalProvider) used by Fujimoto 1:2:6 screening
+        self.fundamental_provider = fundamental_provider
         self._fdr_reader = fdr_reader or _default_fdr_reader
         self._fdr_listing_fn = fdr_listing_fn or _default_fdr_listing
         self.quote_ttl_seconds = quote_ttl_seconds

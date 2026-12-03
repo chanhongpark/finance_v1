@@ -93,14 +93,16 @@ def compute_lot_guidance(
         if exit_stage > 0 and entry_stage < 3:
             items.append(f"⏸️ 추가매수 중단: 분할 청산 진행 중 ({entry_stage}/3단계에서 종료)")
         elif entry_stage == 0:
-            items.append("🕒 추매대기(1단계): RSI≤30 반등 시 (1/9)")
+            items.append("🕒 추매대기(1단계): RSI≤30 반등 + 3증 충족 시 (1/9)")
         elif entry_stage == 1:
-            items.append("🕒 추매대기(2단계): MACD 골든크로스 시 (2/9)")
+            ma_n = int(float(p.get("stage2_ma_period", 20) or 0))
+            ma_txt = f" + {ma_n}일선 회복" if ma_n > 0 else ""
+            items.append(f"🕒 추매대기(2단계): MACD 골든크로스{ma_txt} 시 (2/9)")
         elif entry_stage == 2:
             if cloud_top is not None:
-                items.append(f"🕒 추매대기(3단계): 구름상단 **{_fmt_mkt_price(cloud_top, is_kr)}** 돌파 시 (6/9)")
+                items.append(f"🕒 추매대기(3단계): 구름상단 **{_fmt_mkt_price(cloud_top, is_kr)}** 돌파 + 전환선>기준선 시 (6/9)")
             else:
-                items.append("🕒 추매대기(3단계): 구름상단 돌파 시 (6/9)")
+                items.append("🕒 추매대기(3단계): 구름상단 돌파 + 전환선>기준선 시 (6/9)")
         else:
             items.append("✅ 매수완료 (3/3)")
 

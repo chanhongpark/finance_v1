@@ -77,7 +77,8 @@ def _signal_key(signal: Signal) -> str:
 
 ORDERED_SIGNAL_KEYS = "ordered_signal_keys"
 # Outcomes after which a recommendation card must not be offered again in the same screening result
-_CONSUMED_DECISIONS = {"SUBMITTED", "REJECTED_STALE"}
+# UNCONFIRMED: broker outcome unknown -> hide the card so the same signal can't be re-submitted (audit B-2)
+_CONSUMED_DECISIONS = {"SUBMITTED", "REJECTED_STALE", "UNCONFIRMED", "REJECTED_UNCONFIRMED"}
 
 
 def is_signal_consumed(signal: Signal) -> bool:

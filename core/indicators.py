@@ -56,6 +56,37 @@ def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index(drop=True)
 
 
+def _wilder_rma(values: np.ndarray, period: int) -> np.ndarray:
+    """Wilder RMA over `values[1:]` (index 0 is the undefined first diff). NaN until `period` changes exist."""
+    out = np.full(len(values), np.nan)
+    if len(values) <= period:
+        return out
+    avg = float(np.mean(values[1:period + 1]))
+    out[period] = avg
+    for i in range(period + 1, len(values)):
+        avg = (avg * (period - 1) + float(values[i])) / period
+        out[i] = avg
+    return out
+
+
+def wilder_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """
+    Wilder RSI. Bars before `period` price changes are filled with neutral 50.
+    avg_loss == 0 -> 100 (or 50 when there was no movement at all).
+    """
+    delta = close.astype(float).diff().fillna(0.0).to_numpy()
+    gains = np.where(delta > 0, delta, 0.0)
+    losses = np.where(delta < 0, -delta, 0.0)
+    avg_gain = _wilder_rma(gains, period)
+    avg_loss = _wilder_rma(losses, period)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rs = avg_gain / avg_loss
+        rsi = 100.0 - (100.0 / (1.0 + rs))
+    rsi = np.where((avg_loss == 0) & (avg_gain > 0), 100.0, rsi)
+    rsi = np.where((avg_loss == 0) & (avg_gain == 0), 50.0, rsi)
+    return pd.Series(rsi, index=close.index).fillna(50.0)
+
+
 def calculate_technical_indicators(
     df: pd.DataFrame,
     atr_period: int = 14,
@@ -71,12 +102,8 @@ def calculate_technical_indicators(
     work["ma60"] = work["close"].rolling(window=min(60, len(work)), min_periods=1).mean()
     work["vol_ma20"] = work["volume"].shift(1).rolling(window=20, min_periods=1).mean().fillna(work["volume"])
 
-    # RSI(14)
-    delta = work["close"].diff()
-    gain = delta.where(delta > 0, 0.0).rolling(window=14, min_periods=1).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(window=14, min_periods=1).mean()
-    rs = gain / (loss + 1e-9)
-    work["rsi14"] = (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+    # RSI(14) — Wilder's smoothing (SMA seed of the first 14 changes, then RMA), matching HTS/TA-Lib
+    work["rsi14"] = wilder_rsi(work["close"], period=14)
 
     # Bollinger Bands(20, 2)
     work["bb_mid"] = work["ma20"]

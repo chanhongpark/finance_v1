@@ -8,6 +8,25 @@ import streamlit as st
 from core.context import UserContext
 
 
+COMPLIANCE_DISCLAIMER = (
+    "⚖️ 본 프로그램은 이용자 본인 계좌용 투자 보조 도구이며, 자본시장법상 투자자문업·투자일임업·유사투자자문업으로 "
+    "등록된 서비스가 아닙니다. 표시되는 신호·추천은 투자 권유가 아니고 개별 상담이나 자금 운용을 제공하지 않습니다. "
+    "주식 투자는 원금 손실이 발생할 수 있으며 투자 판단과 결과의 책임은 이용자 본인에게 있습니다. "
+    "표시 수익률은 미실현 손익을 포함한 추정치이며 미래 수익을 보장하지 않습니다."
+)
+
+MULTI_USER_COMPLIANCE_WARNING = (
+    "⚠️ 다중 사용자 모드: 타인 계좌를 연동해 종목 추천·자동매매를 제공하면 미등록 투자자문·투자일임(자본시장법 제445조) 소지가 있습니다. "
+    "각 사용자는 본인 계좌에 대해 본인이 직접 주문을 승인해야 하며, 완전자동 모드는 비활성화됩니다."
+)
+
+
+def render_compliance_notice(is_multi_user: bool = False) -> None:
+    st.caption(COMPLIANCE_DISCLAIMER)
+    if is_multi_user:
+        st.warning(MULTI_USER_COMPLIANCE_WARNING)
+
+
 def render_app_header(ctx: UserContext, is_offline_demo: bool = False) -> None:
     st.markdown(
         """

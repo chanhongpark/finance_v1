@@ -393,7 +393,8 @@ def test_order_service_records_estimated_kr_fee_and_sell_tax(tmp_path: Path) -> 
     assert fills[0].fee == 150.0  # 1,000,000 * 0.00015
     assert fills[0].tax == 0.0
     assert fills[1].fee == 150.0
-    assert fills[1].tax == 1800.0  # 1,000,000 * 0.0018
+    # 2026: KOSPI/KOSDAQ 0.20% (unknown segment falls back to 0.20%), truncated to whole KRW
+    assert fills[1].tax == 2000.0  # 1,000,000 * 0.0020
 
 
 def test_find_duplicate_sheet_ids() -> None:

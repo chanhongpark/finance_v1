@@ -11,7 +11,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -53,6 +53,14 @@ US_ORD_DVSN: Dict[tuple, str] = {
 US_QUOTE_EXCHANGES = ("NAS", "NYS", "AMS")
 _US_EXCD_TO_ORDER_EXCG = {"NAS": "NASD", "NYS": "NYSE", "AMS": "AMEX"}
 _US_ORDER_EXCG_TO_EXCD = {"NASD": "NAS", "NYSE": "NYS", "AMEX": "AMS"}
+
+
+KIS_MAX_PAGES = 50
+
+
+class KISOrderNotSentError(RuntimeError):
+    """Raised when an order failed BEFORE any HTTP request was sent (e.g. token/credential error).
+    Such an order can safely be treated as not submitted (no broker-side ambiguity)."""
 
 
 class KISClient:
@@ -139,6 +147,48 @@ class KISClient:
             "tr_id": tr_id,
         }
 
+    def _paged_get(
+        self,
+        url: str,
+        tr_id: str,
+        params: Dict[str, Any],
+        ctx_keys: Tuple[str, str],
+        out_key: str,
+        max_pages: int = KIS_MAX_PAGES,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        GET with KIS continuation paging (response header tr_cont F/M -> request again with tr_cont=N
+        and CTX_AREA_FK/NK from the body). Returns (all rows of `out_key`, first-page body).
+        Raises instead of silently truncating when the page limit is exceeded.
+        """
+        req_params = dict(params)
+        tr_cont = ""
+        rows: List[Dict[str, Any]] = []
+        first_body: Dict[str, Any] = {}
+        fk, nk = ctx_keys
+        for page in range(max_pages):
+            self.rate_limiter.acquire()
+            headers = self._headers(tr_id)
+            headers["tr_cont"] = tr_cont
+            resp = requests.get(url, headers=headers, params=req_params, timeout=self.timeout)
+            resp.raise_for_status()
+            body = resp.json()
+            if body.get("rt_cd") not in (None, "0"):
+                raise RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
+            if page == 0:
+                first_body = body
+            rows.extend(body.get(out_key, []) or [])
+            resp_headers = getattr(resp, "headers", None) or {}
+            cont = str(resp_headers.get("tr_cont", "") or "").strip().upper()
+            next_fk = str(body.get(fk.lower(), "") or "").strip()
+            next_nk = str(body.get(nk.lower(), "") or "").strip()
+            if cont not in {"F", "M"} or not (next_fk or next_nk):
+                return rows, first_body
+            req_params[fk] = next_fk
+            req_params[nk] = next_nk
+            tr_cont = "N"
+        raise RuntimeError(f"KIS {tr_id} pagination exceeded {max_pages} pages; refusing truncated result")
+
     def get_current_price(self, symbol: str, market: str = "KR", exchange: str = "NAS") -> Optional[Dict[str, Any]]:
         """Fetch real-time quote for a single symbol (Stage 2 only)."""
         if market.upper() == "KR":
@@ -188,12 +238,18 @@ class KISClient:
                     "high": float(out.get("high", price) or price),
                     "low": float(out.get("low", price) or price),
                     "volume": float(out.get("tvol", 0) or 0),
+                    "prev_close": float(out.get("base", 0) or 0),
                 }
         return None
 
     def inquire_balance(self, market: str = "KR", exchange: str = "NASD") -> List[Dict[str, Any]]:
-        """Return actual broker holdings: [{symbol, market, qty, avg_price, current_price}]."""
-        self.rate_limiter.acquire()
+        """Return actual broker holdings: [{symbol, market, qty, avg_price, current_price}] (all pages)."""
+        holdings, _ = self._inquire_balance_with_summary(market=market, exchange=exchange)
+        return holdings
+
+    def _inquire_balance_with_summary(
+        self, market: str = "KR", exchange: str = "NASD"
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         if market.upper() == "KR":
             tr_id = "VTTC8434R" if self.ctx.is_mock else "TTTC8434R"
             url = f"{self.base_url}/uapi/domestic-stock/v1/trading/inquire-balance"
@@ -210,9 +266,9 @@ class KISClient:
                 "CTX_AREA_FK100": "",
                 "CTX_AREA_NK100": "",
             }
-            resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
-            resp.raise_for_status()
-            items = resp.json().get("output1", [])
+            items, first_body = self._paged_get(url, tr_id, params, ("CTX_AREA_FK100", "CTX_AREA_NK100"), "output1")
+            out2 = first_body.get("output2", [])
+            summary = (out2[0] if isinstance(out2, list) and out2 else out2) or {}
             holdings: List[Dict[str, Any]] = []
             for it in items:
                 qty = int(float(it.get("hldg_qty", 0) or 0))
@@ -228,7 +284,7 @@ class KISClient:
                         "current_price": float(it.get("prpr", 0) or 0),
                     }
                 )
-            return holdings
+            return holdings, dict(summary)
 
         tr_id = "VTTS3012R" if self.ctx.is_mock else "TTTS3012R"
         url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-balance"
@@ -240,9 +296,7 @@ class KISClient:
             "CTX_AREA_FK200": "",
             "CTX_AREA_NK200": "",
         }
-        resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
-        resp.raise_for_status()
-        items = resp.json().get("output1", [])
+        items, first_body = self._paged_get(url, tr_id, params, ("CTX_AREA_FK200", "CTX_AREA_NK200"), "output1")
         holdings = []
         for it in items:
             qty = int(float(it.get("ovrs_cblc_qty", 0) or 0))
@@ -260,9 +314,83 @@ class KISClient:
                     "qty": qty,
                     "avg_price": float(it.get("pchs_avg_pric", 0) or 0),
                     "current_price": float(it.get("now_pric2", 0) or 0),
+                    "eval_amount": float(it.get("ovrs_stck_evlu_amt", 0) or 0),
+                    "exchange": excg,
                 }
             )
-        return holdings
+        out2 = first_body.get("output2", {})
+        summary = (out2[0] if isinstance(out2, list) and out2 else out2) or {}
+        return holdings, dict(summary)
+
+    def inquire_us_buyable_cash(self, exchange: str = "NASD", symbol: str = "", price: float = 0.0) -> float:
+        """USD buying power (KIS 해외주식 매수가능금액조회, includes 통합증거금 when available)."""
+        self.rate_limiter.acquire()
+        tr_id = "VTTS3007R" if self.ctx.is_mock else "TTTS3007R"
+        url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-psamount"
+        params = {
+            "CANO": self.ctx.credentials.account_prefix,
+            "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
+            "OVRS_EXCG_CD": exchange,
+            "OVRS_ORD_UNPR": f"{max(0.0, float(price)):.2f}",
+            "ITEM_CD": symbol.upper(),
+        }
+        resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("rt_cd") not in (None, "0"):
+            raise RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
+        out = body.get("output", {}) or {}
+        return max(
+            float(out.get(k, 0) or 0)
+            for k in ("frcr_ord_psbl_amt1", "ovrs_ord_psbl_amt", "ord_psbl_frcr_amt")
+        )
+
+    def inquire_account_summary(self, market: str = "KR", symbol: str = "", price: float = 0.0) -> Dict[str, Any]:
+        """
+        Account-level risk inputs for RiskManager (audit H-4):
+        {total_value, cash, daily_pnl_pct (None if unavailable)} in the market's currency.
+        Raises on API failure so callers can fail closed.
+        """
+        mkt = market.upper()
+        holdings, summary = self._inquire_balance_with_summary(market=mkt)
+        if mkt == "KR":
+            total = float(summary.get("tot_evlu_amt", 0) or 0)
+            cash = float(summary.get("prvs_rcdl_excc_amt", 0) or summary.get("dnca_tot_amt", 0) or 0)
+            prev_total = float(summary.get("bfdy_tot_asst_evlu_amt", 0) or 0)
+            daily = ((total - prev_total) / prev_total) if prev_total > 0 and total > 0 else None
+            return {"total_value": total, "cash": cash, "daily_pnl_pct": daily}
+
+        cash = self.inquire_us_buyable_cash(symbol=symbol, price=price)
+        stock_value = 0.0
+        day_change = 0.0
+        prev_value = 0.0
+        daily_known = True
+        for h in holdings:
+            qty = int(h.get("qty", 0) or 0)
+            curr = float(h.get("current_price", 0) or 0)
+            stock_value += float(h.get("eval_amount", 0) or 0) or qty * curr
+            try:
+                quote = self.get_current_price(str(h["symbol"]), market="US")
+            except Exception:
+                quote = None
+            prev_close = float((quote or {}).get("prev_close", 0) or 0)
+            last = float((quote or {}).get("price", 0) or curr)
+            if prev_close <= 0:
+                daily_known = False
+                continue
+            day_change += qty * (last - prev_close)
+            prev_value += qty * prev_close
+        total = stock_value + cash
+        base = prev_value + cash
+        daily = (day_change / base) if (daily_known and base > 0) else None
+        return {"total_value": total, "cash": cash, "daily_pnl_pct": daily}
+
+    def _order_headers(self, tr_id: str) -> Dict[str, str]:
+        """Build order headers before sending; any failure here means the order was never sent."""
+        try:
+            return self._headers(tr_id)
+        except Exception as exc:
+            raise KISOrderNotSentError(f"주문 전송 전 인증/헤더 준비 실패: {exc}") from exc
 
     def place_order(
         self,
@@ -274,7 +402,11 @@ class KISClient:
         price_type: str = "지정가",
         exchange: str = "NASD",
     ) -> Dict[str, Any]:
-        """Submit KR or US order to KIS API."""
+        """
+        Submit KR or US order to KIS API.
+        Raises KISOrderNotSentError for pre-send failures; any other exception (timeout, 5xx, connection reset)
+        means the broker outcome is UNKNOWN and must not be blindly retried.
+        """
         self.rate_limiter.acquire()
         side_u = side.upper()
         if market.upper() == "KR":
@@ -285,6 +417,7 @@ class KISClient:
             ord_dvsn = KR_ORD_DVSN.get(price_type)
             if ord_dvsn is None:
                 return {"success": False, "order_no": "", "message": f"국내 주식에서 지원하지 않는 주문유형: {price_type}"}
+            headers = self._order_headers(tr_id)
             send_price = ord_dvsn in KR_PRICED_ORD_DVSN
             body = {
                 "CANO": self.ctx.credentials.account_prefix,
@@ -296,7 +429,7 @@ class KISClient:
                 "EXCG_ID_DVSN_CD": "KRX",
             }
             url = f"{self.base_url}/uapi/domestic-stock/v1/trading/order-cash"
-            resp = requests.post(url, headers=self._headers(tr_id), json=body, timeout=self.timeout)
+            resp = requests.post(url, headers=headers, json=body, timeout=self.timeout)
             resp.raise_for_status()
             data = resp.json()
             ok = data.get("rt_cd") == "0"
@@ -330,7 +463,7 @@ class KISClient:
             "ORD_DVSN": ord_dvsn,
         }
         url = f"{self.base_url}/uapi/overseas-stock/v1/trading/order"
-        resp = requests.post(url, headers=self._headers(tr_id), json=body, timeout=self.timeout)
+        resp = requests.post(url, headers=self._order_headers(tr_id), json=body, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
         ok = data.get("rt_cd") == "0"
@@ -341,8 +474,7 @@ class KISClient:
         }
 
     def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
-        """Query executions across a lookback window so timezone/LOC next-day fills are captured (R5.5)."""
-        self.rate_limiter.acquire()
+        """Query executions (all pages) across a lookback window so timezone/LOC next-day fills are captured (R5.5)."""
         mkt = market.upper()
         now_local = market_now("KR") if mkt == "KR" else datetime.now()
         start_str = (now_local - timedelta(days=max(0, int(lookback_days)))).strftime("%Y%m%d")
@@ -384,18 +516,14 @@ class KISClient:
                 "CTX_AREA_NK100": "",
                 "EXCG_ID_DVSN_CD": "KRX" if self.ctx.is_mock else "ALL",
             }
-            resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
-            resp.raise_for_status()
-            body = resp.json()
-            if body.get("rt_cd") not in (None, "0"):
-                raise RuntimeError(f"KIS inquire-daily-ccld error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
-            rows = body.get("output1", [])
+            rows, _ = self._paged_get(url, tr_id, params, ("CTX_AREA_FK100", "CTX_AREA_NK100"), "output1")
             return [
                 {
                     "order_no": str(r.get("odno", "")).strip(),
                     "ord_dt": _fmt_ord_dt(r.get("ord_dt", "")),
                     "symbol": str(r.get("pdno", "")).strip(),
                     "side": _fmt_side(r.get("sll_buy_dvsn_cd", "")),
+                    "ord_qty": int(float(r.get("ord_qty", 0) or 0)),
                     "filled_qty": int(float(r.get("tot_ccld_qty", 0) or 0)),
                     "unfilled_qty": int(float(r.get("rmn_qty", 0) or 0)),
                     "avg_price": float(r.get("avg_prvs", 0) or 0),
@@ -421,15 +549,14 @@ class KISClient:
             "CTX_AREA_NK200": "",
             "CTX_AREA_FK200": "",
         }
-        resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
-        resp.raise_for_status()
-        rows = resp.json().get("output", [])
+        rows, _ = self._paged_get(url, tr_id, params, ("CTX_AREA_FK200", "CTX_AREA_NK200"), "output")
         return [
             {
                 "order_no": str(r.get("odno", "")).strip(),
                 "ord_dt": _fmt_ord_dt(r.get("ord_dt", "")),
                 "symbol": str(r.get("pdno", "")).strip().upper(),
                 "side": _fmt_side(r.get("sll_buy_dvsn_cd", "")),
+                "ord_qty": int(float(r.get("ft_ord_qty", 0) or 0)),
                 "filled_qty": int(float(r.get("ft_ccld_qty", 0) or 0)),
                 "unfilled_qty": int(float(r.get("nccs_qty", 0) or 0)),
                 "avg_price": float(r.get("ft_ccld_unpr3", 0) or 0),
@@ -449,6 +576,9 @@ class MockKISClient:
         self.confirmed_fills: Dict[str, Dict[str, Any]] = {}
         self.quote_call_count: int = 0
         self._order_seq = 1
+        # Simulated buying power / previous-day total per market for RiskManager checks
+        self.cash: Dict[str, float] = {"KR": 1_000_000_000.0, "US": 1_000_000.0}
+        self.prev_total_value: Dict[str, Optional[float]] = {"KR": None, "US": None}
 
     def get_current_price(self, symbol: str, market: str = "KR", exchange: str = "NAS") -> Optional[Dict[str, Any]]:
         self.quote_call_count += 1
@@ -456,6 +586,18 @@ class MockKISClient:
 
     def inquire_balance(self, market: str = "KR", exchange: str = "NASD") -> List[Dict[str, Any]]:
         return [dict(h) for h in self.holdings if h.get("market", "KR").upper() == market.upper()]
+
+    def inquire_account_summary(self, market: str = "KR", symbol: str = "", price: float = 0.0) -> Dict[str, Any]:
+        mkt = market.upper()
+        stock_value = sum(
+            int(h.get("qty", 0) or 0) * float(h.get("current_price", 0) or h.get("avg_price", 0) or 0)
+            for h in self.inquire_balance(market=mkt)
+        )
+        cash = float(self.cash.get(mkt, 0.0))
+        total = stock_value + cash
+        prev = self.prev_total_value.get(mkt)
+        daily = ((total - prev) / prev) if prev else 0.0
+        return {"total_value": total, "cash": cash, "daily_pnl_pct": daily}
 
     def place_order(
         self,
@@ -484,6 +626,7 @@ class MockKISClient:
             "ord_dt": datetime.now().strftime("%Y-%m-%d"),
             "symbol": symbol,
             "side": side.upper(),
+            "ord_qty": int(qty),
             "filled_qty": int(qty),
             "unfilled_qty": 0,
             "avg_price": float(price),

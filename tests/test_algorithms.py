@@ -9,7 +9,17 @@ from core.algorithms import (
     Market,
     default_registry,
 )
+from core.data.fundamentals import FundamentalSnapshot
 from core.ledger.models import Lot
+
+# Fundamentals satisfying 3-up (revenue, operating income, cash DPS all increased)
+THREE_UP_OK = FundamentalSnapshot(
+    symbol="005930", fiscal_year=2025,
+    revenue=300.0, prev_revenue=280.0,
+    op_income=40.0, prev_op_income=30.0,
+    net_income=30.0, prev_net_income=25.0,
+    dps=1500.0, prev_dps=1400.0,
+)
 
 
 def test_registry_has_kr_3_and_us_4_algorithms() -> None:
@@ -88,10 +98,14 @@ def test_kr_fujimoto_126_split_entry_and_exit_stages() -> None:
     ]
     df = pd.DataFrame(rows)
 
-    sig1 = algo.evaluate_entry("005930", df)
+    # Fail-closed 3-up gate: technical signal alone (no fundamentals) never enters
+    assert algo.evaluate_entry("005930", df) is None
+
+    sig1 = algo.evaluate_entry("005930", df, extra={"fundamentals": THREE_UP_OK})
     assert sig1 is not None
     assert sig1.action.value == "BUY"
     assert sig1.metadata["next_entry_stage"] == 1
+    assert any(c.name.startswith("3증") and c.passed for c in sig1.conditions)
 
     # Emergency stop-loss exit on a held lot
     lot = Lot("l_fuj", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-09-30", qty=9, avg_price=4000.0, algo_state={"entry_stage": 1, "exit_stage": 0})
@@ -274,17 +288,17 @@ def test_run_us_screening_generates_buy_and_sell_excluding_infinite_buying(tmp_p
 
 def test_kr_fujimoto_126_no_addon_buy_after_exit_started() -> None:
     algo = default_registry.require("kr_fujimoto_126")
-    # Bar 80 is a MACD golden cross (hist -1.34 -> +5.14) -> Stage 2 add-on for a Stage 1 lot
-    df = _fujimoto_df([20000 - i * 100 for i in range(80)] + [12100])
+    # Bar 80 is a MACD golden cross (hist -1.34 -> +158) that also reclaims the 20-day SMA -> Stage 2 add-on
+    df = _fujimoto_df([20000 - i * 100 for i in range(80)] + [14500])
 
     fresh = Lot("l_g1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=4, avg_price=12000.0, algo_state={"entry_stage": 1, "exit_stage": 0})
-    sig = algo.evaluate_entry("005930", df, extra={"existing_lot": fresh})
+    sig = algo.evaluate_entry("005930", df, extra={"existing_lot": fresh, "fundamentals": THREE_UP_OK})
     assert sig is not None
     assert sig.metadata["next_entry_stage"] == 2
 
     # Exits already started on the lot -> no more split-buys (option A)
     exiting = Lot("l_g2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=3, avg_price=12000.0, algo_state={"entry_stage": 1, "exit_stage": 1})
-    assert algo.evaluate_entry("005930", df, extra={"existing_lot": exiting}) is None
+    assert algo.evaluate_entry("005930", df, extra={"existing_lot": exiting, "fundamentals": THREE_UP_OK}) is None
 
 
 def test_screening_skips_fujimoto_signal_with_pending_order(tmp_path) -> None:

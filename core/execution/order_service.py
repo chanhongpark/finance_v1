@@ -4,6 +4,8 @@ OrderService: bridges Signals, RiskManager, KIS Client, and Personal Sheet Ledge
 """
 from __future__ import annotations
 
+import dataclasses
+import uuid
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence
@@ -17,7 +19,8 @@ from core.algorithms.base import (
     validate_price_type_for_phase,
 )
 from core.context import ExecutionMode, UserContext
-from core.kis.client import MockKISClient
+from core.execution.fees import SegmentResolver, estimate_fee_and_tax
+from core.kis.client import KISOrderNotSentError, MockKISClient
 from core.ledger.calculator import allocate_sell_across_lots, apply_fills_to_lot
 from core.market_calendar import kr_after_hours_phase, market_now
 from core.ledger.models import (
@@ -30,6 +33,7 @@ from core.ledger.models import (
     PendingOrderStatus,
     SignalRecord,
     generate_id,
+    normalize_date_str,
     parse_date_str,
     utc_now_iso,
 )
@@ -37,12 +41,11 @@ from core.notifier.telegram import TelegramNotifier
 from core.risk.risk_manager import RiskManager
 from core.sheets.user_sheet_manager import UserSheetManager
 
-# Default estimated brokerage commission & securities transaction tax rates
-DEFAULT_KR_FEE_RATE = 0.00015      # 0.015% KIS online KR commission
-DEFAULT_KR_SELL_TAX_RATE = 0.0018  # 0.18% KR securities transaction tax (sell only)
-DEFAULT_US_FEE_RATE = 0.0025       # 0.25% KIS standard US commission
-DEFAULT_US_SELL_TAX_RATE = 0.0
 PENDING_ORDER_EXPIRE_DAYS = 5
+# Placeholder order_no prefix for submissions whose broker outcome is unknown (timeout / 5xx / reset)
+UNCONFIRMED_PREFIX = "UNCONFIRMED_"
+_ACTIVE_PENDING = {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+_NON_BROKER_ORDER_PREFIXES = ("MANUAL_", "SPLIT_", "MERGE_", "DEDUP_", UNCONFIRMED_PREFIX)
 
 
 def _order_no_matches(row_order_no: Any, target_order_no: str) -> bool:
@@ -102,22 +105,32 @@ def _estimate_fee_and_tax(
     qty: int,
     price: float,
     matched_row: Optional[Dict[str, Any]] = None,
+    *,
+    symbol: str = "",
+    trade_date: str = "",
+    segment_resolver: Optional[SegmentResolver] = None,
 ) -> tuple[float, float]:
-    gross = max(0, int(qty)) * float(price)
-    if matched_row is not None:
-        raw_fee = matched_row.get("fee")
-        raw_tax = matched_row.get("tax")
-        if raw_fee is not None or raw_tax is not None:
-            return round(float(raw_fee or 0.0), 4), round(float(raw_tax or 0.0), 4)
+    """Broker-reported fee/tax first; otherwise 2026 market-segment estimates (see core.execution.fees)."""
+    broker_fee = broker_tax = None
+    if matched_row is not None and (matched_row.get("fee") is not None or matched_row.get("tax") is not None):
+        broker_fee, broker_tax = matched_row.get("fee"), matched_row.get("tax")
+    return estimate_fee_and_tax(
+        market,
+        side == FillSide.SELL,
+        qty,
+        price,
+        symbol=symbol,
+        trade_date=parse_date_str(trade_date) if trade_date else None,
+        segment_resolver=segment_resolver,
+        broker_fee=broker_fee,
+        broker_tax=broker_tax,
+    )
 
-    mkt = market.upper()
-    if mkt == "KR":
-        fee = round(gross * DEFAULT_KR_FEE_RATE, 2)
-        tax = round(gross * DEFAULT_KR_SELL_TAX_RATE, 2) if side == FillSide.SELL else 0.0
-        return fee, tax
-    fee = round(gross * DEFAULT_US_FEE_RATE, 4)
-    tax = round(gross * DEFAULT_US_SELL_TAX_RATE, 4) if side == FillSide.SELL else 0.0
-    return fee, tax
+
+def _market_today_str(market: Market) -> str:
+    if market == Market.KR:
+        return market_now("KR").date().strftime("%Y-%m-%d")
+    return date.today().strftime("%Y-%m-%d")
 
 
 @dataclass
@@ -147,10 +160,12 @@ class OrderService:
         kis_client: Any,
         risk_manager: Optional[RiskManager] = None,
         notifier: Optional[TelegramNotifier] = None,
+        segment_resolver: Optional[SegmentResolver] = None,
     ) -> None:
         self.ctx = ctx
         self.sheet = sheet_manager
         self.kis = kis_client
+        self.segment_resolver = segment_resolver
         self.risk = risk_manager or RiskManager(ctx, sheet_manager.load_user_settings())
         self.notifier = notifier or TelegramNotifier(ctx, dry_run=not ctx.credentials.telegram_bot_token)
         self.last_sync_had_errors: bool = False
@@ -160,18 +175,39 @@ class OrderService:
         self,
         signal: Signal,
         user_confirmed: bool = False,
-        today_bought_amount: float = 0.0,
-        total_portfolio_value: float = 0.0,
-        daily_portfolio_pnl_pct: float = 0.0,
+        today_bought_amount: Optional[float] = None,
+        total_portfolio_value: Optional[float] = None,
+        daily_portfolio_pnl_pct: Optional[float] = None,
     ) -> ExecutionOutcome:
         """
         Validate risk, enforce ExecutionMode, place order via KIS, confirm fills via inquire_ccnl,
         update append-only Fills & Lots in personal Sheet, and notify via Telegram.
+
+        Risk inputs left as None are derived automatically (audit H-4): today's bought amount from the
+        ledger (+ unfilled BUY orders), total value / cash / daily PnL from the broker account summary.
         """
         settings = self.sheet.load_user_settings()
         self.risk.settings = settings
         open_lots = [l for l in self.sheet.load_lots() if l.status == LotStatus.OPEN and l.qty > 0]
-        is_risk_override = bool(signal.metadata.get("risk_override"))
+
+        # -1. Kill-switch (audit H-6): block every BUY and every automatic (unconfirmed-by-user) order
+        if settings.trading_halted and (signal.action == SignalAction.BUY or not user_confirmed):
+            reason = settings.trading_halted_reason or "잔고 대사 불일치"
+            msg = f"킬스위치 발동 중이라 주문을 차단했습니다: {reason} (설정 화면에서 원장 확인 후 해제)"
+            self._record_signal(signal, "REJECTED_HALTED")
+            self.sheet.append_audit(AuditRecord(utc_now_iso(), self.ctx.user_id, "ORDER_REJECTED_HALTED", f"{signal.symbol}: {msg}"))
+            return ExecutionOutcome(False, "REJECTED_HALTED", msg)
+
+        # -0.5. Earlier submission on the same symbol/side has an unknown broker outcome (audit B-2)
+        unconfirmed_po = self._find_unconfirmed_order(signal)
+        if unconfirmed_po is not None:
+            msg = (
+                f"이전 {signal.action.value} 주문({unconfirmed_po.order_date})의 접수 결과가 아직 확인되지 않아 "
+                "중복 주문 방지를 위해 차단했습니다. '체결 정산 확인' 후 다시 시도하세요."
+            )
+            self._record_signal(signal, "REJECTED_UNCONFIRMED")
+            self.sheet.append_audit(AuditRecord(utc_now_iso(), self.ctx.user_id, "ORDER_REJECTED_UNCONFIRMED", f"{signal.symbol}: {msg}"))
+            return ExecutionOutcome(False, "REJECTED_UNCONFIRMED", msg)
 
         # 0. Stage-sequence guard for staged split algorithms (stale recommendation / pending duplicate)
         stage_err = self._check_stage_guard(signal, open_lots)
@@ -182,15 +218,39 @@ class OrderService:
             )
             return ExecutionOutcome(False, "REJECTED_STALE", stage_err)
 
+        # 0c. Block KR after-hours order types outside their valid KRX time windows on live KIS
+        if (
+            not isinstance(self.kis, MockKISClient)
+            and signal.market == Market.KR
+            and signal.price_type in KR_AFTER_HOURS_PRICE_TYPES
+        ):
+            phase_err = validate_price_type_for_phase(
+                signal.market.value,
+                signal.action.value,
+                signal.price_type,
+                kr_after_hours=kr_after_hours_phase(),
+            )
+            if phase_err:
+                self._record_signal(signal, "ORDER_FAILED")
+                return ExecutionOutcome(False, "ORDER_FAILED", phase_err)
+
+        # 0d. Quantity sanity (local check before any broker call)
+        qty = int(signal.qty or 0)
+        if qty <= 0:
+            return ExecutionOutcome(False, "ORDER_FAILED", "주문 수량이 0 이하입니다.")
+
         # 1. Risk check on BUY
         if signal.action == SignalAction.BUY:
-            risk_res = self.risk.check_buy_signal(
-                signal=signal,
-                open_lots=open_lots,
-                today_bought_amount=today_bought_amount,
-                total_portfolio_value=total_portfolio_value,
-                daily_portfolio_pnl_pct=daily_portfolio_pnl_pct,
-            )
+            try:
+                risk_inputs = self._resolve_risk_inputs(
+                    signal, today_bought_amount, total_portfolio_value, daily_portfolio_pnl_pct
+                )
+            except Exception as exc:
+                reason = f"계좌 평가/주문가능 현금 조회 실패로 리스크 검증을 할 수 없어 매수를 차단했습니다: {exc}"
+                self._record_signal(signal, "REJECTED_RISK")
+                self.sheet.append_audit(AuditRecord(utc_now_iso(), self.ctx.user_id, "ORDER_REJECTED_RISK", reason))
+                return ExecutionOutcome(False, "REJECTED_RISK", reason)
+            risk_res = self.risk.check_buy_signal(signal=signal, open_lots=open_lots, **risk_inputs)
             if not risk_res.allowed:
                 self._record_signal(signal, "REJECTED_RISK")
                 self.sheet.append_audit(
@@ -219,35 +279,25 @@ class OrderService:
             )
             return ExecutionOutcome(False, "BLOCKED_NO_SHEET", msg)
 
-        # 3b. Block KR after-hours order types outside their valid KRX time windows on live KIS
-        if (
-            not isinstance(self.kis, MockKISClient)
-            and signal.market == Market.KR
-            and signal.price_type in KR_AFTER_HOURS_PRICE_TYPES
-        ):
-            phase_err = validate_price_type_for_phase(
-                signal.market.value,
-                signal.action.value,
-                signal.price_type,
-                kr_after_hours=kr_after_hours_phase(),
-            )
-            if phase_err:
-                self._record_signal(signal, "ORDER_FAILED")
-                return ExecutionOutcome(False, "ORDER_FAILED", phase_err)
-
         # 4. Place broker order
-        qty = int(signal.qty or 0)
-        if qty <= 0:
-            return ExecutionOutcome(False, "ORDER_FAILED", "주문 수량이 0 이하입니다.")
-
-        order_res = self.kis.place_order(
-            symbol=signal.symbol,
-            side=signal.action.value,
-            qty=qty,
-            price=signal.price,
-            market=signal.market.value,
-            price_type=signal.price_type.value,
-        )
+        today_str = _market_today_str(signal.market)
+        try:
+            order_res = self.kis.place_order(
+                symbol=signal.symbol,
+                side=signal.action.value,
+                qty=qty,
+                price=signal.price,
+                market=signal.market.value,
+                price_type=signal.price_type.value,
+            )
+        except KISOrderNotSentError as exc:
+            msg = str(exc)
+            self._record_signal(signal, "ORDER_FAILED")
+            self.notifier.notify_error(f"{signal.action.value} {signal.symbol}", msg)
+            return ExecutionOutcome(False, "ORDER_FAILED", msg)
+        except Exception as exc:
+            # Timeout / 5xx / connection reset: the broker may have accepted the order -> never blindly retry
+            return self._record_unconfirmed_submission(signal, qty, today_str, f"{type(exc).__name__}: {exc}")
         if not order_res.get("success"):
             msg = str(order_res.get("message", "KIS 주문 실패"))
             self._record_signal(signal, "ORDER_FAILED")
@@ -255,13 +305,10 @@ class OrderService:
             return ExecutionOutcome(False, "ORDER_FAILED", msg)
 
         order_no = str(order_res.get("order_no", "")).strip()
+        if not order_no:
+            return self._record_unconfirmed_submission(signal, qty, today_str, "주문 성공 응답에 주문번호(ODNO)가 없음")
 
         # 5. Confirm filled quantity via inquire_ccnl (R5.5) — never assume filled when unmatched
-        today_str = (
-            market_now("KR").date().strftime("%Y-%m-%d")
-            if signal.market == Market.KR
-            else date.today().strftime("%Y-%m-%d")
-        )
         now_iso = utc_now_iso()
         matched_row: Optional[Dict[str, Any]] = None
         filled_price = float(signal.price)
@@ -394,8 +441,9 @@ class OrderService:
         outcomes: List[ExecutionOutcome] = []
 
         for po in pending:
+            is_unconfirmed = bool(po.metadata.get("unconfirmed"))
             try:
-                ccnl_rows = self.kis.inquire_ccnl(order_no=po.order_no, market=po.market)
+                ccnl_rows = self.kis.inquire_ccnl(order_no="" if is_unconfirmed else po.order_no, market=po.market)
             except Exception as exc:
                 self.last_sync_had_errors = True
                 self.last_sync_errors.append(f"{po.symbol} ({po.order_no}): {exc}")
@@ -403,6 +451,20 @@ class OrderService:
                     AuditRecord(now_iso, self.ctx.user_id, "PENDING_SYNC_ERROR", f"order_key={po.order_key}: {exc}")
                 )
                 continue
+
+            if is_unconfirmed:
+                try:
+                    resolved = self._resolve_unconfirmed_order(po, ccnl_rows, today_kst, now_iso)
+                except Exception as exc:
+                    self.last_sync_had_errors = True
+                    self.last_sync_errors.append(f"{po.symbol} (미확인 주문 대조): {exc}")
+                    self.sheet.append_audit(
+                        AuditRecord(now_iso, self.ctx.user_id, "UNCONFIRMED_RESOLVE_ERROR", f"order_key={po.order_key}: {exc}")
+                    )
+                    continue
+                if resolved is None:
+                    continue
+                po = resolved
 
             try:
                 matched = [
@@ -599,7 +661,10 @@ class OrderService:
                     fills_written=True,
                 )
 
-            fee, tax = _estimate_fee_and_tax(signal.market.value, FillSide.BUY, filled_qty, filled_price, matched_row)
+            fee, tax = _estimate_fee_and_tax(
+                signal.market.value, FillSide.BUY, filled_qty, filled_price, matched_row,
+                symbol=signal.symbol, trade_date=fill_date, segment_resolver=self.segment_resolver,
+            )
             fill = Fill(
                 fill_id=det_fill_id,
                 lot_id=target_lot.lot_id,
@@ -668,7 +733,10 @@ class OrderService:
                         int(lot_obj.algo_state.get("exit_stage", 0) or 0),
                         int(signal.metadata["next_exit_stage"]),
                     )
-                fee, tax = _estimate_fee_and_tax(signal.market.value, FillSide.SELL, alloc_qty, filled_price, matched_row)
+                fee, tax = _estimate_fee_and_tax(
+                    signal.market.value, FillSide.SELL, alloc_qty, filled_price, matched_row,
+                    symbol=signal.symbol, trade_date=fill_date, segment_resolver=self.segment_resolver,
+                )
                 fill = Fill(
                     fill_id=det_fill_id,
                     lot_id=alloc_lot_id,
@@ -736,6 +804,188 @@ class OrderService:
             lot_ids=[l.lot_id for l in touched_lots],
             fills_written=fills_written,
         )
+
+    # ------------------------------------------------------------------
+    # Risk inputs (audit H-4)
+    # ------------------------------------------------------------------
+    def _today_bought_amount(self, market: Market) -> float:
+        """Today's broker BUY fills in `market` plus the unfilled remainder of today's active BUY orders."""
+        today = _market_today_str(market)
+        lots_by_id = {l.lot_id: l for l in self.sheet.load_lots(use_cache=False)}
+        total = 0.0
+        for f in self.sheet.load_fills(use_cache=False):
+            if f.side != FillSide.BUY or normalize_date_str(f.date) != today:
+                continue
+            order_no = str(f.order_no or "").strip()
+            if not order_no or order_no.startswith(_NON_BROKER_ORDER_PREFIXES):
+                continue
+            lot = lots_by_id.get(f.lot_id)
+            if lot is None or lot.market.upper() != market.value:
+                continue
+            total += int(f.qty) * float(f.price)
+        for po in self.sheet.load_pending_orders(use_cache=False):
+            if (
+                po.status in _ACTIVE_PENDING
+                and po.side.upper() == "BUY"
+                and po.market.upper() == market.value
+                and normalize_date_str(po.order_date) == today
+            ):
+                total += max(0, int(po.req_qty) - int(po.recorded_filled_qty)) * float(po.limit_price)
+        return total
+
+    def _resolve_risk_inputs(
+        self,
+        signal: Signal,
+        today_bought_amount: Optional[float],
+        total_portfolio_value: Optional[float],
+        daily_portfolio_pnl_pct: Optional[float],
+    ) -> Dict[str, Any]:
+        """Fill in missing risk inputs. Raises when the broker account summary cannot be fetched (fail closed)."""
+        if today_bought_amount is None:
+            today_bought_amount = self._today_bought_amount(signal.market)
+        available_cash: Optional[float] = None
+        if (total_portfolio_value is None or daily_portfolio_pnl_pct is None) and hasattr(self.kis, "inquire_account_summary"):
+            summary = self.kis.inquire_account_summary(
+                market=signal.market.value, symbol=signal.symbol, price=float(signal.price or 0.0)
+            )
+            if total_portfolio_value is None:
+                total_portfolio_value = float(summary.get("total_value") or 0.0)
+            if daily_portfolio_pnl_pct is None:
+                raw_daily = summary.get("daily_pnl_pct")
+                daily_portfolio_pnl_pct = float(raw_daily) if raw_daily is not None else None
+            if summary.get("cash") is not None:
+                available_cash = float(summary["cash"])
+        return {
+            "today_bought_amount": float(today_bought_amount),
+            "total_portfolio_value": float(total_portfolio_value or 0.0),
+            "daily_portfolio_pnl_pct": daily_portfolio_pnl_pct,
+            "available_cash": available_cash,
+        }
+
+    # ------------------------------------------------------------------
+    # Unconfirmed submissions (audit B-2)
+    # ------------------------------------------------------------------
+    def _find_unconfirmed_order(self, signal: Signal) -> Optional[PendingOrder]:
+        market = signal.market.value
+        sym = _norm_symbol(signal.symbol, market)
+        for po in self.sheet.load_pending_orders(use_cache=False):
+            if (
+                po.status in _ACTIVE_PENDING
+                and po.metadata.get("unconfirmed")
+                and po.market.upper() == market
+                and po.side.upper() == signal.action.value
+                and _norm_symbol(po.symbol, market) == sym
+            ):
+                return po
+        return None
+
+    def _record_unconfirmed_submission(self, signal: Signal, qty: int, order_date: str, error: str) -> ExecutionOutcome:
+        now_iso = utc_now_iso()
+        placeholder_no = f"{UNCONFIRMED_PREFIX}{uuid.uuid4().hex[:12]}"
+        tracked_signal = dataclasses.replace(
+            signal,
+            metadata={
+                **dict(signal.metadata or {}),
+                "unconfirmed": True,
+                "unconfirmed_reason": str(error)[:300],
+                "submitted_at": now_iso,
+            },
+        )
+        self._save_pending_order(
+            signal=tracked_signal,
+            order_no=placeholder_no,
+            req_qty=qty,
+            recorded_filled_qty=0,
+            lot_id=signal.lot_id or "",
+            status=PendingOrderStatus.SUBMITTED,
+            order_date=order_date,
+            now_iso=now_iso,
+            state_applied=False,
+        )
+        msg = (
+            f"주문 접수 결과 미확인 ({error}). 중복 주문 방지를 위해 같은 종목·방향 주문을 차단하고, "
+            "다음 체결 정산 시 KIS 체결내역과 대조해 확정합니다. 재주문하지 마세요."
+        )
+        self._record_signal(signal, "UNCONFIRMED")
+        self.sheet.append_audit(
+            AuditRecord(now_iso, self.ctx.user_id, "ORDER_UNCONFIRMED", f"{placeholder_no} {signal.action.value} {signal.symbol} qty={qty}: {error}")
+        )
+        self.notifier.notify_error(f"{signal.action.value} {signal.symbol} 주문 결과 미확인", msg)
+        return ExecutionOutcome(False, "UNCONFIRMED", msg, order_no=placeholder_no)
+
+    @staticmethod
+    def _is_session_closed(po: PendingOrder, today_kst: date) -> bool:
+        order_dt = parse_date_str(po.order_date)
+        if order_dt is None:
+            return False
+        if po.market.upper() == "US":
+            return (order_dt + timedelta(days=1)) < date.today()
+        return order_dt < today_kst
+
+    def _resolve_unconfirmed_order(
+        self,
+        po: PendingOrder,
+        ccnl_rows: List[Dict[str, Any]],
+        today_kst: date,
+        now_iso: str,
+    ) -> Optional[PendingOrder]:
+        """
+        Match an UNCONFIRMED placeholder against broker order rows of the same day/symbol/side/qty
+        whose order_no is not yet tracked anywhere. Returns the adopted PendingOrder (real order_no),
+        or None when still unresolved / ambiguous / confirmed never accepted.
+        """
+        mkt = po.market.upper()
+        known: set[str] = set()
+        for other in self.sheet.load_pending_orders(use_cache=False):
+            if other.order_key != po.order_key and not str(other.order_no).startswith(UNCONFIRMED_PREFIX):
+                known.add(str(other.order_no).strip().lstrip("0"))
+        for f in self.sheet.load_fills(use_cache=False):
+            if f.order_no:
+                known.add(str(f.order_no).strip().lstrip("0"))
+
+        candidates: Dict[str, Dict[str, Any]] = {}
+        for r in ccnl_rows:
+            rno = str(r.get("order_no", "")).strip()
+            if not rno or rno.lstrip("0") in known:
+                continue
+            if not _ccnl_row_matches(r, order_no=rno, symbol=po.symbol, market=mkt, side=po.side, order_date=po.order_date):
+                continue
+            ord_qty = int(r.get("ord_qty", 0) or 0)
+            if ord_qty and ord_qty != int(po.req_qty):
+                continue
+            candidates[rno] = r
+
+        if len(candidates) == 1:
+            real_no = next(iter(candidates))
+            meta = dict(po.metadata)
+            meta.pop("unconfirmed", None)
+            meta["resolved_from"] = po.order_no
+            resolved = dataclasses.replace(po, order_no=real_no, metadata=meta, updated_at=now_iso)
+            closed = dataclasses.replace(
+                po, status=PendingOrderStatus.EXPIRED, metadata={**po.metadata, "superseded_by": real_no}, updated_at=now_iso
+            )
+            self.sheet.upsert_pending_orders([resolved, closed])
+            self.sheet.append_audit(
+                AuditRecord(now_iso, self.ctx.user_id, "UNCONFIRMED_RESOLVED", f"{po.order_no} -> order_no={real_no} ({po.side} {po.symbol})")
+            )
+            return resolved
+
+        if len(candidates) > 1:
+            detail = f"{po.order_no}: 후보 주문 {len(candidates)}건 ({', '.join(sorted(candidates))}) — 수동 확인 필요"
+            self.last_sync_had_errors = True
+            self.last_sync_errors.append(f"{po.symbol} 미확인 주문 대조 모호: {detail}")
+            self.sheet.append_audit(AuditRecord(now_iso, self.ctx.user_id, "UNCONFIRMED_AMBIGUOUS", detail))
+            return None
+
+        if self._is_session_closed(po, today_kst):
+            closed = dataclasses.replace(
+                po, status=PendingOrderStatus.EXPIRED, metadata={**po.metadata, "unconfirmed_result": "NOT_FOUND"}, updated_at=now_iso
+            )
+            self.sheet.upsert_pending_orders([closed])
+            self.sheet.append_audit(
+                AuditRecord(now_iso, self.ctx.user_id, "UNCONFIRMED_NOT_FOUND", f"{po.order_no}: 세션 종료까지 KIS 체결내역에 없음 → 미접수로 종료")
+            )
+        return None
 
     @staticmethod
     def _find_target_buy_lot(signal: Signal, all_lots: List[Lot]) -> Optional[Lot]:

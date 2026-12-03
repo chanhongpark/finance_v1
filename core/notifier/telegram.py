@@ -55,7 +55,8 @@ class TelegramNotifier:
             f"알고리즘: {signal.algo_id} (v{signal.algo_version})\n"
             f"가격/수량: {signal.price:,.2f} ({signal.price_type.value}) × {signal.qty or 0}주\n"
             f"사유: {signal.reason_text}\n"
-            f"{cond_summary}"
+            f"{cond_summary}\n"
+            "※ 본인 계좌용 자동 알림 · 투자 권유 아님 · 원금 손실 가능"
         )
         return self.send_text(msg)
 

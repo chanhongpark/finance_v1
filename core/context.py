@@ -62,6 +62,9 @@ class UserSettings:
     max_concurrent_symbols: int = 10             # 동시 보유 종목 수 상한
     circuit_breaker_daily_loss_pct: float = -0.05  # 일일 계좌 손실 서킷브레이커 (-5%)
     global_hard_stop_loss_pct: float = -0.10     # 공통 강제 손절 (risk_override, -10%)
+    min_cash_buffer_pct: float = 0.10            # 매수 후 최소 현금 유보 비율 (총평가 대비, 10%)
+    trading_halted: bool = False                 # 킬스위치: 잔고 대사 불일치 시 신규/자동 주문 차단
+    trading_halted_reason: str = ""
     allowed_email: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -82,6 +85,9 @@ class UserSettings:
             "max_concurrent_symbols",
             "circuit_breaker_daily_loss_pct",
             "global_hard_stop_loss_pct",
+            "min_cash_buffer_pct",
+            "trading_halted",
+            "trading_halted_reason",
             "allowed_email",
         }
         extra = {k: v for k, v in data.items() if k not in known}
@@ -95,6 +101,9 @@ class UserSettings:
             max_concurrent_symbols=int(data.get("max_concurrent_symbols", 10)),
             circuit_breaker_daily_loss_pct=float(data.get("circuit_breaker_daily_loss_pct", -0.05)),
             global_hard_stop_loss_pct=float(data.get("global_hard_stop_loss_pct", -0.10)),
+            min_cash_buffer_pct=float(data.get("min_cash_buffer_pct", 0.10)),
+            trading_halted=_parse_bool(data.get("trading_halted"), default=False),
+            trading_halted_reason=str(data.get("trading_halted_reason", "") or ""),
             allowed_email=str(data.get("allowed_email", "")),
             extra=extra,
         )
@@ -110,6 +119,9 @@ class UserSettings:
             "max_concurrent_symbols": self.max_concurrent_symbols,
             "circuit_breaker_daily_loss_pct": self.circuit_breaker_daily_loss_pct,
             "global_hard_stop_loss_pct": self.global_hard_stop_loss_pct,
+            "min_cash_buffer_pct": self.min_cash_buffer_pct,
+            "trading_halted": self.trading_halted,
+            "trading_halted_reason": self.trading_halted_reason,
             "allowed_email": self.allowed_email,
         }
         result.update(self.extra)

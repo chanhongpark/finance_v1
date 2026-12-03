@@ -36,14 +36,24 @@ class RiskManager:
         open_lots: Sequence[Lot],
         today_bought_amount: float = 0.0,
         total_portfolio_value: float = 0.0,
-        daily_portfolio_pnl_pct: float = 0.0,
+        daily_portfolio_pnl_pct: Optional[float] = 0.0,
+        available_cash: Optional[float] = None,
     ) -> RiskCheckResult:
-        """Validate a BUY signal against all per-user risk limits (R7)."""
+        """
+        Validate a BUY signal against all per-user risk limits (R7).
+        `daily_portfolio_pnl_pct=None` means the broker could not provide it (circuit breaker skipped);
+        `available_cash=None` skips the cash / cash-buffer checks.
+        """
         if signal.action != SignalAction.BUY:
             return RiskCheckResult(True)
 
+        # 0. Kill-switch (reconciliation mismatch) blocks every new BUY until manually released
+        if self.settings.trading_halted:
+            reason = self.settings.trading_halted_reason or "잔고 대사 불일치"
+            return RiskCheckResult(False, f"킬스위치 발동 중: {reason} (설정 화면에서 확인 후 해제)")
+
         # 1. Circuit breaker
-        if daily_portfolio_pnl_pct <= self.settings.circuit_breaker_daily_loss_pct:
+        if daily_portfolio_pnl_pct is not None and daily_portfolio_pnl_pct <= self.settings.circuit_breaker_daily_loss_pct:
             return RiskCheckResult(
                 False,
                 f"서킷브레이커 발동: 일일 손실률 {daily_portfolio_pnl_pct*100:.1f}% <= {self.settings.circuit_breaker_daily_loss_pct*100:.1f}%",
@@ -88,6 +98,22 @@ class RiskManager:
                     False,
                     f"종목당 최대 비중 초과 ({projected_weight*100:.1f}% > {self.settings.max_symbol_weight_pct*100:.1f}%)",
                 )
+
+        # 6. Buying power & cash buffer (계좌 파산 방지 현금 유보)
+        if available_cash is not None:
+            if order_amount > available_cash:
+                return RiskCheckResult(
+                    False,
+                    f"주문가능 현금 부족 (주문 {order_amount:,.0f} > 가능 {available_cash:,.0f})",
+                )
+            buffer_pct = float(self.settings.min_cash_buffer_pct or 0.0)
+            if buffer_pct > 0 and total_portfolio_value > 0:
+                cash_after_pct = (available_cash - order_amount) / total_portfolio_value
+                if cash_after_pct < buffer_pct:
+                    return RiskCheckResult(
+                        False,
+                        f"현금 유보 비율 미달 (매수 후 현금 {cash_after_pct*100:.1f}% < 최소 {buffer_pct*100:.1f}%)",
+                    )
 
         return RiskCheckResult(True)
 

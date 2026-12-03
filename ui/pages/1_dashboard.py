@@ -48,6 +48,12 @@ _DASHBOARD_COMPACT_CSS = """
 def render_dashboard(services: AppServices) -> None:
     st.markdown(_DASHBOARD_COMPACT_CSS, unsafe_allow_html=True)
     st.title("📊 대시보드")
+    halt_settings = services.sheet.load_user_settings()
+    if halt_settings.trading_halted:
+        st.error(
+            f"⛔ 킬스위치 발동 중 — 신규 매수 및 자동 주문 차단 "
+            f"(사유: {halt_settings.trading_halted_reason or '잔고 대사 불일치'}). 설정 화면에서 확인 후 해제하세요."
+        )
     # Filled by the auto-refreshing price fragment below (st.empty is replaced in place on each run).
     last_updated_slot = st.empty()
 
@@ -66,7 +72,10 @@ def render_dashboard(services: AppServices) -> None:
         elif report.is_matched:
             st.success("✅ KIS 잔고와 Google Sheet 보유 원장이 100% 일치합니다.")
         else:
-            st.warning(f"⚠️ {len(report.discrepancies)}건의 불일치가 감지되어 처리되었습니다.")
+            st.warning(
+                f"⚠️ {len(report.discrepancies)}건의 불일치가 감지되어 킬스위치가 발동되었습니다 "
+                "(신규 매수·자동 주문 차단). 원장 확인 후 설정 화면에서 해제하세요."
+            )
             for d in report.discrepancies:
                 sym_disp = services.data_provider.format_symbol_display(d.symbol, d.market)
                 st.write(f"- **{sym_disp}** ({d.market}): KIS {d.kis_qty}주 vs Sheet {d.sheet_qty}주 → {d.action_taken}")
@@ -98,8 +107,9 @@ def render_dashboard(services: AppServices) -> None:
                 side_icon = "🟢 매수" if po.side == "BUY" else "🔴 매도"
                 # limit_price is the submitted reference price (broker-determined for 장후시간외종가 / 최유리 / 최우선 types)
                 price_disp = f"{po.limit_price:,.0f}원" if po.market.upper() == "KR" else f"${po.limit_price:,.2f}"
+                unconfirmed_tag = " · ⚠️ **접수 결과 미확인(재주문 금지)**" if po.metadata.get("unconfirmed") else ""
                 st.caption(
-                    f"- {side_icon} **{sym_disp}** ({po.market}) · `{po.algo_id}` · "
+                    f"- {side_icon} **{sym_disp}** ({po.market}) · `{po.algo_id}`{unconfirmed_tag} · "
                     f"체결 {po.recorded_filled_qty}/{po.req_qty}주 · 주문 기준가 {price_disp} · "
                     f"주문번호 `{po.order_no}` ({po.order_date})"
                 )

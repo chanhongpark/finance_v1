@@ -72,6 +72,26 @@ def _run_market_screening(
     stage1_candidate_symbols: List[str] = []
     stage1_buy_signals: List[Signal] = []
 
+    # 3증 fundamentals (KR only): fetched lazily per symbol only when a technical entry condition passes
+    fund_provider = getattr(data_provider, "fundamental_provider", None) if market == Market.KR else None
+    fund_memo: Dict[str, Any] = {}
+
+    def _fundamentals_fn(sym: str):
+        def _fetch():
+            if fund_provider is None:
+                return None
+            if sym not in fund_memo:
+                try:
+                    fund_memo[sym] = fund_provider.get_snapshot(sym)
+                except Exception as exc:
+                    logger.warning("Fundamentals lookup failed for %s: %s", sym, exc)
+                    fund_memo[sym] = None
+            return fund_memo[sym]
+        return _fetch
+
+    def _entry_extra(sym: str, algo_id: str) -> Dict[str, Any]:
+        return {"existing_lot": _find_open_lot(sym, algo_id), "fundamentals_fn": _fundamentals_fn(sym)}
+
     def _find_open_lot(sym: str, algo_id: str):
         return next(
             (
@@ -88,8 +108,7 @@ def _run_market_screening(
             continue
         for algo in algos:
             params = algo_configs.get(algo.id, {}).get("params", {})
-            existing_lot = _find_open_lot(sym, algo.id)
-            sig = algo.evaluate_entry(sym, df, params=params, extra={"existing_lot": existing_lot})
+            sig = algo.evaluate_entry(sym, df, params=params, extra=_entry_extra(sym, algo.id))
             if sig is not None:
                 stage1_buy_signals.append(sig)
                 if sym not in stage1_candidate_symbols:
@@ -117,8 +136,7 @@ def _run_market_screening(
                 continue
             for algo in algos:
                 params = algo_configs.get(algo.id, {}).get("params", {})
-                existing_lot = _find_open_lot(sym, algo.id)
-                sig = algo.evaluate_entry(sym, df, params=params, extra={"existing_lot": existing_lot})
+                sig = algo.evaluate_entry(sym, df, params=params, extra=_entry_extra(sym, algo.id))
                 if sig is not None:
                     buy_signals.append(sig)
     else:
@@ -169,7 +187,16 @@ def _run_market_screening(
         buy_signals = [s for s in buy_signals if _not_pending(s)]
         sell_signals = [s for s in sell_signals if _not_pending(s)]
 
-    return {"buy": buy_signals, "sell": sell_signals}
+    result: Dict[str, List[Any]] = {"buy": buy_signals, "sell": sell_signals}
+    def _requires_three_up(algo: Any) -> bool:
+        val = algo.merge_params(algo_configs.get(algo.id, {}).get("params", {})).get("require_three_up", False)
+        return str(val).strip().lower() in {"true", "1", "yes", "on"}
+
+    if market == Market.KR and fund_provider is None and any(_requires_three_up(a) for a in algos):
+        result["notes"] = [
+            "DART API 키(DART_API_KEY)가 설정되지 않아 3증(증수·증익·증배) 확인이 불가하므로 후지모토 1:2:6 매수 신호를 보류했습니다."
+        ]
+    return result
 
 
 def run_kr_screening(
@@ -307,7 +334,12 @@ def run_daily_reconciliation(
         try:
             kis_holdings.extend(kis_client.inquire_balance(market=mkt))
         except Exception as exc:
-            logger.warning("Failed to inquire %s balance for reconciliation: %s", mkt, exc)
+            # Never reconcile against a partial/empty balance (would fabricate shortfalls)
+            reason = f"{mkt} KIS 잔고 조회 실패로 잔고 대사를 보류했습니다: {exc}"
+            logger.warning("%s (user=%s)", reason, ctx.user_id)
+            if notifier is not None:
+                notifier.send_text(f"⚠️ [잔고 대사 보류]\n{reason}")
+            return ReconciliationReport(ts=utc_now_iso(), is_matched=False, skipped_reason=reason)
 
     sheet_lots = sheet_manager.load_lots(use_cache=False)
     report = reconcile_holdings(
@@ -327,10 +359,34 @@ def run_daily_reconciliation(
     for audit in report.audits:
         sheet_manager.append_audit(audit)
 
-    if not report.is_matched and notifier is not None:
-        lines = ["🔎 [잔고 대사 불일치 감지]"]
-        for d in report.discrepancies:
-            lines.append(f"• {d.symbol}({d.market}): KIS {d.kis_qty}주 vs Sheet {d.sheet_qty}주 -> {d.action_taken}")
-        notifier.send_text("\n".join(lines))
+    if not report.is_matched:
+        summary = ", ".join(f"{d.symbol}({d.market}) KIS {d.kis_qty} vs Sheet {d.sheet_qty}" for d in report.discrepancies)
+        engage_kill_switch(ctx, sheet_manager, f"잔고 대사 불일치 {len(report.discrepancies)}건: {summary}"[:300])
+        if notifier is not None:
+            lines = ["🔎 [잔고 대사 불일치 감지 → 킬스위치 발동: 신규/자동 주문 차단]"]
+            for d in report.discrepancies:
+                lines.append(f"• {d.symbol}({d.market}): KIS {d.kis_qty}주 vs Sheet {d.sheet_qty}주 -> {d.action_taken}")
+            lines.append("원장 확인 후 설정 화면에서 킬스위치를 해제하세요.")
+            notifier.send_text("\n".join(lines))
 
     return report
+
+
+def engage_kill_switch(ctx: UserContext, sheet_manager: UserSheetManager, reason: str) -> None:
+    """Persist trading halt in the personal Sheet; OrderService/RiskManager block orders until manual release."""
+    settings = sheet_manager.load_user_settings()
+    settings.trading_halted = True
+    settings.trading_halted_reason = reason
+    sheet_manager.save_user_settings(settings)
+    sheet_manager.append_audit(AuditRecord(utc_now_iso(), f"reconciler:{ctx.user_id}", "KILL_SWITCH_ENGAGED", reason))
+    logger.warning("Kill-switch engaged for user=%s: %s", ctx.user_id, reason)
+
+
+def release_kill_switch(ctx: UserContext, sheet_manager: UserSheetManager, actor: str) -> None:
+    """Manual release after the user has verified the ledger against the broker account."""
+    settings = sheet_manager.load_user_settings()
+    prev_reason = settings.trading_halted_reason
+    settings.trading_halted = False
+    settings.trading_halted_reason = ""
+    sheet_manager.save_user_settings(settings)
+    sheet_manager.append_audit(AuditRecord(utc_now_iso(), actor, "KILL_SWITCH_RELEASED", f"released (was: {prev_reason})"))
