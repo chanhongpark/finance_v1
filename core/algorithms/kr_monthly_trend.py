@@ -74,6 +74,7 @@ class KRMonthlyTrendAlgorithm(Algorithm):
         sma_period = int(p["monthly_sma_period"])
         monthly = self._get_monthly_df(data, extra)
         if monthly.empty or len(monthly) < sma_period + 1:
+            self._diag(extra, note=f"월봉 데이터 부족 ({len(monthly)}개월 < {sma_period + 1}개월)")
             return None
 
         monthly = monthly.copy()
@@ -84,6 +85,7 @@ class KRMonthlyTrendAlgorithm(Algorithm):
         prev_close = float(monthly["close"].iloc[-2])
         prev_sma = float(monthly["sma"].iloc[-2])
         if pd.isna(curr_sma) or pd.isna(prev_sma) or curr_sma <= 0:
+            self._diag(extra, note=f"월봉 SMA({sma_period}) 계산 불가 (데이터 부족)")
             return None
 
         is_golden_cross = (prev_close <= prev_sma) and (curr_close > curr_sma)
@@ -118,6 +120,7 @@ class KRMonthlyTrendAlgorithm(Algorithm):
         )
 
         conditions: List[Condition] = [cond_above_sma, cond_entry_type, cond_distance]
+        self._diag(extra, *conditions)
         if not all(c.passed for c in conditions):
             return None
 
@@ -147,6 +150,7 @@ class KRMonthlyTrendAlgorithm(Algorithm):
             desc="최소 추천 점수 충족 여부",
         )
         conditions.append(cond_score)
+        self._diag(extra, cond_score)
         if not cond_score.passed:
             return None
 
@@ -157,6 +161,7 @@ class KRMonthlyTrendAlgorithm(Algorithm):
             qty = max(1, int(budget // curr_close)) if budget >= curr_close else 0
 
         if qty <= 0:
+            self._diag(extra, note=f"종목당 예산({self._fmt_price(budget)})으로 1주({self._fmt_price(curr_close)}) 매수 불가")
             return None
 
         tag = "월봉 골든크로스" if is_golden_cross else "월봉 추세 지속"

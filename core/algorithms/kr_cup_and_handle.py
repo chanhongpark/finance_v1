@@ -68,6 +68,7 @@ class KRCupAndHandleAlgorithm(Algorithm):
         p = self.merge_params(params)
         df = calculate_technical_indicators(data, min_bars=35)
         if df is None or len(df) < 35:
+            self._diag(extra, note=f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < 35봉)")
             return None
 
         pattern = detect_cup_and_handle(
@@ -81,7 +82,15 @@ class KRCupAndHandleAlgorithm(Algorithm):
             vol_breakout_mult=float(p["vol_breakout_mult"]),
         )
         if not pattern or not pattern.get("is_pattern"):
+            self._diag(extra, note="컵앤핸들 패턴 미검출 (컵 깊이·대칭·핸들 조건 불충족)")
             return None
+        self._diag(
+            extra,
+            note=(
+                f"패턴 검출: 컵 깊이 {pattern.get('cup_depth_pct')}% · 핸들 깊이 {pattern.get('handle_depth_pct')}% · "
+                f"상태 {pattern.get('status')}"
+            ),
+        )
 
         is_breakout = bool(pattern["is_breakout"])
         status = str(pattern["status"])
@@ -109,6 +118,7 @@ class KRCupAndHandleAlgorithm(Algorithm):
             desc="20일 평균 대비 돌파 거래량 확인",
         )
         conditions: List[Condition] = [cond_pivot, cond_vol]
+        self._diag(extra, *conditions)
         if not all(c.passed for c in conditions):
             return None
 
@@ -126,12 +136,14 @@ class KRCupAndHandleAlgorithm(Algorithm):
         threshold_score = float(p["buy_score_threshold"])
         cond_score = Condition("종합점수", round(score, 1), threshold_score, ">=", score >= threshold_score, "최소 점수 충족")
         conditions.append(cond_score)
+        self._diag(extra, cond_score)
         if not cond_score.passed:
             return None
 
         budget = float(p[self._budget_param_key])
         qty = max(1, int(budget // curr_price)) if budget >= curr_price else 0
         if qty <= 0:
+            self._diag(extra, note=f"종목당 예산({self._fmt_price(budget)})으로 1주({self._fmt_price(curr_price)}) 매수 불가")
             return None
 
         return Signal(

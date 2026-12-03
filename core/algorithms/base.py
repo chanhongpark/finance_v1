@@ -216,6 +216,19 @@ class Algorithm(ABC):
     market: Market = Market.KR
     params_schema: List[ParamSpec] = []
 
+    @staticmethod
+    def _diag(extra: Optional[Dict[str, Any]], *conditions: Condition, note: str = "") -> None:
+        """
+        Record evaluated conditions (passed AND failed) and notes into `extra['diagnostics']`
+        so screening can explain per symbol why no signal was produced. No-op without a sink.
+        """
+        sink = (extra or {}).get("diagnostics")
+        if sink is None:
+            return
+        sink.setdefault("conditions", []).extend(conditions)
+        if note:
+            sink.setdefault("notes", []).append(note)
+
     def get_default_params(self) -> Dict[str, Any]:
         return {spec.key: spec.default for spec in self.params_schema}
 

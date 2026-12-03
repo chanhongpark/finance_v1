@@ -102,13 +102,44 @@ def _run_market_screening(
             None,
         )
 
+    # Per (symbol, algo_id) evaluation trace for the screening report (shown even with no signal)
+    diag_map: Dict[tuple, Dict[str, Any]] = {}
+    live_stitched: set = set()
+
+    def _evaluate(sym: str, df: Any, algo: Any, phase: str) -> Optional[Signal]:
+        params = algo_configs.get(algo.id, {}).get("params", {})
+        sink: Dict[str, Any] = {"conditions": [], "notes": []}
+        extra = _entry_extra(sym, algo.id)
+        extra["diagnostics"] = sink
+        try:
+            sig = algo.evaluate_entry(sym, df, params=params, extra=extra)
+            error = ""
+        except Exception as exc:  # one bad symbol must not abort the whole screening
+            logger.exception("evaluate_entry failed for %s / %s", sym, algo.id)
+            sig, error = None, f"{type(exc).__name__}: {exc}"
+        lot = extra.get("existing_lot")
+        diag_map[(sym, algo.id)] = {
+            "algo_id": algo.id,
+            "algo_name": algo.name,
+            "verdict": "ERROR" if error else ("SIGNAL" if sig is not None else "NO_SIGNAL"),
+            "phase": phase,
+            "conditions": [c.to_dict() for c in sink.get("conditions", [])],
+            "notes": list(sink.get("notes", [])) + ([f"평가 오류: {error}"] if error else []),
+            "holding": (
+                {"lot_id": lot.lot_id, "qty": int(lot.qty), "algo_state": dict(lot.algo_state)} if lot is not None else None
+            ),
+            "signal": (
+                {"price": sig.price, "qty": sig.qty, "score": sig.score, "reason": sig.reason_text} if sig is not None else None
+            ),
+        }
+        return sig
+
     for sym in norm_universe:
         df = ohlcv_map.get(sym)
         if df is None or df.empty:
             continue
         for algo in algos:
-            params = algo_configs.get(algo.id, {}).get("params", {})
-            sig = algo.evaluate_entry(sym, df, params=params, extra=_entry_extra(sym, algo.id))
+            sig = _evaluate(sym, df, algo, "daily")
             if sig is not None:
                 stage1_buy_signals.append(sig)
                 if sym not in stage1_candidate_symbols:
@@ -128,6 +159,7 @@ def _run_market_screening(
             quote = data_provider.get_live_quote(sym, market=mkt_str)
             if quote:
                 ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                live_stitched.add(sym)
 
         # Re-evaluate buy candidates with stitched live candle
         for sym in stage1_candidate_symbols:
@@ -135,8 +167,7 @@ def _run_market_screening(
             if df is None or df.empty:
                 continue
             for algo in algos:
-                params = algo_configs.get(algo.id, {}).get("params", {})
-                sig = algo.evaluate_entry(sym, df, params=params, extra=_entry_extra(sym, algo.id))
+                sig = _evaluate(sym, df, algo, "live" if sym in live_stitched else "daily")
                 if sig is not None:
                     buy_signals.append(sig)
     else:
@@ -184,10 +215,16 @@ def _run_market_screening(
         return (sym, sig.algo_id, sig.action.value) not in pending_keys
 
     if pending_keys:
+        for s in buy_signals:
+            if not _not_pending(s) and (s.symbol, s.algo_id) in diag_map:
+                d = diag_map[(s.symbol, s.algo_id)]
+                d["verdict"] = "PENDING"
+                d["notes"].append("같은 종목·알고리즘의 미체결 매수 주문이 있어 추천에서 제외")
         buy_signals = [s for s in buy_signals if _not_pending(s)]
         sell_signals = [s for s in sell_signals if _not_pending(s)]
 
     result: Dict[str, List[Any]] = {"buy": buy_signals, "sell": sell_signals}
+    result["diagnostics"] = _build_screening_report(norm_universe, ohlcv_map, algos, diag_map, live_stitched)
     def _requires_three_up(algo: Any) -> bool:
         val = algo.merge_params(algo_configs.get(algo.id, {}).get("params", {})).get("require_three_up", False)
         return str(val).strip().lower() in {"true", "1", "yes", "on"}
@@ -199,6 +236,48 @@ def _run_market_screening(
             "Streamlit Secrets 최상단(어떤 [섹션] 헤더보다 위)에 DART_API_KEY를 넣고 브라우저를 새로고침하세요."
         ]
     return result
+
+
+def _build_screening_report(
+    universe: Sequence[str],
+    ohlcv_map: Dict[str, Any],
+    algos: Sequence[Any],
+    diag_map: Dict[tuple, Dict[str, Any]],
+    live_stitched: set,
+) -> List[Dict[str, Any]]:
+    """Plain-dict per-symbol report (session_state friendly): data snapshot + every algorithm's verdict."""
+    report: List[Dict[str, Any]] = []
+    for sym in universe:
+        df = ohlcv_map.get(sym)
+        has_data = df is not None and not df.empty
+        last_close = float(df["close"].iloc[-1]) if has_data else None
+        last_date = str(df["date"].iloc[-1])[:10] if (has_data and "date" in df.columns) else ""
+        algo_rows: List[Dict[str, Any]] = []
+        for algo in algos:
+            row = diag_map.get((sym, algo.id))
+            if row is None:
+                row = {
+                    "algo_id": algo.id,
+                    "algo_name": algo.name,
+                    "verdict": "NO_DATA",
+                    "phase": "",
+                    "conditions": [],
+                    "notes": ["일봉 데이터를 불러오지 못했습니다 (종목코드 확인 또는 데이터 소스 오류)"],
+                    "holding": None,
+                    "signal": None,
+                }
+            algo_rows.append(row)
+        report.append(
+            {
+                "symbol": sym,
+                "bars": int(len(df)) if has_data else 0,
+                "last_date": last_date,
+                "last_close": last_close,
+                "live": sym in live_stitched,
+                "algos": algo_rows,
+            }
+        )
+    return report
 
 
 def run_kr_screening(

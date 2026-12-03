@@ -139,8 +139,10 @@ class KRFujimoto126Algorithm(Algorithm):
         Pass `extra={"existing_lot": lot}` to check next split-buy stage on an existing OPEN lot.
         """
         p = self.merge_params(params)
+        extra = extra or {}
         df = calculate_technical_indicators(data, min_bars=26)
         if df is None or len(df) < 26:
+            self._diag(extra, note=f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < 26봉)")
             return None
 
         last = df.iloc[-1]
@@ -154,147 +156,106 @@ class KRFujimoto126Algorithm(Algorithm):
         tenkan = float(last["tenkan_sen"])
         kijun = float(last["kijun_sen"])
 
-        extra = extra or {}
         existing_lot: Optional[Lot] = extra.get("existing_lot")
         curr_entry_stage = int(existing_lot.algo_state.get("entry_stage", 0)) if existing_lot else 0
 
         # Once split exits have started on this lot, no further split-buys (avoids exit_stage lock-out)
         if existing_lot is not None and int(existing_lot.algo_state.get("exit_stage", 0) or 0) > 0:
+            self._diag(extra, note=f"보유 lot 분할 청산 진행 중 ({curr_entry_stage}/3단계) → 추가 매수 중단")
             return None
+        if curr_entry_stage >= 3:
+            self._diag(extra, note="3단계(6/9) 매수 완료 → 추가 매수 없음")
+            return None
+        self._diag(extra, note=f"{curr_entry_stage + 1}단계 진입 조건 평가" + (" (보유 lot 추가 매수)" if existing_lot else ""))
 
         rsi_th = float(p["rsi_oversold"])
         unit_budget = float(p[self._budget_param_key]) / 9.0
-
-        # Stage 1 (1/9): RSI oversold bounce
-        if curr_entry_stage == 0:
-            crossed_up = (prev_rsi <= rsi_th) and (curr_rsi > rsi_th)
-            near_bounce = (curr_rsi <= rsi_th + 2.0) and (curr_rsi > prev_rsi)
-            rsi_bounce = crossed_up or near_bounce
-            if crossed_up:
-                cond = Condition(
-                    "RSI(14) 과매도 돌파",
-                    f"{prev_rsi:.1f}→{curr_rsi:.1f}",
-                    rsi_th,
-                    ">",
-                    True,
-                    f"전일 RSI({prev_rsi:.1f}) <= {rsi_th:.0f} 후 상향 반등",
-                )
-            else:
-                cond = Condition(
-                    "RSI(14) 과매도 반등",
-                    f"{prev_rsi:.1f}→{curr_rsi:.1f}",
-                    round(rsi_th + 2.0, 1),
-                    "<=",
-                    rsi_bounce,
-                    f"RSI {rsi_th:.0f} 부근({rsi_th + 2.0:.0f} 이하) 상승 전환",
-                )
-            if not rsi_bounce:
-                return None
-            fund_ok, fund_cond = self._three_up_check(p, extra)
-            if not fund_ok:
-                return None
-            conds = [cond] + ([fund_cond] if fund_cond else [])
-            qty = max(1, int((unit_budget * 1.0) // curr_price)) if (unit_budget * 1.0) >= curr_price else 1
-            return Signal(
-                action=SignalAction.BUY,
-                algo_id=self.id,
-                algo_version=self.version,
-                symbol=symbol,
-                market=self.market,
-                price_type=PriceType.LIMIT,
-                price=self._round_price(curr_price),
-                qty=qty,
-                qty_ratio=round(1.0 / 9.0, 4),
-                conditions=conds,
-                score=70.0,
-                reason_text=f"후지모토 1단계 탐색 매수(1/9) - RSI={curr_rsi:.1f}",
-                metadata={"next_entry_stage": 1},
-            )
-
         max_dd = float(p.get("max_add_drawdown", -0.10))
 
-        # Stage 2 (2/9): MACD Golden Cross + MA reclaim + drawdown guard + 3증 re-check
-        if curr_entry_stage == 1:
+        # Technical conditions for the next stage (all evaluated & recorded, then decided together)
+        tech: List[Condition] = []
+        if curr_entry_stage == 0:
+            # Stage 1 (1/9): RSI oversold bounce
+            crossed_up = (prev_rsi <= rsi_th) and (curr_rsi > rsi_th)
+            near_bounce = (curr_rsi <= rsi_th + 2.0) and (curr_rsi > prev_rsi)
+            if crossed_up:
+                tech.append(Condition(
+                    "RSI(14) 과매도 돌파", f"{prev_rsi:.1f}→{curr_rsi:.1f}", rsi_th, ">", True,
+                    f"전일 RSI({prev_rsi:.1f}) <= {rsi_th:.0f} 후 상향 반등",
+                ))
+            else:
+                tech.append(Condition(
+                    "RSI(14) 과매도 반등", f"{prev_rsi:.1f}→{curr_rsi:.1f}", round(rsi_th + 2.0, 1), "<=",
+                    near_bounce, f"RSI {rsi_th:.0f} 부근({rsi_th + 2.0:.0f} 이하) 상승 전환",
+                ))
+        elif curr_entry_stage == 1:
+            # Stage 2 (2/9): MACD Golden Cross + MA reclaim + drawdown guard
             macd_golden = (prev_macd_hist <= 0.0) and (macd_hist > 0.0)
-            if not macd_golden:
-                return None
-            conds = [Condition("MACD Hist 골든크로스", round(macd_hist, 2), 0.0, ">", True, "MACD 시그널 상향 돌파")]
+            tech.append(Condition(
+                "MACD Hist 골든크로스", f"{prev_macd_hist:.2f}→{macd_hist:.2f}", 0.0, "↗", macd_golden,
+                "MACD 히스토그램이 0 이하에서 0 초과로 전환 (시그널 상향 돌파)",
+            ))
             ma_period = int(float(p.get("stage2_ma_period", 20) or 0))
             if ma_period > 0:
-                ma_series = df["close"].rolling(window=ma_period, min_periods=ma_period).mean()
-                ma_val = ma_series.iloc[-1]
-                if pd.isna(ma_val) or curr_price < float(ma_val):
-                    return None
-                conds.append(
-                    Condition(f"종가 ≥ {ma_period}일선", self._round_price(curr_price), self._round_price(float(ma_val)), ">=", True, "이평선 회복 확인")
-                )
+                ma_val = df["close"].rolling(window=ma_period, min_periods=ma_period).mean().iloc[-1]
+                ma_ok = (not pd.isna(ma_val)) and curr_price >= float(ma_val)
+                tech.append(Condition(
+                    f"종가 ≥ {ma_period}일선", self._round_price(curr_price),
+                    "N/A" if pd.isna(ma_val) else self._round_price(float(ma_val)), ">=", ma_ok, "이평선 회복 확인",
+                ))
+        else:
+            # Stage 3 (6/9): Ichimoku Cloud breakout + Tenkan > Kijun
+            tech.append(Condition(
+                "일목 구름대 돌파", self._round_price(curr_price), self._round_price(cloud_top), ">",
+                curr_price > cloud_top, "구름대 상단 돌파",
+            ))
+            tech.append(Condition(
+                "전환선 > 기준선", self._round_price(tenkan), self._round_price(kijun), ">",
+                tenkan > kijun, "일목 추세 전환 확인",
+            ))
+        if curr_entry_stage >= 1:
             dd_ok, dd_cond = self._drawdown_ok(existing_lot, curr_price, max_dd)
-            if not dd_ok:
-                return None
             if dd_cond:
-                conds.append(dd_cond)
-            fund_ok, fund_cond = self._three_up_check(p, extra)
-            if not fund_ok:
-                return None
-            if fund_cond:
-                conds.append(fund_cond)
-            qty = max(1, int((unit_budget * 2.0) // curr_price)) if (unit_budget * 2.0) >= curr_price else 1
-            return Signal(
-                action=SignalAction.BUY,
-                algo_id=self.id,
-                algo_version=self.version,
-                symbol=symbol,
-                market=self.market,
-                price_type=PriceType.LIMIT,
-                price=self._round_price(curr_price),
-                qty=qty,
-                qty_ratio=round(2.0 / 9.0, 4),
-                conditions=conds,
-                score=80.0,
-                reason_text=f"후지모토 2단계 추가 매수(2/9) - MACD 골든크로스(Hist={macd_hist:.2f})",
-                lot_id=existing_lot.lot_id if existing_lot else None,
-                metadata={"next_entry_stage": 2},
-            )
+                tech.append(dd_cond)
 
-        # Stage 3 (6/9): Ichimoku Cloud breakout + Tenkan > Kijun + drawdown guard + 3증 re-check
-        if curr_entry_stage == 2:
-            cloud_break = curr_price > cloud_top
-            tk_bull = tenkan > kijun
-            if not (cloud_break and tk_bull):
-                return None
-            conds = [
-                Condition("일목 구름대 돌파", self._round_price(curr_price), self._round_price(cloud_top), ">", True, "구름대 상단 돌파"),
-                Condition("전환선 > 기준선", self._round_price(tenkan), self._round_price(kijun), ">", True, "일목 추세 전환 확인"),
-            ]
-            dd_ok, dd_cond = self._drawdown_ok(existing_lot, curr_price, max_dd)
-            if not dd_ok:
-                return None
-            if dd_cond:
-                conds.append(dd_cond)
-            fund_ok, fund_cond = self._three_up_check(p, extra)
-            if not fund_ok:
-                return None
-            if fund_cond:
-                conds.append(fund_cond)
-            qty = max(1, int((unit_budget * 6.0) // curr_price)) if (unit_budget * 6.0) >= curr_price else 1
-            return Signal(
-                action=SignalAction.BUY,
-                algo_id=self.id,
-                algo_version=self.version,
-                symbol=symbol,
-                market=self.market,
-                price_type=PriceType.LIMIT,
-                price=self._round_price(curr_price),
-                qty=qty,
-                qty_ratio=round(6.0 / 9.0, 4),
-                conditions=conds,
-                score=90.0,
-                reason_text=f"후지모토 3단계 본격 매수(6/9) - 구름대 상단({self._fmt_price(cloud_top)}) 돌파",
-                lot_id=existing_lot.lot_id if existing_lot else None,
-                metadata={"next_entry_stage": 3},
-            )
+        self._diag(extra, *tech)
+        if not all(c.passed for c in tech):
+            if _as_bool(p.get("require_three_up", False)):
+                self._diag(extra, note="기술적 조건 미충족 → 3증(DART) 조회 생략")
+            return None
 
-        return None
+        # Fundamental 3증 gate (fetched lazily only after the technical conditions pass)
+        fund_ok, fund_cond = self._three_up_check(p, extra)
+        if fund_cond:
+            self._diag(extra, fund_cond)
+        if not fund_ok:
+            return None
+        conds = tech + ([fund_cond] if fund_cond else [])
+
+        stage_spec = {
+            0: (1, 1.0, 70.0, f"후지모토 1단계 탐색 매수(1/9) - RSI={curr_rsi:.1f}"),
+            1: (2, 2.0, 80.0, f"후지모토 2단계 추가 매수(2/9) - MACD 골든크로스(Hist={macd_hist:.2f})"),
+            2: (3, 6.0, 90.0, f"후지모토 3단계 본격 매수(6/9) - 구름대 상단({self._fmt_price(cloud_top)}) 돌파"),
+        }
+        next_stage, units, score, reason = stage_spec[curr_entry_stage]
+        stage_budget = unit_budget * units
+        qty = max(1, int(stage_budget // curr_price)) if stage_budget >= curr_price else 1
+        return Signal(
+            action=SignalAction.BUY,
+            algo_id=self.id,
+            algo_version=self.version,
+            symbol=symbol,
+            market=self.market,
+            price_type=PriceType.LIMIT,
+            price=self._round_price(curr_price),
+            qty=qty,
+            qty_ratio=round(units / 9.0, 4),
+            conditions=conds,
+            score=score,
+            reason_text=reason,
+            lot_id=existing_lot.lot_id if (existing_lot and next_stage > 1) else None,
+            metadata={"next_entry_stage": next_stage},
+        )
 
     def evaluate_exit(
         self,

@@ -9,6 +9,7 @@ from core.ledger.models import LotStatus
 from ui.auth import AppServices
 from ui.components.order_dialog import is_signal_consumed, open_order_confirmation_dialog
 from ui.components.responsive_cards import render_signal_card
+from ui.components.screening_report import render_screening_report
 from ui.components.tooltips import build_algorithm_tooltip
 
 DEFAULT_KR_WATCHLIST = "005930,000660,035420,005380,051910,035720,068270,105560,055550,012330"
@@ -35,6 +36,7 @@ def _visible_result(result):
         return result
     visible = {side: [s for s in result.get(side, []) if not is_signal_consumed(s)] for side in ("buy", "sell")}
     visible["notes"] = list(result.get("notes", []))
+    visible["diagnostics"] = list(result.get("diagnostics", []))
     return visible
 
 
@@ -128,6 +130,11 @@ def render_recommendations(services: AppServices) -> None:
                     symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
                 )
 
+            st.divider()
+            render_screening_report(
+                result.get("diagnostics", []), "KR", services.data_provider.format_symbol_display, key_prefix="kr"
+            )
+
     with tab_us_screen:
         st.caption(
             "1단계에서 FinanceDataReader + 로컬 증분 캐시로 미국 주식/ETF를 고속 스크리닝(KIS API 0회) 후, "
@@ -205,6 +212,11 @@ def render_recommendations(services: AppServices) -> None:
                     on_order_click=lambda s: open_order_confirmation_dialog(services, s),
                     symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
                 )
+
+            st.divider()
+            render_screening_report(
+                us_result.get("diagnostics", []), "US", services.data_provider.format_symbol_display, key_prefix="us"
+            )
 
     with tab_us_inf:
         us_algo = default_registry.require("us_infinite_buying")

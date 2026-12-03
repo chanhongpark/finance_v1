@@ -1,0 +1,138 @@
+"""Per-symbol screening report: verdicts & conditions are available even when nothing is recommended."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
+
+from core.context import ExecutionMode, UserContext, UserCredentials, UserSettings
+from core.data.cache_store import SharedMarketCache
+from core.data.fundamentals import FundamentalSnapshot
+from core.data.market_data_provider import HybridMarketDataProvider
+from core.execution.runner import run_kr_screening, run_us_screening
+from core.ledger.models import PendingOrder, PendingOrderStatus
+from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+from ui.components.screening_report import short_reason
+
+THREE_UP_OK = FundamentalSnapshot(
+    symbol="005930", fiscal_year=2025, revenue=3.0, prev_revenue=2.0, op_income=2.0, prev_op_income=1.0,
+    net_income=1.0, prev_net_income=0.5, dps=2.0, prev_dps=1.0,
+)
+
+
+def _df(prices, start=date(2026, 9, 1)) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {"date": (start + timedelta(days=i)).strftime("%Y-%m-%d"), "open": p, "high": p + 50, "low": p - 50, "close": p, "volume": 1000}
+            for i, p in enumerate(prices)
+        ]
+    )
+
+
+def _setup(tmp_path: Path, user_id: str = "rep"):
+    ctx = UserContext(
+        user_id=user_id,
+        credentials=UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01"),
+        sheet_id=f"sheet_{user_id}",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data",
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.ensure_schema()
+    return ctx, sheet
+
+
+class _StubFund:
+    def get_snapshot(self, symbol):
+        return THREE_UP_OK
+
+
+def test_kr_report_lists_every_symbol_and_algorithm_with_reasons(tmp_path: Path) -> None:
+    ctx, sheet = _setup(tmp_path)
+    flat = _df([10000.0] * 40)
+    rebound = _df([10000 - i * 250 for i in range(28)] + [3000, 3400])
+    data = {"005930": rebound, "000660": flat}
+
+    def fdr(sym, s, e):
+        if sym == "999999":
+            raise RuntimeError("unknown symbol")
+        return data[sym]
+
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path / "c"), kis_client=None, fdr_reader=fdr, fundamental_provider=_StubFund()
+    )
+    result = run_kr_screening(ctx, sheet, provider, ["005930", "000660", "999999"], include_live_quotes_for_candidates=False)
+    report = {item["symbol"]: item for item in result["diagnostics"]}
+    assert set(report) == {"005930", "000660", "999999"}
+
+    algo_ids = {r["algo_id"] for r in report["000660"]["algos"]}
+    assert algo_ids == {"kr_monthly_trend", "kr_cup_and_handle", "kr_fujimoto_126"}
+
+    # Recommended symbol: Fujimoto SIGNAL with RSI + 3증 conditions recorded
+    fuj_ok = next(r for r in report["005930"]["algos"] if r["algo_id"] == "kr_fujimoto_126")
+    assert fuj_ok["verdict"] == "SIGNAL"
+    assert {c["name"][:3] for c in fuj_ok["conditions"]} >= {"RSI", "3증("}
+    assert short_reason(fuj_ok).startswith("✅ 신호")
+
+    # Non-recommended symbol: failed RSI condition is visible with its actual value
+    fuj_no = next(r for r in report["000660"]["algos"] if r["algo_id"] == "kr_fujimoto_126")
+    assert fuj_no["verdict"] == "NO_SIGNAL"
+    failed = [c for c in fuj_no["conditions"] if not c["passed"]]
+    assert failed and failed[0]["name"].startswith("RSI")
+    assert any("3증(DART) 조회 생략" in n for n in fuj_no["notes"])
+    assert short_reason(fuj_no).startswith("❌ RSI")
+
+    cup = next(r for r in report["000660"]["algos"] if r["algo_id"] == "kr_cup_and_handle")
+    assert cup["verdict"] == "NO_SIGNAL" and cup["notes"]
+    assert short_reason(cup).startswith("❌ ")
+
+    # Symbol whose data could not be loaded
+    assert report["999999"]["bars"] == 0
+    assert all(r["verdict"] == "NO_DATA" for r in report["999999"]["algos"])
+    assert report["000660"]["last_close"] == 10000.0 and report["000660"]["bars"] == 40
+
+
+def test_report_marks_signal_suppressed_by_pending_order(tmp_path: Path) -> None:
+    ctx, sheet = _setup(tmp_path, "rep_po")
+    df = _df([100.0 - i * 2.5 for i in range(28)] + [30.0, 34.5])
+    sheet.upsert_pending_orders([
+        PendingOrder("0001", "MSFT", "US", "us_fujimoto_126", "1.0.0", "BUY", req_qty=1, limit_price=34.5,
+                     status=PendingOrderStatus.SUBMITTED, order_date="2026-10-01", metadata={"next_entry_stage": 1})
+    ])
+    provider = HybridMarketDataProvider(cache=SharedMarketCache(shared_dir=tmp_path / "c"), kis_client=None, fdr_reader=lambda *a: df)
+    result = run_us_screening(ctx, sheet, provider, ["msft"], include_live_quotes_for_candidates=False)
+    assert not result["buy"]
+    fuj = next(r for r in result["diagnostics"][0]["algos"] if r["algo_id"] == "us_fujimoto_126")
+    assert fuj["verdict"] == "PENDING"
+    assert short_reason(fuj) == "⏳ 미체결 주문 대기"
+
+
+def test_screening_report_component_renders(tmp_path: Path) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    def _app():
+        from ui.components.screening_report import render_screening_report
+
+        report = [
+            {
+                "symbol": "AAPL", "bars": 120, "last_date": "2026-12-02", "last_close": 190.5, "live": True,
+                "algos": [
+                    {"algo_id": "us_fujimoto_126", "algo_name": "후지모토 1:2:6 분할매매", "verdict": "NO_SIGNAL", "phase": "live",
+                     "conditions": [{"name": "RSI(14) 과매도 반등", "value": "55.0→54.0", "threshold": 32.0, "op": "<=", "passed": False, "desc": "d"}],
+                     "notes": ["1단계 진입 조건 평가"], "holding": None, "signal": None},
+                    {"algo_id": "us_monthly_trend", "algo_name": "월봉 10이평 추세추종 (GTAA)", "verdict": "SIGNAL", "phase": "daily",
+                     "conditions": [], "notes": ["예산 $1,000"], "holding": None,
+                     "signal": {"price": 190.5, "qty": 5, "score": 70.0, "reason": "월봉 골든크로스"}},
+                ],
+            }
+        ]
+        render_screening_report(report, "US", lambda s, m: s, key_prefix="t")
+
+    at = AppTest.from_function(_app, default_timeout=60).run()
+    assert not at.exception
+    assert any("종목별 스크리닝 결과 (1종목 · 신호 1종목)" in h.value for h in at.subheader)
+    table = at.dataframe[0].value
+    assert list(table.columns)[:3] == ["종목", "기준일", "현재가"]
+    assert table.iloc[0]["후지모토 1:2:6 분할매매"] == "❌ RSI(14) 과매도 반등"
+    assert table.iloc[0]["월봉 10이평 추세추종 (GTAA)"] == "✅ 신호 (5주)"
