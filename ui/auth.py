@@ -181,15 +181,52 @@ def render_logout_button() -> None:
             st.rerun()
 
 
-def _build_fundamental_provider(secrets: Dict[str, Any]) -> Optional[DartFundamentalProvider]:
-    """DART OpenAPI provider for the Fujimoto 3증 filter (None when DART_API_KEY is not configured)."""
-    api_key = str(secrets.get("DART_API_KEY", "")).strip()
+_DART_KEY_NAME = "DART_API_KEY"
+
+
+def find_dart_api_key(raw_secrets: Dict[str, Any], user_secrets: Dict[str, Any]) -> tuple[str, str]:
+    """
+    Return (api_key, location). Lookup order: user section -> top level -> any nested TOML table.
+    The nested fallback covers the common TOML pitfall where `DART_API_KEY = "..."` is appended
+    below a `[table]` header (e.g. `[gcp_service_account]`) and silently becomes part of that table.
+    """
+    for scope, source in (("user", user_secrets), ("top-level", raw_secrets)):
+        val = str(source.get(_DART_KEY_NAME, "") or "").strip()
+        if val:
+            return val, scope
+
+    def _walk(node: Any, path: str) -> Optional[tuple[str, str]]:
+        if not isinstance(node, Mapping):
+            return None
+        for k, v in node.items():
+            if not path and str(k) == "users":
+                continue  # never borrow another user's key from [users.<id>]
+            if str(k) == _DART_KEY_NAME and str(v or "").strip():
+                return str(v).strip(), path or "top-level"
+            if isinstance(v, Mapping):
+                found = _walk(v, f"{path}.{k}" if path else str(k))
+                if found:
+                    return found
+        return None
+
+    found = _walk(raw_secrets, "")
+    return found if found else ("", "")
+
+
+def _build_fundamental_provider(
+    raw_secrets: Dict[str, Any], user_secrets: Dict[str, Any]
+) -> tuple[Optional[DartFundamentalProvider], str]:
+    """DART OpenAPI provider for the Fujimoto 3증 filter and a human-readable status string."""
+    api_key, location = find_dart_api_key(raw_secrets, user_secrets)
     if not api_key:
-        return None
+        return None, "DART_API_KEY 미설정"
     try:
-        return DartFundamentalProvider(api_key=api_key)
-    except Exception:
-        return None
+        provider = DartFundamentalProvider(api_key=api_key)
+    except Exception as exc:
+        return None, f"DART 초기화 실패: {type(exc).__name__}: {exc}"
+    if location not in {"user", "top-level"}:
+        return provider, f"DART 연결됨 (⚠️ 키가 [{location}] 섹션 안에 있음 — Secrets 최상단으로 옮기는 것을 권장)"
+    return provider, "DART 연결됨"
 
 
 def get_app_services() -> AppServices:
@@ -212,11 +249,14 @@ def get_app_services() -> AppServices:
         effective_secrets = raw_secrets
 
     cached = st.session_state.get("app_services")
+    dart_key_now, _ = find_dart_api_key(raw_secrets, effective_secrets)
     if (
         cached is not None
         and type(cached.data_provider) is HybridMarketDataProvider
         and hasattr(cached.data_provider, "get_symbol_name")
         and hasattr(cached.data_provider, "format_symbol_display")
+        # Rebuild when DART_API_KEY was added to Secrets after this session started
+        and not (dart_key_now and getattr(cached.data_provider, "fundamental_provider", None) is None)
     ):
         return cached
 
@@ -244,11 +284,10 @@ def get_app_services() -> AppServices:
         kis = MockKISClient(ctx)
         offline_demo = True
 
-    data_provider = HybridMarketDataProvider(
-        kis_client=kis,
-        # Per-user DART_API_KEY overrides a shared top-level key
-        fundamental_provider=_build_fundamental_provider({**raw_secrets, **effective_secrets}),
-    )
+    # Per-user DART_API_KEY overrides a shared top-level key
+    fundamental_provider, fundamental_status = _build_fundamental_provider(raw_secrets, effective_secrets)
+    data_provider = HybridMarketDataProvider(kis_client=kis, fundamental_provider=fundamental_provider)
+    data_provider.fundamental_status = fundamental_status
     notifier = TelegramNotifier(ctx, dry_run=not ctx.credentials.telegram_bot_token)
 
     services = AppServices(

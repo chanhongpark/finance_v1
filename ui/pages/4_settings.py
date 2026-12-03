@@ -84,6 +84,10 @@ def render_settings(services: AppServices) -> None:
             services.sheet.save_user_settings(user_settings)
             st.success("✅ 개인 Sheet에 저장되었습니다.")
 
+    fund_status = str(getattr(services.data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
+    fund_ok = getattr(services.data_provider, "fundamental_provider", None) is not None
+    (st.success if fund_ok else st.warning)(f"후지모토 3증 필터 데이터 소스: {fund_status}")
+
     st.subheader("2. 알고리즘 활성화 및 파라미터 Override")
     algo_cfgs = services.sheet.load_algorithm_configs()
 

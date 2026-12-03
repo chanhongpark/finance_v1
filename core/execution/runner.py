@@ -193,8 +193,10 @@ def _run_market_screening(
         return str(val).strip().lower() in {"true", "1", "yes", "on"}
 
     if market == Market.KR and fund_provider is None and any(_requires_three_up(a) for a in algos):
+        status = str(getattr(data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
         result["notes"] = [
-            "DART API 키(DART_API_KEY)가 설정되지 않아 3증(증수·증익·증배) 확인이 불가하므로 후지모토 1:2:6 매수 신호를 보류했습니다."
+            f"3증(증수·증익·증배) 데이터를 사용할 수 없어 후지모토 1:2:6 매수 신호를 보류했습니다 ({status}). "
+            "Streamlit Secrets 최상단(어떤 [섹션] 헤더보다 위)에 DART_API_KEY를 넣고 브라우저를 새로고침하세요."
         ]
     return result
 

@@ -659,3 +659,25 @@ def test_dashboard_last_update_caption_is_rendered_inside_fragment() -> None:
     src = Path(__file__).resolve().parent.parent.joinpath("ui", "pages", "1_dashboard.py").read_text(encoding="utf-8")
     # Writing from the fragment into an st.empty() created outside it raises StreamlitInvalidLayoutContextError
     assert "last_updated_slot" not in src
+
+
+# ----------------------------------------------------------------------------------------------
+# DART_API_KEY lookup from Streamlit Secrets
+# ----------------------------------------------------------------------------------------------
+def test_dart_key_lookup_handles_toml_table_pitfall_and_never_borrows_other_users_key() -> None:
+    import tomllib
+
+    from ui.auth import find_dart_api_key
+
+    # Key appended at the bottom of secrets lands inside the last [table] in TOML
+    misplaced = tomllib.loads('SHEET_ID = "s"\n[gcp_service_account]\ntype = "service_account"\nDART_API_KEY = "abc"\n')
+    assert "DART_API_KEY" not in misplaced
+    assert find_dart_api_key(misplaced, {}) == ("abc", "gcp_service_account")
+
+    top = tomllib.loads('DART_API_KEY = "top"\n[gcp_service_account]\ntype = "x"\n')
+    assert find_dart_api_key(top, {}) == ("top", "top-level")
+    assert find_dart_api_key(top, {"DART_API_KEY": "mine"}) == ("mine", "user")
+
+    multi = tomllib.loads('[users.a]\npassword = "p"\n[users.b]\nDART_API_KEY = "b_key"\n')
+    assert find_dart_api_key(multi, dict(multi["users"]["a"])) == ("", "")
+    assert find_dart_api_key({}, {}) == ("", "")

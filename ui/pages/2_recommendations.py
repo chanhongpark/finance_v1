@@ -100,8 +100,12 @@ def render_recommendations(services: AppServices) -> None:
 
         result = _visible_result(st.session_state.get("kr_screening_result"))
         if result:
-            for note in result.get("notes", []):
-                st.warning(f"⚠️ {note}")
+            if getattr(services.data_provider, "fundamental_provider", None) is not None and result.get("notes"):
+                # Stored result predates the DART connection -> stale warning, ask for a fresh run
+                st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
+            else:
+                for note in result.get("notes", []):
+                    st.warning(f"⚠️ {note}")
             st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")
             if not result["sell"]:
                 st.caption("현재 청산 조건에 도달한 보유 건이 없습니다.")
