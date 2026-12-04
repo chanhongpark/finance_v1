@@ -20,12 +20,41 @@ from core.context import load_user_context_from_env
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.execution.runner import run_daily_reconciliation, run_us_infinite_buying
 from core.kis.client import KISClient
+from core.ledger.models import LotStatus
 from core.market_calendar import is_us_market_holiday
 from core.notifier.telegram import TelegramNotifier
 from core.sheets.user_sheet_manager import UserSheetManager
 
+DEFAULT_US_INFINITE_SYMBOLS = ("TQQQ", "SOXL")
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("us_infinite_actions")
+
+
+def resolve_target_us_symbols(sheet: UserSheetManager, env_symbols: str | None = None) -> list[str]:
+    """
+    Resolve US Infinite Buying target symbols in priority order:
+    1. Personal Sheet Settings (`us_infinite_symbols`) or non-empty `US_INFINITE_SYMBOLS` env var
+    2. Plus any currently OPEN US `us_infinite_buying` lots so active positions are never skipped
+    3. Fallback to DEFAULT_US_INFINITE_SYMBOLS only when neither configured nor holding any open lot.
+    """
+    raw_settings = sheet.load_raw_settings()
+    env_val = os.getenv("US_INFINITE_SYMBOLS", "") if env_symbols is None else env_symbols
+    symbols_csv = (raw_settings.get("us_infinite_symbols") or "").strip() or (env_val or "").strip()
+    cfg_syms = [s.strip().upper() for s in symbols_csv.split(",") if s.strip()]
+
+    open_inf_syms = [
+        l.symbol.strip().upper()
+        for l in sheet.load_lots()
+        if l.status == LotStatus.OPEN
+        and l.qty > 0
+        and l.market.upper() == "US"
+        and l.algo_id == "us_infinite_buying"
+        and l.symbol.strip()
+    ]
+
+    combined = list(dict.fromkeys(cfg_syms + open_inf_syms))
+    return combined if combined else list(DEFAULT_US_INFINITE_SYMBOLS)
 
 
 def main() -> int:
@@ -58,10 +87,8 @@ def main() -> int:
         notifier.send_text("⛔ [미국 무한매수 자동주문 중단]\n킬스위치가 해제되지 않았습니다. 원장 확인 후 설정 화면에서 해제하세요.")
         return 2
 
-    # 2. Target US symbols from personal Sheet Settings or env fallback
-    raw_settings = sheet.load_raw_settings()
-    symbols_csv = raw_settings.get("us_infinite_symbols") or os.getenv("US_INFINITE_SYMBOLS", "TQQQ,SOXL")
-    symbols = [s.strip().upper() for s in symbols_csv.split(",") if s.strip()]
+    # 2. Target US symbols from personal Sheet Settings, env var, or active OPEN infinite-buying lots
+    symbols = resolve_target_us_symbols(sheet)
 
     logger.info("Running US Infinite Buying for user=%s, symbols=%s", ctx.user_id, symbols)
     outcomes = run_us_infinite_buying(ctx, sheet, kis, provider, symbols=symbols, notifier=notifier)

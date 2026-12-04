@@ -701,3 +701,29 @@ def test_v4_default_session_date_excludes_today_us_bar_in_reverse_base() -> None
     rev_sell = next(s for s in sigs if s.metadata.get("v4_kind") == "REV_SELL")
     # Must average the 5 prior closes (40.0), NOT include today's 100.0 bar (which would give 52.0)
     assert rev_sell.price == pytest.approx(40.0)
+
+
+def test_resolve_target_us_symbols_handles_empty_env_and_open_lots(tmp_path):
+    """Empty US_INFINITE_SYMBOLS env var (GitHub Actions unset secret) must not yield symbols=[]."""
+    from core.context import UserContext, UserCredentials
+    from core.ledger.onboarding import register_existing_holding
+    from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+    from scripts.run_us_infinite_actions import resolve_target_us_symbols
+
+    ctx = UserContext("u_syms", UserCredentials(is_mock=True), "sheet_syms", base_data_dir=tmp_path / "data")
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+
+    # 1. Both Sheet and env empty, no open lots -> defaults to TQQQ, SOXL
+    assert resolve_target_us_symbols(sheet, env_symbols="") == ["TQQQ", "SOXL"]
+
+    # 2. Empty Sheet + empty env, but has an OPEN us_infinite_buying lot -> includes that lot's symbol
+    lot, fill, _ = register_existing_holding(
+        symbol="SOXL", market="US", qty=10, avg_price=30.0, algo_id="us_infinite_buying", algo_version="4.0.0"
+    )
+    sheet.upsert_lots([lot])
+    sheet.append_fills([fill])
+    assert resolve_target_us_symbols(sheet, env_symbols="") == ["SOXL"]
+
+    # 3. Sheet setting present -> combines Sheet setting + active OPEN lots without duplicates
+    sheet.save_setting("us_infinite_symbols", "TQQQ")
+    assert resolve_target_us_symbols(sheet, env_symbols="") == ["TQQQ", "SOXL"]
