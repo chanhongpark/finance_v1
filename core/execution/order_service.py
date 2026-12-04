@@ -7,7 +7,7 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.algorithms.base import (
@@ -492,13 +492,15 @@ class OrderService:
                 order_dt = parse_date_str(po.order_date)
                 today = today_kst if po.market.upper() == "KR" else date.today()
                 if order_dt is not None:
-                    # Day orders (LOC/limit) do not roll over across sessions;
-                    # US session closes next morning KST, so allow +1 day buffer for US
-                    is_session_closed = (
-                        (order_dt + timedelta(days=1)) < today
-                        if po.market.upper() == "US"
-                        else order_dt < today
-                    )
+                    # Day orders (LOC/limit) do not roll over across sessions.
+                    # For US, check US Eastern time (16:30 ET = 30m after regular close for LOC settlement).
+                    if po.market.upper() == "US":
+                        us_now = market_now("US")
+                        is_session_closed = (order_dt < us_now.date()) or (
+                            order_dt == us_now.date() and us_now.time() >= time(16, 30)
+                        )
+                    else:
+                        is_session_closed = order_dt < today_kst
                 else:
                     is_session_closed = False
                 is_expired_window = order_dt is not None and (today - order_dt) >= timedelta(days=PENDING_ORDER_EXPIRE_DAYS)

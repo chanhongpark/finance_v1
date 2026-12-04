@@ -633,6 +633,43 @@ def test_day_order_expires_after_session_close_even_if_kis_reports_unfilled_qty(
     assert by_no["K1"].status == PendingOrderStatus.FILLED
 
 
+def test_us_unfilled_sell_expires_immediately_after_1630_et(tmp_path: Path, monkeypatch) -> None:
+    """US unfilled day orders stay SUBMITTED during regular session and expire after 16:30 ET same US date."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+
+    po_us = PendingOrder("U_SELL", "TQQQ", "US", "us_infinite_buying", "4.0.0", "SELL", req_qty=3, limit_price=49.98, order_date="2026-12-04")
+    sheet.upsert_pending_orders([po_us])
+
+    class UnfilledUSKIS(MockKISClient):
+        def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
+            return [{"order_no": "U_SELL", "ord_dt": "2026-12-04", "symbol": "TQQQ", "side": "SELL", "filled_qty": 0, "unfilled_qty": 3, "avg_price": 0.0}]
+
+    svc = OrderService(ctx, sheet, UnfilledUSKIS(ctx), notifier=TelegramNotifier(ctx, dry_run=True))
+
+    # 1. During regular session (14:00 ET) -> remains SUBMITTED
+    et = ZoneInfo("America/New_York")
+    kst = ZoneInfo("Asia/Seoul")
+    monkeypatch.setattr(
+        "core.execution.order_service.market_now",
+        lambda m: datetime(2026, 12, 4, 14, 0, tzinfo=et) if m.upper() == "US" else datetime(2026, 12, 5, 4, 0, tzinfo=kst),
+    )
+    svc.sync_pending_orders(markets=("US",))
+    assert sheet.load_pending_orders(use_cache=False)[0].status == PendingOrderStatus.SUBMITTED
+
+    # 2. After US close + LOC buffer (18:05 ET = 08:05 KST next morning) -> transitions to EXPIRED
+    monkeypatch.setattr(
+        "core.execution.order_service.market_now",
+        lambda m: datetime(2026, 12, 4, 18, 5, tzinfo=et) if m.upper() == "US" else datetime(2026, 12, 5, 8, 5, tzinfo=kst),
+    )
+    svc.sync_pending_orders(markets=("US",))
+    assert sheet.load_pending_orders(use_cache=False)[0].status == PendingOrderStatus.EXPIRED
+
+
 def test_duplicate_sell_settlement_returns_early_without_extra_notifications(tmp_path: Path) -> None:
     """Re-applying an already-recorded SELL fill must not emit duplicate Signals/Audits/Telegram alerts."""
     ctx = _make_ctx(tmp_path)
