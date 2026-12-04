@@ -635,7 +635,8 @@ def test_kis_inquire_us_buyable_cash_resolves_amex_for_soxl(tmp_path: Path, monk
     monkeypatch.setattr(client, "get_current_price", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("skip")))
     assert client.inquire_us_buyable_cash(symbol="SOXL", price=40.0) == pytest.approx(1234.56)
     assert seen_exchanges == ["NASD", "AMEX"]
-    assert client._us_exchange_cache["SOXL"] == "AMS"
+    # Must not write inquire-psamount exchange into _us_exchange_cache (only balance/quote should populate it)
+    assert "SOXL" not in client._us_exchange_cache
 
 
 def test_v4_manual_order_on_reverse_lot_does_not_corrupt_t_or_first_day_flag() -> None:

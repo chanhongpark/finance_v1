@@ -362,8 +362,6 @@ class KISClient:
             resp.raise_for_status()
             body = resp.json()
             if body.get("rt_cd") in (None, "0"):
-                if sym and excg in _US_ORDER_EXCG_TO_EXCD:
-                    self._us_exchange_cache[sym] = _US_ORDER_EXCG_TO_EXCD[excg]
                 out = body.get("output", {}) or {}
                 return max(
                     float(out.get(k, 0) or 0)
