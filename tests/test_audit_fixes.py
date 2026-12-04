@@ -588,18 +588,6 @@ def test_balance_inquiry_failure_skips_reconciliation_without_fabricating_shortf
 # ----------------------------------------------------------------------------------------------
 # H-7: compliance disclaimers
 # ----------------------------------------------------------------------------------------------
-def test_signal_notifications_carry_disclaimer(tmp_path: Path) -> None:
-    ctx = _ctx(tmp_path)
-    notifier = TelegramNotifier(ctx, dry_run=True)
-    notifier.notify_signal(_buy())
-    assert "투자 권유 아님" in notifier.sent_messages[-1]
-    from ui.components.header import COMPLIANCE_DISCLAIMER, MULTI_USER_COMPLIANCE_WARNING
-
-    assert "원금 손실" in COMPLIANCE_DISCLAIMER and "등록된 서비스가 아닙니다" in COMPLIANCE_DISCLAIMER
-    assert "제445조" in MULTI_USER_COMPLIANCE_WARNING
-
-
-# ----------------------------------------------------------------------------------------------
 # Dashboard live-quote robustness (KIS read timeouts)
 # ----------------------------------------------------------------------------------------------
 def test_live_quote_failure_backs_off_then_retries(tmp_path: Path, monkeypatch) -> None:

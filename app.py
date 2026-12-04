@@ -43,7 +43,7 @@ def _evict_stale_app_modules_if_updated() -> None:
 _evict_stale_app_modules_if_updated()
 
 from ui.auth import get_app_services, render_logout_button
-from ui.components.header import render_app_header, render_compliance_notice
+from ui.components.header import render_app_header
 
 st.set_page_config(
     page_title="KIS Auto Trader v2 (finance_v1)",
@@ -65,7 +65,6 @@ def _load_page_fn(filename: str, fn_name: str):
 def main() -> None:
     services = get_app_services()
     render_app_header(services.ctx, is_offline_demo=services.is_offline_demo)
-    render_compliance_notice(is_multi_user=services.is_multi_user)
 
     page = st.sidebar.radio(
         "메뉴",
