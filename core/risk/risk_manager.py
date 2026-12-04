@@ -90,7 +90,10 @@ class RiskManager:
             )
 
         # 5. Max symbol weight
-        if total_portfolio_value > 0:
+        # US Infinite Buying manages position sizing via its own per-symbol total_budget_usd,
+        # so exempt it from the portfolio-level max_symbol_weight_pct cap.
+        is_infinite = signal.algo_id == "us_infinite_buying"
+        if total_portfolio_value > 0 and not is_infinite:
             sym_invested = sum(l.qty * l.avg_price for l in active_lots if l.symbol == signal.symbol)
             projected_weight = (sym_invested + order_amount) / total_portfolio_value
             if projected_weight > self.settings.max_symbol_weight_pct:
@@ -107,7 +110,7 @@ class RiskManager:
                     f"주문가능 현금 부족 (주문 {order_amount:,.0f} > 가능 {available_cash:,.0f})",
                 )
             buffer_pct = float(self.settings.min_cash_buffer_pct or 0.0)
-            if buffer_pct > 0 and total_portfolio_value > 0:
+            if buffer_pct > 0 and total_portfolio_value > 0 and not is_infinite:
                 cash_after_pct = (available_cash - order_amount) / total_portfolio_value
                 if cash_after_pct < buffer_pct:
                     return RiskCheckResult(

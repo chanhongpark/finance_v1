@@ -144,27 +144,26 @@ def render_settings(services: AppServices) -> None:
 
                 # US Infinite Buying: per-symbol budget / division / target_roi overrides
                 sym_configs_out = {}
-                open_inf_lots = {}
+                open_inf_lots_by_sym = {}
                 if algo.id == "us_infinite_buying":
                     from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
                     from core.ledger.models import LotStatus
 
-                    open_inf_lots = {
-                        l.symbol.strip().upper(): l
-                        for l in all_lots
-                        if l.status == LotStatus.OPEN and l.qty > 0 and l.algo_id == "us_infinite_buying"
-                    }
+                    for l in all_lots:
+                        if l.status == LotStatus.OPEN and l.qty > 0 and l.algo_id == "us_infinite_buying":
+                            open_inf_lots_by_sym.setdefault(l.symbol.strip().upper(), []).append(l)
                     saved_syms_csv = raw_settings.get("us_infinite_symbols", "TQQQ,SOXL")
                     cfg_syms = [s.strip().upper() for s in saved_syms_csv.split(",") if s.strip()]
                     existing_sc = raw_algo_params.get("symbol_configs") if isinstance(raw_algo_params.get("symbol_configs"), dict) else {}
-                    sym_list = list(dict.fromkeys(cfg_syms + list(open_inf_lots.keys()) + [str(k).upper() for k in existing_sc.keys()]))
+                    sym_list = list(dict.fromkeys(cfg_syms + list(open_inf_lots_by_sym.keys()) + [str(k).upper() for k in existing_sc.keys()]))
 
                     if sym_list:
                         st.markdown("##### 종목별 무한매수 설정")
                         st.caption("종목마다 다른 예산 · 분할수 · 목표익절률을 지정합니다. 저장 시 진행 중인 보유 Lot에도 즉시 반영됩니다 (T값·리버스 상태 유지).")
                         div_opts = [20, 30, 40]
                         for sym in sym_list:
-                            lot_st = open_inf_lots[sym].algo_state if sym in open_inf_lots else {}
+                            sym_lots = open_inf_lots_by_sym.get(sym, [])
+                            lot_st = sym_lots[0].algo_state if sym_lots else {}
                             eff = USInfiniteBuyingAlgorithm.resolve_symbol_params(sym, state=lot_st, params=raw_algo_params)
                             sc1, sc2, sc3 = st.columns([2, 1, 1.5])
                             sym_budget = float(
@@ -209,8 +208,7 @@ def render_settings(services: AppServices) -> None:
                     if algo.id == "us_infinite_buying" and sym_configs_out:
                         lots_to_sync = []
                         for sym, sc in sym_configs_out.items():
-                            lot_obj = open_inf_lots.get(sym)
-                            if lot_obj is not None:
+                            for lot_obj in open_inf_lots_by_sym.get(sym, []):
                                 lot_obj.algo_state["total_budget_usd"] = sc["total_budget_usd"]
                                 lot_obj.algo_state["division_count"] = sc["division_count"]
                                 lot_obj.algo_state["target_roi"] = sc["target_roi"]

@@ -327,26 +327,50 @@ class KISClient:
 
     def inquire_us_buyable_cash(self, exchange: str = "NASD", symbol: str = "", price: float = 0.0) -> float:
         """USD buying power (KIS 해외주식 매수가능금액조회, includes 통합증거금 when available)."""
-        self.rate_limiter.acquire()
+        sym = symbol.upper()
+        resolved_exchange = exchange
+        if sym and exchange == "NASD":
+            cached_excd = self._us_exchange_cache.get(sym)
+            if not cached_excd:
+                try:
+                    self.get_current_price(sym, market="US")
+                    cached_excd = self._us_exchange_cache.get(sym)
+                except Exception:
+                    cached_excd = None
+            if cached_excd:
+                resolved_exchange = _US_EXCD_TO_ORDER_EXCG.get(cached_excd, exchange)
+
+        candidates: List[str] = [resolved_exchange]
+        if sym:
+            for alt in ("NASD", "AMEX", "NYSE"):
+                if alt not in candidates:
+                    candidates.append(alt)
+
         tr_id = "VTTS3007R" if self.ctx.is_mock else "TTTS3007R"
         url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-psamount"
-        params = {
-            "CANO": self.ctx.credentials.account_prefix,
-            "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
-            "OVRS_EXCG_CD": exchange,
-            "OVRS_ORD_UNPR": f"{max(0.0, float(price)):.2f}",
-            "ITEM_CD": symbol.upper(),
-        }
-        resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
-        resp.raise_for_status()
-        body = resp.json()
-        if body.get("rt_cd") not in (None, "0"):
-            raise RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
-        out = body.get("output", {}) or {}
-        return max(
-            float(out.get(k, 0) or 0)
-            for k in ("frcr_ord_psbl_amt1", "ovrs_ord_psbl_amt", "ord_psbl_frcr_amt")
-        )
+        last_err: Optional[Exception] = None
+        for excg in candidates:
+            self.rate_limiter.acquire()
+            params = {
+                "CANO": self.ctx.credentials.account_prefix,
+                "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
+                "OVRS_EXCG_CD": excg,
+                "OVRS_ORD_UNPR": f"{max(0.0, float(price)):.2f}",
+                "ITEM_CD": sym,
+            }
+            resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
+            resp.raise_for_status()
+            body = resp.json()
+            if body.get("rt_cd") in (None, "0"):
+                if sym and excg in _US_ORDER_EXCG_TO_EXCD:
+                    self._us_exchange_cache[sym] = _US_ORDER_EXCG_TO_EXCD[excg]
+                out = body.get("output", {}) or {}
+                return max(
+                    float(out.get(k, 0) or 0)
+                    for k in ("frcr_ord_psbl_amt1", "ovrs_ord_psbl_amt", "ord_psbl_frcr_amt")
+                )
+            last_err = RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
+        raise last_err or RuntimeError(f"KIS {tr_id} failed for {sym}")
 
     def inquire_account_summary(self, market: str = "KR", symbol: str = "", price: float = 0.0) -> Dict[str, Any]:
         """

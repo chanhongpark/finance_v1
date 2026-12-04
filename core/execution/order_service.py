@@ -392,6 +392,8 @@ class OrderService:
             fill_date=today_str,
             record_signal=True,
             cumulative_filled_qty=filled_qty,
+            order_req_qty=qty,
+            prev_filled_qty=0,
         )
 
         # If only partially filled right away, track remainder in PendingOrders (ordered with queue if Fill queued)
@@ -535,6 +537,8 @@ class OrderService:
                             record_signal=True,
                             entry_conditions_override=po.conditions,
                             cumulative_filled_qty=total_filled,
+                            order_req_qty=int(po.req_qty or 0) or None,
+                            prev_filled_qty=int(po.recorded_filled_qty or 0),
                         )
                         outcomes.append(outcome)
                         fills_written = outcome.fills_written
@@ -623,6 +627,8 @@ class OrderService:
         record_signal: bool = True,
         entry_conditions_override: Optional[List[Dict[str, Any]]] = None,
         cumulative_filled_qty: Optional[int] = None,
+        order_req_qty: Optional[int] = None,
+        prev_filled_qty: int = 0,
     ) -> ExecutionOutcome:
         is_risk_override = bool(signal.metadata.get("risk_override"))
         cum_qty = int(cumulative_filled_qty if cumulative_filled_qty is not None else filled_qty)
@@ -743,24 +749,31 @@ class OrderService:
                         int(signal.metadata["next_exit_stage"]),
                     )
                 if signal.algo_id == "us_infinite_buying":
-                    if apply_algo_state:
-                        from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+                    from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
 
-                        lot_obj.algo_state = USInfiniteBuyingAlgorithm.apply_fill_to_state(
-                            lot_obj.algo_state,
-                            side="SELL",
-                            v4_kind=str(signal.metadata.get("v4_kind", "") or ""),
-                            fill_qty=alloc_qty,
-                            fill_price=filled_price,
-                            prev_avg_price=float(lot_obj.avg_price or 0.0),
+                    eff_division = int(
+                        lot_obj.algo_state.get("division_count")
+                        or signal.metadata.get("division_count")
+                        or 0
+                    )
+                    if eff_division <= 0:
+                        algo_params = self.sheet.load_algorithm_configs().get("us_infinite_buying", {}).get("params", {})
+                        eff_division = int(
+                            USInfiniteBuyingAlgorithm.resolve_symbol_params(
+                                signal.symbol, state=lot_obj.algo_state, params=algo_params
+                            )["division_count"]
                         )
-                    elif alloc_qty > 0 and float(lot_obj.avg_price or 0.0) > 0 and filled_price > 0:
-                        # Subsequent partial fill chunk of same sell order: accumulate realized PnL without re-multiplying T
-                        prev_pnl = float(lot_obj.algo_state.get("realized_pnl", 0.0) or 0.0)
-                        lot_obj.algo_state["realized_pnl"] = round(
-                            prev_pnl + float(alloc_qty) * (float(filled_price) - float(lot_obj.avg_price)),
-                            4,
-                        )
+                    lot_obj.algo_state = USInfiniteBuyingAlgorithm.apply_fill_to_state(
+                        lot_obj.algo_state,
+                        side="SELL",
+                        v4_kind=str(signal.metadata.get("v4_kind", "") or ""),
+                        fill_qty=alloc_qty,
+                        fill_price=filled_price,
+                        prev_avg_price=float(lot_obj.avg_price or 0.0),
+                        division=eff_division,
+                        req_qty=order_req_qty,
+                        prev_filled_qty=prev_filled_qty,
+                    )
                 fee, tax = _estimate_fee_and_tax(
                     signal.market.value, FillSide.SELL, alloc_qty, filled_price, matched_row,
                     symbol=signal.symbol, trade_date=fill_date, segment_resolver=self.segment_resolver,

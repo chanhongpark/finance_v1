@@ -453,3 +453,250 @@ def test_v4_per_symbol_configs_override_global_params() -> None:
     assert sig_tqqq.metadata["one_round"] == pytest.approx(125.0)
     assert sig_soxl.metadata["one_round"] == pytest.approx(200.0)
     assert sig_soxl.metadata["target_roi"] == pytest.approx(0.20)
+
+
+def test_v4_risk_manager_exempts_infinite_from_weight_and_cash_buffer(tmp_path: Path) -> None:
+    """Review #1: us_infinite_buying is exempt from max_symbol_weight_pct and min_cash_buffer_pct, but still checks cash."""
+    from core.risk.risk_manager import RiskManager
+
+    ctx = UserContext(
+        user_id="risk_v4",
+        credentials=UserCredentials(is_mock=True),
+        sheet_id="sheet_risk_v4",
+        settings=UserSettings(
+            execution_mode=ExecutionMode.FULL_AUTO,
+            max_daily_buy_amount_usd=10_000.0,
+            max_symbol_weight_pct=0.25,
+            min_cash_buffer_pct=0.10,
+            max_concurrent_symbols=10,
+        ),
+        base_data_dir=tmp_path / "data",
+    )
+    rm = RiskManager(ctx, ctx.settings)
+    existing_lot = Lot(
+        lot_id="l_tqqq", symbol="TQQQ", market="US", algo_id="us_infinite_buying",
+        algo_version="4.0.0", buy_date="2026-09-22", qty=120, avg_price=50.0,
+    )
+    inf_buy = Signal(
+        SignalAction.BUY, "us_infinite_buying", "4.0.0", "TQQQ", Market.US, PriceType.LOC, 50.0, qty=5
+    )
+    # Portfolio $22k, TQQQ $6k (27.3% > 25%), available cash $500 (after $250 buy = 1.1% < 10% buffer) -> ALLOWED for infinite
+    res_inf = rm.check_buy_signal(
+        inf_buy, open_lots=[existing_lot], today_bought_amount=0.0,
+        total_portfolio_value=22_000.0, available_cash=500.0,
+    )
+    assert res_inf.allowed is True
+
+    # Still rejected when order amount exceeds actual available cash ($600 > $500)
+    inf_buy_over_cash = Signal(
+        SignalAction.BUY, "us_infinite_buying", "4.0.0", "TQQQ", Market.US, PriceType.LOC, 50.0, qty=12
+    )
+    res_over = rm.check_buy_signal(
+        inf_buy_over_cash, open_lots=[existing_lot], today_bought_amount=0.0,
+        total_portfolio_value=22_000.0, available_cash=500.0,
+    )
+    assert res_over.allowed is False
+    assert "주문가능 현금 부족" in res_over.reason
+
+    # Non-infinite strategy is still subject to max_symbol_weight_pct
+    other_buy = Signal(
+        SignalAction.BUY, "us_monthly_trend", "1.0.0", "TQQQ", Market.US, PriceType.LIMIT, 50.0, qty=5
+    )
+    res_other = rm.check_buy_signal(
+        other_buy, open_lots=[existing_lot], today_bought_amount=0.0,
+        total_portfolio_value=22_000.0, available_cash=10_000.0,
+    )
+    assert res_other.allowed is False
+    assert "종목당 최대 비중 초과" in res_other.reason
+
+
+def test_v4_sell_uses_configured_division_when_missing_from_lot_state(tmp_path: Path) -> None:
+    """Review #2: Sell fill on a lot without division_count in algo_state uses configured division (e.g. 20, not 40)."""
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    sheet.save_algorithm_config("us_infinite_buying", enabled=True, params={"division_count": 20})
+
+    lot, fill, _ = register_existing_holding(
+        symbol="TQQQ", market="US", qty=40, avg_price=50.0,
+        algo_id="us_infinite_buying", algo_version="4.0.0",
+        algo_state={"current_round": 19.5, "v4_mode": "REVERSE", "reverse_first_sell_done": False},
+    )
+    sheet.append_fills([fill])
+    sheet.upsert_lots([lot])
+
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis, notifier=TelegramNotifier(ctx, dry_run=True))
+    sell_sig = Signal(
+        SignalAction.SELL, "us_infinite_buying", "4.0.0", "TQQQ", Market.US, PriceType.LOC, 45.0, qty=4,
+        lot_id=lot.lot_id, metadata={"v4_kind": "REV_SELL_FIRST"},
+    )
+    out = svc.execute_signal(sell_sig, user_confirmed=False)
+    assert out.executed
+    updated = sheet.load_lots(use_cache=False)[0]
+    # 20-split: 19.5 * (1 - 2/20) = 17.55 (NOT 40-split 18.525)
+    assert updated.algo_state["current_round"] == pytest.approx(17.55)
+
+
+def test_v4_partial_sell_reduces_t_proportionally_and_matches_full_fill(tmp_path: Path) -> None:
+    """Review #4: Partial SELL_LIMIT reduces T proportionally; multi-chunk fills converge to exact T * 0.25."""
+    algo = USInfiniteBuyingAlgorithm()
+    # Single partial fill: 10 of 75 shares -> T=20 * (1 - 0.75 * 10/75) = 18.0 (NOT 5.0)
+    st_partial = algo.apply_fill_to_state(
+        {"current_round": 20.0, "division_count": 40, "v4_mode": "NORMAL", "realized_pnl": 0.0},
+        side="SELL", v4_kind="SELL_LIMIT", fill_qty=10, fill_price=57.5, prev_avg_price=50.0,
+        req_qty=75, prev_filled_qty=0,
+    )
+    assert st_partial["current_round"] == pytest.approx(18.0)
+
+    # Multi-chunk partial fill via OrderService: 25/75 then 50/75 -> 15.0 then 5.0
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    lot, fill, _ = register_existing_holding(
+        symbol="TQQQ", market="US", qty=100, avg_price=50.0,
+        algo_id="us_infinite_buying", algo_version="4.0.0",
+        algo_state=build_infinite_buying_initial_state(
+            qty=100, avg_price=50.0, total_budget_usd=10_000.0, division_count=40, current_round_override=20.0
+        ),
+    )
+    sheet.append_fills([fill])
+    sheet.upsert_lots([lot])
+
+    class ChunkedSellKIS(MockKISClient):
+        def __init__(self, c: UserContext) -> None:
+            super().__init__(c)
+            self.stage = 1
+
+        def inquire_ccnl(self, order_no: str = "", market: str = "US", lookback_days: int = 5) -> List[Dict[str, Any]]:
+            if self.stage == 1:
+                return [{"order_no": order_no, "symbol": "TQQQ", "side": "SELL", "filled_qty": 25, "unfilled_qty": 50, "avg_price": 57.5}]
+            return [{"order_no": order_no, "symbol": "TQQQ", "side": "SELL", "filled_qty": 75, "unfilled_qty": 0, "avg_price": 57.5}]
+
+    kis = ChunkedSellKIS(ctx)
+    svc = OrderService(ctx, sheet, kis, notifier=TelegramNotifier(ctx, dry_run=True))
+    sell_sig = Signal(
+        SignalAction.SELL, "us_infinite_buying", "4.0.0", "TQQQ", Market.US, PriceType.LIMIT, 57.5, qty=75,
+        lot_id=lot.lot_id, metadata={"v4_kind": "SELL_LIMIT", "division_count": 40},
+    )
+    out1 = svc.execute_signal(sell_sig, user_confirmed=False)
+    assert out1.executed
+    lot_mid = sheet.load_lots(use_cache=False)[0]
+    assert lot_mid.qty == 75
+    assert lot_mid.algo_state["current_round"] == pytest.approx(15.0)
+    assert lot_mid.algo_state["realized_pnl"] == pytest.approx(25 * 7.5)
+
+    kis.stage = 2
+    svc.sync_pending_orders(markets=("US",))
+    lot_end = sheet.load_lots(use_cache=False)[0]
+    assert lot_end.qty == 25
+    assert lot_end.algo_state["current_round"] == pytest.approx(5.0)
+    assert lot_end.algo_state["realized_pnl"] == pytest.approx(75 * 7.5)
+
+
+def test_kis_inquire_us_buyable_cash_resolves_amex_for_soxl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review #5: inquire_us_buyable_cash uses _us_exchange_cache and retries AMEX/NYSE when NASD fails."""
+    from unittest.mock import MagicMock
+    from core.kis.client import KISClient
+
+    ctx = UserContext(
+        user_id="excg_test",
+        credentials=UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=True),
+        sheet_id="sheet_excg",
+        base_data_dir=tmp_path / "data",
+    )
+    client = KISClient(ctx)
+    client._access_token = "tok"
+    from datetime import datetime, timedelta, timezone
+    client._token_expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    # Case 1: cached AMS -> immediately sends OVRS_EXCG_CD="AMEX"
+    client._us_exchange_cache["SOXL"] = "AMS"
+    seen_exchanges: List[str] = []
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        excg = params.get("OVRS_EXCG_CD")
+        seen_exchanges.append(excg)
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if excg == "AMEX":
+            resp.json.return_value = {"rt_cd": "0", "output": {"frcr_ord_psbl_amt1": "1234.56"}}
+        else:
+            resp.json.return_value = {"rt_cd": "1", "msg_cd": "EGW", "msg1": "wrong exchange"}
+        return resp
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    assert client.inquire_us_buyable_cash(symbol="SOXL", price=40.0) == pytest.approx(1234.56)
+    assert seen_exchanges == ["AMEX"]
+
+    # Case 2: uncached SOXL (quote fails) -> tries NASD, fails, retries AMEX and succeeds
+    client._us_exchange_cache.clear()
+    seen_exchanges.clear()
+    monkeypatch.setattr(client, "get_current_price", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("skip")))
+    assert client.inquire_us_buyable_cash(symbol="SOXL", price=40.0) == pytest.approx(1234.56)
+    assert seen_exchanges == ["NASD", "AMEX"]
+    assert client._us_exchange_cache["SOXL"] == "AMS"
+
+
+def test_v4_manual_order_on_reverse_lot_does_not_corrupt_t_or_first_day_flag() -> None:
+    """Manual dashboard buy/sell (v4_kind='') on a REVERSE lot must not mutate T or flip reverse_first_sell_done."""
+    algo = USInfiniteBuyingAlgorithm()
+    base_state = {
+        "current_round": 39.5,
+        "division_count": 40,
+        "v4_mode": "REVERSE",
+        "reverse_first_sell_done": False,
+        "realized_pnl": 0.0,
+    }
+    after_manual_sell = algo.apply_fill_to_state(
+        base_state, side="SELL", v4_kind="", fill_qty=2, fill_price=45.0, prev_avg_price=60.0
+    )
+    assert after_manual_sell["current_round"] == pytest.approx(39.5)
+    assert after_manual_sell["reverse_first_sell_done"] is False
+    assert after_manual_sell["realized_pnl"] == pytest.approx(-30.0)
+
+    after_manual_buy = algo.apply_fill_to_state(
+        base_state, side="BUY", v4_kind="", fill_qty=2, fill_price=45.0, prev_avg_price=60.0
+    )
+    assert after_manual_buy["current_round"] == pytest.approx(39.5)
+    assert after_manual_buy["reverse_first_sell_done"] is False
+
+
+def test_v4_default_session_date_excludes_today_us_bar_in_reverse_base() -> None:
+    """When session_date is omitted, generate_daily_signals defaults to US today so today's live candle is excluded."""
+    from datetime import timedelta
+    from core.market_calendar import market_now
+
+    algo = USInfiniteBuyingAlgorithm()
+    us_today = market_now("US").date()
+    rows = []
+    # 5 prior trading days with close=40.0 + today's in-progress candle with close=100.0
+    for i in range(5, 0, -1):
+        d = (us_today - timedelta(days=i)).strftime("%Y-%m-%d")
+        rows.append({"date": d, "open": 40.0, "high": 41.0, "low": 39.0, "close": 40.0, "volume": 1000})
+    rows.append({"date": us_today.strftime("%Y-%m-%d"), "open": 45.0, "high": 100.0, "low": 44.0, "close": 100.0, "volume": 1000})
+    df = pd.DataFrame(rows)
+
+    lot = Lot(
+        lot_id="lot_rev_today",
+        symbol="TQQQ",
+        market="US",
+        algo_id="us_infinite_buying",
+        algo_version="4.0.0",
+        buy_date="2026-09-22",
+        qty=76,
+        avg_price=60.0,
+        algo_state={
+            "current_round": 37.5,
+            "division_count": 40,
+            "total_budget_usd": 5000.0,
+            "v4_mode": "REVERSE",
+            "reverse_first_sell_done": True,
+            "realized_pnl": 0.0,
+        },
+    )
+    # Pass current_price=45.0 (below recovery 60*0.85=51) without session_date in extra
+    sigs = algo.generate_daily_signals("TQQQ", df, lot=lot, extra={"current_price": 45.0})
+    rev_sell = next(s for s in sigs if s.metadata.get("v4_kind") == "REV_SELL")
+    # Must average the 5 prior closes (40.0), NOT include today's 100.0 bar (which would give 52.0)
+    assert rev_sell.price == pytest.approx(40.0)

@@ -314,6 +314,8 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         prev_avg_price: float = 0.0,
         division: int = 40,
         round_inc: float = 0.0,
+        req_qty: Optional[int] = None,
+        prev_filled_qty: int = 0,
     ) -> Dict[str, Any]:
         """
         V4.0 체결 결과에 따른 T값 / 실현손익 / 리버스 상태 갱신.
@@ -321,6 +323,8 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         - 일반모드 매도: 쿼터매도(1/4) T x 0.75, 지정가매도(3/4) T x 0.25
         - 리버스모드 매도: T x (1 - 2/분할수), reverse_first_sell_done = True
         - 리버스모드 쿼터매수: T + (분할수 - T) x 0.25
+        - 부분 체결 시: `req_qty` / `prev_filled_qty` 기준으로 체결 비율만큼만 T를 비례 축소하며,
+          여러 번에 걸쳐 전량 체결되면 최종 T값은 일괄 체결 결과와 정확히 일치합니다.
         """
         updated = cls.clean_v4_state(state)
         div = max(1, int(updated.get("division_count", division) or division))
@@ -330,8 +334,22 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         kind_u = str(v4_kind or "").strip().upper()
         is_rev = updated["v4_mode"] == "REVERSE"
 
+        def _sell_step_mult(full_mult: float) -> float:
+            """Proportional step multiplier for partial/multi-chunk sells."""
+            if req_qty is None or int(req_qty) <= 0 or int(fill_qty) <= 0:
+                return full_mult
+            rq = float(int(req_qty))
+            prev_f = max(0.0, min(rq, float(int(prev_filled_qty or 0))))
+            cum_f = max(prev_f, min(rq, prev_f + float(int(fill_qty))))
+            reduction = 1.0 - full_mult
+            f_prev = 1.0 - reduction * (prev_f / rq)
+            f_curr = 1.0 - reduction * (cum_f / rq)
+            if f_prev <= 0.0:
+                return 1.0
+            return max(0.0, f_curr / f_prev)
+
         if side_u == "BUY":
-            if kind_u == "REV_BUY" or (not kind_u and is_rev):
+            if kind_u == "REV_BUY":
                 t_val = t_before + (float(div) - t_before) * 0.25
             else:
                 t_val = t_before + float(round_inc or 0.0)
@@ -339,13 +357,14 @@ class USInfiniteBuyingAlgorithm(Algorithm):
             if prev_avg_price > 0 and fill_qty > 0 and fill_price > 0:
                 realized += float(fill_qty) * (float(fill_price) - float(prev_avg_price))
             if kind_u == "SELL_QUARTER":
-                t_val = t_before * 0.75
+                t_val = t_before * _sell_step_mult(0.75)
             elif kind_u == "SELL_LIMIT":
-                t_val = t_before * 0.25
-            elif kind_u in ("REV_SELL_FIRST", "REV_SELL") or (not kind_u and is_rev):
-                t_val = t_before * (1.0 - 2.0 / float(div))
+                t_val = t_before * _sell_step_mult(0.25)
+            elif kind_u in ("REV_SELL_FIRST", "REV_SELL"):
+                t_val = t_before * _sell_step_mult(1.0 - 2.0 / float(div))
                 updated["reverse_first_sell_done"] = True
             else:
+                # Manual sell or SELL_PAUSED: keep T and reverse_first_sell_done untouched
                 t_val = t_before
 
         # 원문: T값 소수점 자릿수 제한 없음 (부동소수점 오차만 정리)
@@ -400,6 +419,10 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         status = str(state.get("status", "RUNNING")).upper()
         paused_sell_price = float(state.get("paused_sell_price", 0.0) or 0.0)
         session_date = (extra or {}).get("session_date")
+        if not session_date:
+            from core.market_calendar import market_now
+
+            session_date = market_now("US").strftime("%Y-%m-%d")
 
         avg_price = float(lot.avg_price) if (lot and lot.qty > 0) else 0.0
         total_qty = int(lot.qty) if lot else 0
@@ -530,6 +553,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                         "v4_mode": "NORMAL",
                         "order_role": "SELL_QUARTER",
                         "partial_sell": True,
+                        "division_count": division,
                         "star_pct": round(star_pct, 4),
                         "star_point": star_point,
                     },
@@ -563,6 +587,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                         "v4_mode": "NORMAL",
                         "order_role": "SELL_LIMIT",
                         "partial_sell": quarter_qty > 0,
+                        "division_count": division,
                         "target_price": target_price,
                     },
                 )
@@ -782,6 +807,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                         "v4_mode": "REVERSE",
                         "order_role": "REV_SELL_FIRST",
                         "partial_sell": True,
+                        "division_count": division,
                     },
                 )
             )
@@ -816,6 +842,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                     "v4_mode": "REVERSE",
                     "order_role": "REV_SELL",
                     "partial_sell": True,
+                    "division_count": division,
                     "base_price": base,
                 },
             )
