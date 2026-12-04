@@ -359,8 +359,9 @@ def run_us_infinite_buying(
             lot = lot_by_sym.get(sym)
             if lot is not None and not df.empty:
                 curr_price = algo._latest_price(df)
-                division = int(lot.algo_state.get("division_count", merged_params["division_count"]) or merged_params["division_count"])
-                target_roi = algo.resolve_target_roi(sym, state=lot.algo_state, params=params)
+                eff_p = algo.resolve_symbol_params(sym, state=lot.algo_state, params=params)
+                division = int(eff_p["division_count"])
+                target_roi = float(eff_p["target_roi"])
                 new_state, mode_note = algo.evaluate_v4_mode_transition(
                     lot.algo_state,
                     total_qty=lot.qty,

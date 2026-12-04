@@ -125,10 +125,11 @@ def compute_lot_guidance(
         from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
 
         v4_state = USInfiniteBuyingAlgorithm.clean_v4_state(state)
-        division = int(state.get("division_count", p.get("division_count", 40)) or 40)
-        total_budget = float(state.get("total_budget_usd", p.get("total_budget_usd", 10000.0)) or 10000.0)
-        target_roi = USInfiniteBuyingAlgorithm.resolve_target_roi(lot.symbol, state=state, params=raw_params)
-        max_loc_prem = float(state.get("max_loc_premium_ratio", p.get("max_loc_premium_ratio", 0.10)) or 0.10)
+        eff_p = USInfiniteBuyingAlgorithm.resolve_symbol_params(lot.symbol, state=state, params=raw_params)
+        division = int(eff_p["division_count"])
+        total_budget = float(eff_p["total_budget_usd"])
+        target_roi = float(eff_p["target_roi"])
+        max_loc_prem = float(eff_p["max_loc_premium_ratio"])
         if "current_round" in state:
             curr_round = float(state["current_round"] or 0.0)
         else:

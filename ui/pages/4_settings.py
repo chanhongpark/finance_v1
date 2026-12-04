@@ -91,16 +91,21 @@ def render_settings(services: AppServices) -> None:
 
     st.subheader("2. 알고리즘 활성화 및 파라미터 Override")
     algo_cfgs = services.sheet.load_algorithm_configs()
+    raw_settings = services.sheet.load_raw_settings()
+    all_lots = services.sheet.load_lots()
 
     for algo in default_registry.list_all():
         cfg = algo_cfgs.get(algo.id, {"enabled": True, "params": {}})
-        merged = algo.merge_params(cfg.get("params", {}))
+        raw_algo_params = dict(cfg.get("params", {}) or {})
+        merged = algo.merge_params(raw_algo_params)
 
         with st.expander(f"{algo.name} ({algo.market.value} · v{algo.version})", expanded=False):
             st.caption(algo.description, help=build_algorithm_tooltip(algo))
             with st.form(f"algo_form_{algo.id}"):
                 enabled = st.toggle("알고리즘 활성화", value=bool(cfg.get("enabled", True)))
                 updated_params = {}
+                if algo.id == "us_infinite_buying":
+                    st.caption("아래 전역 값은 개별 설정이 없는 신규 종목의 기본값으로 사용됩니다.")
                 for spec in algo.params_schema:
                     cur = merged.get(spec.key, spec.default)
                     if spec.param_type == "bool":
@@ -137,6 +142,79 @@ def render_settings(services: AppServices) -> None:
                             )
                         )
 
+                # US Infinite Buying: per-symbol budget / division / target_roi overrides
+                sym_configs_out = {}
+                open_inf_lots = {}
+                if algo.id == "us_infinite_buying":
+                    from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+                    from core.ledger.models import LotStatus
+
+                    open_inf_lots = {
+                        l.symbol.strip().upper(): l
+                        for l in all_lots
+                        if l.status == LotStatus.OPEN and l.qty > 0 and l.algo_id == "us_infinite_buying"
+                    }
+                    saved_syms_csv = raw_settings.get("us_infinite_symbols", "TQQQ,SOXL")
+                    cfg_syms = [s.strip().upper() for s in saved_syms_csv.split(",") if s.strip()]
+                    existing_sc = raw_algo_params.get("symbol_configs") if isinstance(raw_algo_params.get("symbol_configs"), dict) else {}
+                    sym_list = list(dict.fromkeys(cfg_syms + list(open_inf_lots.keys()) + [str(k).upper() for k in existing_sc.keys()]))
+
+                    if sym_list:
+                        st.markdown("##### 종목별 무한매수 설정")
+                        st.caption("종목마다 다른 예산 · 분할수 · 목표익절률을 지정합니다. 저장 시 진행 중인 보유 Lot에도 즉시 반영됩니다 (T값·리버스 상태 유지).")
+                        div_opts = [20, 30, 40]
+                        for sym in sym_list:
+                            lot_st = open_inf_lots[sym].algo_state if sym in open_inf_lots else {}
+                            eff = USInfiniteBuyingAlgorithm.resolve_symbol_params(sym, state=lot_st, params=raw_algo_params)
+                            sc1, sc2, sc3 = st.columns([2, 1, 1.5])
+                            sym_budget = float(
+                                sc1.number_input(
+                                    f"{sym} 총 예산 ($)",
+                                    min_value=500.0,
+                                    max_value=200_000.0,
+                                    value=float(eff["total_budget_usd"]),
+                                    step=500.0,
+                                    key=f"inf_budget_{sym}",
+                                )
+                            )
+                            cur_div = int(eff["division_count"])
+                            opts_for_sym = div_opts if cur_div in div_opts else sorted(set(div_opts + [cur_div]))
+                            sym_div = int(
+                                sc2.selectbox(
+                                    f"{sym} 분할수",
+                                    options=opts_for_sym,
+                                    index=opts_for_sym.index(cur_div),
+                                    key=f"inf_div_{sym}",
+                                )
+                            )
+                            sym_roi_pct = float(
+                                sc3.number_input(
+                                    f"{sym} 목표익절률 (%)",
+                                    min_value=3.0,
+                                    max_value=50.0,
+                                    value=round(float(eff["target_roi"]) * 100.0, 1),
+                                    step=1.0,
+                                    key=f"inf_roi_{sym}",
+                                )
+                            )
+                            sym_configs_out[sym] = {
+                                "total_budget_usd": sym_budget,
+                                "division_count": sym_div,
+                                "target_roi": round(sym_roi_pct / 100.0, 4),
+                            }
+                        updated_params["symbol_configs"] = sym_configs_out
+
                 if st.form_submit_button(f"{algo.name} 설정 저장"):
                     services.sheet.save_algorithm_config(algo.id, enabled=enabled, params=updated_params)
+                    if algo.id == "us_infinite_buying" and sym_configs_out:
+                        lots_to_sync = []
+                        for sym, sc in sym_configs_out.items():
+                            lot_obj = open_inf_lots.get(sym)
+                            if lot_obj is not None:
+                                lot_obj.algo_state["total_budget_usd"] = sc["total_budget_usd"]
+                                lot_obj.algo_state["division_count"] = sc["division_count"]
+                                lot_obj.algo_state["target_roi"] = sc["target_roi"]
+                                lots_to_sync.append(lot_obj)
+                        if lots_to_sync:
+                            services.sheet.upsert_lots(lots_to_sync)
                     st.success(f"✅ `{algo.id}` 설정이 저장되었습니다.")

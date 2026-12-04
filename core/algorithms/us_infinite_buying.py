@@ -125,12 +125,51 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         state: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> float:
-        """Lot 상태 > 명시적 파라미터 > 종목별 V4.0 기본 목표수익률 순으로 결정."""
+        """Lot 상태 > 종목별 설정(symbol_configs) > 명시적 전역 파라미터 > 종목별 V4.0 기본 목표수익률 순으로 결정."""
         if state and state.get("target_roi") not in (None, "", 0, 0.0):
             return float(state["target_roi"])
-        if params and params.get("target_roi") not in (None, "", 0, 0.0):
-            return float(params["target_roi"])
-        return cls.default_target_roi(symbol, fallback=0.15)
+        sym_u = str(symbol).strip().upper()
+        if isinstance(params, dict):
+            sym_cfgs = params.get("symbol_configs")
+            if isinstance(sym_cfgs, dict):
+                sc = sym_cfgs.get(sym_u)
+                if isinstance(sc, dict) and sc.get("target_roi") not in (None, "", 0, 0.0):
+                    return float(sc["target_roi"])
+            if params.get("target_roi") not in (None, "", 0, 0.0):
+                return float(params["target_roi"])
+        return cls.default_target_roi(sym_u, fallback=0.15)
+
+    @classmethod
+    def resolve_symbol_params(
+        cls,
+        symbol: str,
+        state: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """종목별 예산·분할수·목표익절률·상한캡 결정 (Lot 상태 > symbol_configs[SYM] > 전역 파라미터 > 기본값)."""
+        sym_u = str(symbol).strip().upper()
+        defaults = {spec.key: spec.default for spec in cls.params_schema}
+        sym_cfg: Dict[str, Any] = {}
+        if isinstance(params, dict):
+            raw_sc = params.get("symbol_configs")
+            if isinstance(raw_sc, dict) and isinstance(raw_sc.get(sym_u), dict):
+                sym_cfg = raw_sc[sym_u]
+        st = state if isinstance(state, dict) else {}
+        gl = params if isinstance(params, dict) else {}
+
+        def _pick(key: str, fallback: Any) -> Any:
+            for src in (st, sym_cfg, gl):
+                v = src.get(key)
+                if v not in (None, "", 0, 0.0):
+                    return v
+            return fallback
+
+        return {
+            "division_count": int(_pick("division_count", defaults["division_count"])),
+            "total_budget_usd": float(_pick("total_budget_usd", defaults["total_budget_usd"])),
+            "target_roi": cls.resolve_target_roi(sym_u, state=st, params=gl),
+            "max_loc_premium_ratio": float(_pick("max_loc_premium_ratio", defaults["max_loc_premium_ratio"])),
+        }
 
     @staticmethod
     def star_percent(t_val: float, division: int, target_roi: float) -> float:
@@ -353,10 +392,11 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         raw_state = dict(lot.algo_state) if lot else {}
         state = self.clean_v4_state(raw_state)
 
-        division = int(state.get("division_count", p["division_count"]) or p["division_count"])
-        total_budget = float(state.get("total_budget_usd", p["total_budget_usd"]) or p["total_budget_usd"])
-        target_roi = self.resolve_target_roi(symbol, state=raw_state, params=params)
-        max_prem = float(state.get("max_loc_premium_ratio", p["max_loc_premium_ratio"]) or p["max_loc_premium_ratio"])
+        eff_p = self.resolve_symbol_params(symbol, state=raw_state, params=params)
+        division = int(eff_p["division_count"])
+        total_budget = float(eff_p["total_budget_usd"])
+        target_roi = float(eff_p["target_roi"])
+        max_prem = float(eff_p["max_loc_premium_ratio"])
         status = str(state.get("status", "RUNNING")).upper()
         paused_sell_price = float(state.get("paused_sell_price", 0.0) or 0.0)
         session_date = (extra or {}).get("session_date")

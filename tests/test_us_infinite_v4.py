@@ -425,3 +425,31 @@ def test_order_dialog_infinite_avg_price_progression_chart() -> None:
     by_date_kis = dict(zip(df["date"], series_kis))
     assert by_date_kis["2026-09-22"] == pytest.approx(60.0)
     assert by_date_kis["2026-09-25"] == pytest.approx(58.0)
+
+
+def test_v4_per_symbol_configs_override_global_params() -> None:
+    algo = USInfiniteBuyingAlgorithm()
+    params = {
+        "total_budget_usd": 10_000.0,
+        "division_count": 40,
+        "target_roi": 0.15,
+        "symbol_configs": {
+            "TQQQ": {"total_budget_usd": 5000.0, "division_count": 40, "target_roi": 0.15},
+            "SOXL": {"total_budget_usd": 6000.0, "division_count": 30, "target_roi": 0.20},
+        },
+    }
+    p_tqqq = algo.resolve_symbol_params("TQQQ", params=params)
+    p_soxl = algo.resolve_symbol_params("SOXL", params=params)
+    p_other = algo.resolve_symbol_params("UPRO", params=params)
+
+    assert (p_tqqq["total_budget_usd"], p_tqqq["division_count"], p_tqqq["target_roi"]) == (5000.0, 40, 0.15)
+    assert (p_soxl["total_budget_usd"], p_soxl["division_count"], p_soxl["target_roi"]) == (6000.0, 30, 0.20)
+    assert (p_other["total_budget_usd"], p_other["division_count"], p_other["target_roi"]) == (10_000.0, 40, 0.15)
+
+    # First buy uses per-symbol budget ($6000 / 30 = $200 vs $5000 / 40 = $125)
+    df = _make_df([50.0, 50.0])
+    sig_tqqq = algo.generate_daily_signals("TQQQ", df, lot=None, params=params)[0]
+    sig_soxl = algo.generate_daily_signals("SOXL", df, lot=None, params=params)[0]
+    assert sig_tqqq.metadata["one_round"] == pytest.approx(125.0)
+    assert sig_soxl.metadata["one_round"] == pytest.approx(200.0)
+    assert sig_soxl.metadata["target_roi"] == pytest.approx(0.20)

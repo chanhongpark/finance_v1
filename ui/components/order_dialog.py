@@ -623,7 +623,7 @@ def build_lot_order_signal(
         elif algo_id == "us_infinite_buying":
             from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
 
-            eff_roi = USInfiniteBuyingAlgorithm.resolve_target_roi(lot.symbol, state=state, params=p)
+            eff_roi = USInfiniteBuyingAlgorithm.resolve_target_roi(lot.symbol, state=state, params=raw_params)
             meta["target_price"] = round(avg_price * (1.0 + eff_roi), 2)
             if global_hard_stop_loss_pct < 0:
                 meta["stop_loss_price"] = round(avg_price * (1.0 + float(global_hard_stop_loss_pct)), 2)
