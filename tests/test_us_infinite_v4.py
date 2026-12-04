@@ -410,4 +410,18 @@ def test_order_dialog_infinite_avg_price_progression_chart() -> None:
     )
     fig = _build_price_chart(df, sig, order_price=55.0, avg_price=58.0, infinite_lot=lot, infinite_fills=fills)
     trace_names = [t.name for t in fig.data]
-    assert "평단가 추이" in trace_names
+    assert "보유 평단가 추이" in trace_names
+    assert "MA20" not in trace_names
+    assert "MA60" not in trace_names
+
+    # Also supports KIS inquire_ccnl execution history dicts directly
+    kis_ccnl = [
+        {"ord_dt": "2026-09-22", "symbol": "TQQQ", "side": "BUY", "filled_qty": 10, "avg_price": 60.0},
+        {"ord_dt": "2026-09-25", "symbol": "TQQQ", "side": "BUY", "filled_qty": 10, "avg_price": 56.0},
+        {"ord_dt": "2026-09-29", "symbol": "TQQQ", "side": "SELL", "filled_qty": 5, "avg_price": 59.0},
+    ]
+    series_kis, _ = build_infinite_avg_price_series(pd.to_datetime(df["date"]), lot, kis_ccnl)
+    assert series_kis is not None
+    by_date_kis = dict(zip(df["date"], series_kis))
+    assert by_date_kis["2026-09-22"] == pytest.approx(60.0)
+    assert by_date_kis["2026-09-25"] == pytest.approx(58.0)

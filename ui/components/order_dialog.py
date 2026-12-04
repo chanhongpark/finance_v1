@@ -96,45 +96,62 @@ def _mark_signal_consumed(signal: Signal) -> None:
 def build_infinite_avg_price_series(
     dates: pd.Series,
     lot: Optional[Lot],
-    fills: Sequence[Fill],
+    fills: Sequence[Any],
 ) -> tuple[Optional[pd.Series], Optional[pd.Timestamp]]:
     """
-    Build a daily running average-price progression series starting from the
+    Build a daily running held-stock average-cost progression series starting from the
     US Infinite Buying lot's start date (`lot.buy_date`) through the latest chart bar.
+    Accepts either ledger `Fill` objects or KIS `inquire_ccnl` execution dicts.
     Returns (avg_series_aligned_to_dates, start_timestamp).
     """
     if lot is None or dates.empty:
         return None, None
 
     dt_series = pd.to_datetime(dates, errors="coerce")
-    lot_fills = [
-        f for f in fills
-        if f.lot_id == lot.lot_id and int(f.qty or 0) > 0 and float(f.price or 0.0) > 0.0
-    ]
+    lot_sym = str(lot.symbol or "").strip().upper()
+    start_dt = pd.to_datetime(str(lot.buy_date or "")[:10], errors="coerce")
 
-    # Sort chronologically: same-day BUY before SELL (matches ledger calculator)
-    parsed_fills: list[tuple[pd.Timestamp, int, Fill]] = []
-    for f in lot_fills:
-        f_dt = pd.to_datetime(str(f.date or "")[:10], errors="coerce")
-        if pd.notna(f_dt):
-            side_order = 0 if f.side == FillSide.BUY else 1
-            parsed_fills.append((f_dt, side_order, f))
+    # Normalize Fill objects and KIS ccnl dicts into (date_ts, side_order, side_str, qty, price)
+    parsed_fills: list[tuple[pd.Timestamp, int, str, int, float]] = []
+    for item in fills:
+        if isinstance(item, Fill):
+            if item.lot_id != lot.lot_id:
+                continue
+            f_qty = int(item.qty or 0)
+            f_price = float(item.price or 0.0)
+            side_str = item.side.value
+            f_dt = pd.to_datetime(str(item.date or "")[:10], errors="coerce")
+        elif isinstance(item, dict):
+            sym = str(item.get("symbol", "") or "").strip().upper()
+            if sym and sym != lot_sym:
+                continue
+            f_qty = int(item.get("filled_qty", item.get("qty", 0)) or 0)
+            f_price = float(item.get("avg_price", item.get("price", 0.0)) or 0.0)
+            side_str = str(item.get("side", "") or "").strip().upper()
+            f_dt = pd.to_datetime(str(item.get("ord_dt", item.get("date", "")) or "")[:10], errors="coerce")
+            if pd.notna(start_dt) and pd.notna(f_dt) and f_dt < start_dt:
+                continue
+        else:
+            continue
+
+        if f_qty <= 0 or f_price <= 0.0 or side_str not in ("BUY", "SELL") or pd.isna(f_dt):
+            continue
+        side_order = 0 if side_str == "BUY" else 1
+        parsed_fills.append((f_dt, side_order, side_str, f_qty, f_price))
+
     parsed_fills.sort(key=lambda x: (x[0], x[1]))
 
-    start_dt = pd.to_datetime(str(lot.buy_date or "")[:10], errors="coerce")
     if pd.isna(start_dt) and parsed_fills:
         start_dt = parsed_fills[0][0]
     if pd.isna(start_dt):
         return None, None
 
-    # Replay fills to compute end-of-day running average price on each fill date
+    # Replay fills to compute end-of-day running held-stock average price on each fill date
     qty = 0
     cost = 0.0
     avg_by_date: dict[pd.Timestamp, float] = {}
-    for f_dt, _, f in parsed_fills:
-        f_qty = int(f.qty)
-        f_price = float(f.price)
-        if f.side == FillSide.BUY:
+    for f_dt, _, side_str, f_qty, f_price in parsed_fills:
+        if side_str == "BUY":
             cost += f_qty * f_price
             qty += f_qty
             if qty > 0:
@@ -189,7 +206,7 @@ def _build_price_chart(
     order_price: Optional[float],
     avg_price: Optional[float],
     infinite_lot: Optional[Lot] = None,
-    infinite_fills: Sequence[Fill] = (),
+    infinite_fills: Sequence[Any] = (),
 ) -> go.Figure:
     meta = signal.metadata or {}
     is_monthly = signal.algo_id in MONTHLY_TREND_ALGO_IDS
@@ -316,7 +333,8 @@ def _build_price_chart(
             row=1,
             col=1,
         )
-    else:
+    elif signal.algo_id != "us_infinite_buying":
+        # Infinite buying focuses on held-stock average cost progression rather than price MAs
         fig.add_trace(go.Scatter(x=data["date"], y=data["ma20"], name="MA20", line=dict(color="#e8a33d", width=1.4)), row=1, col=1)
         fig.add_trace(go.Scatter(x=data["date"], y=data["ma60"], name="MA60", line=dict(color="#8a63d2", width=1.4)), row=1, col=1)
 
@@ -327,9 +345,9 @@ def _build_price_chart(
                 go.Scatter(
                     x=data["date"],
                     y=avg_series,
-                    name="평단가 추이",
+                    name="보유 평단가 추이",
                     mode="lines",
-                    line=dict(color="#f97316", width=2.2, shape="hv"),
+                    line=dict(color="#f97316", width=2.4, shape="hv"),
                 ),
                 row=1,
                 col=1,
@@ -440,7 +458,7 @@ def _build_price_chart(
 
     action_color = "#1a9e5c" if signal.action == SignalAction.BUY else "#d6334c"
     _hline(order_price, "주문가", action_color, "solid")
-    _hline(avg_price, "평단가", "#6b7280", "dot")
+    _hline(avg_price, "보유 평단가" if signal.algo_id == "us_infinite_buying" else "평단가", "#6b7280", "dot")
     _hline(meta.get("pivot_price"), "피봇선", "#0ea5e9", "dashdot")
     _hline(meta.get("target_price"), "목표가", "#1a9e5c", "dash")
     _hline(meta.get("stop_loss_price"), "손절가", "#d6334c", "dash")
@@ -502,12 +520,31 @@ def _render_evidence_chart(services: AppServices, signal: Signal, order_price: O
         if isinstance(meta_avg, (int, float)) and meta_avg > 0:
             avg_price = float(meta_avg)
 
-    infinite_fills: Sequence[Fill] = ()
+    infinite_fills: Sequence[Any] = ()
     if signal.algo_id == "us_infinite_buying" and lot is not None:
-        try:
-            infinite_fills = services.sheet.load_fills()
-        except Exception:
-            infinite_fills = ()
+        # Prefer actual KIS execution history since lot.buy_date for true held-stock avg progression;
+        # fall back to Sheet Fills if KIS inquiry is unavailable or returns no fills for this symbol.
+        kis_rows: list[Dict[str, Any]] = []
+        if hasattr(services, "kis") and services.kis is not None and hasattr(services.kis, "inquire_ccnl"):
+            try:
+                ccnl_days = max(30, lookback)
+                raw_ccnl = services.kis.inquire_ccnl(market=signal.market.value, lookback_days=ccnl_days)
+                sym_u = signal.symbol.strip().upper()
+                kis_rows = [
+                    r for r in (raw_ccnl or [])
+                    if str(r.get("symbol", "") or "").strip().upper() == sym_u
+                    and int(r.get("filled_qty", 0) or 0) > 0
+                    and float(r.get("avg_price", 0.0) or 0.0) > 0.0
+                ]
+            except Exception:
+                kis_rows = []
+        if kis_rows:
+            infinite_fills = kis_rows
+        else:
+            try:
+                infinite_fills = services.sheet.load_fills()
+            except Exception:
+                infinite_fills = ()
 
     st.plotly_chart(
         _build_price_chart(
@@ -532,7 +569,11 @@ def build_lot_order_signal(
     """Build an initial order Signal for an OPEN lot from the Dashboard (defaults to SELL full qty)."""
     market_str = lot.market.upper()
     market_enum = Market.US if market_str == "US" else Market.KR
-    avg_price = float(metrics.avg_price or lot.avg_price or 0.0)
+    avg_price = (
+        float(lot.avg_price or metrics.avg_price or 0.0)
+        if lot.algo_id == "us_infinite_buying"
+        else float(metrics.avg_price or lot.avg_price or 0.0)
+    )
     raw_price = float(current_price) if (current_price is not None and current_price > 0) else avg_price
     ref_price = round_to_tick(raw_price, market_str) if raw_price > 0 else 0.0
 
