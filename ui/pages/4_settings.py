@@ -39,17 +39,18 @@ def render_settings(services: AppServices) -> None:
             mode_options = [ExecutionMode.PROPOSE_ONLY, ExecutionMode.SEMI_AUTO]
             if user_settings.execution_mode == ExecutionMode.FULL_AUTO:
                 user_settings.execution_mode = ExecutionMode.SEMI_AUTO
-            st.caption("다중 사용자 모드에서는 완전자동 실행 모드를 선택할 수 없습니다 (본인 승인 주문만 허용).")
+            st.caption("다중 사용자 모드에서는 무한매수 자동설정 모드를 선택할 수 없습니다 (본인 승인 주문만 허용).")
         mode_labels = {
             ExecutionMode.PROPOSE_ONLY: "제안만 (수동 승인 · 실주문 안 함)",
             ExecutionMode.SEMI_AUTO: "반자동 (UI 확인 모달 승인 후 주문)",
-            ExecutionMode.FULL_AUTO: "완전자동 (스케줄러/액션 자동 주문)",
+            ExecutionMode.FULL_AUTO: "무한매수 자동설정 (미국 무한매수 자동 주문 · 그 외 전략은 UI 승인)",
         }
         selected_mode = st.selectbox(
             "실행 모드",
             options=mode_options,
             index=mode_options.index(user_settings.execution_mode),
             format_func=lambda m: mode_labels[m],
+            help="무한매수 자동설정(FULL_AUTO)은 GitHub Actions로 실행되는 미국 무한매수에만 자동 주문을 허용하며, 그 외 국내/미국 전략은 UI 확인 모달에서 직접 승인해야 주문됩니다.",
         )
 
         c1, c2 = st.columns(2)
