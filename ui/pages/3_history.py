@@ -7,6 +7,18 @@ import streamlit as st
 from ui.auth import AppServices
 
 
+def _sort_latest_first(rows: list[dict], time_col: str) -> list[dict]:
+    """Sort records by `time_col` descending (latest first), breaking ties by reverse row order."""
+    return [
+        row
+        for _, row in sorted(
+            enumerate(rows),
+            key=lambda item: (str(item[1].get(time_col, "") or ""), item[0]),
+            reverse=True,
+        )
+    ]
+
+
 def render_history(services: AppServices) -> None:
     st.title("📒 거래 기록 (원장)")
 
@@ -29,6 +41,7 @@ def render_history(services: AppServices) -> None:
                 ordered = {"lot_id": row["lot_id"], "symbol": row["symbol"], "종목명": sym_name}
                 ordered.update({k: v for k, v in row.items() if k not in {"lot_id", "symbol"}})
                 lot_rows.append(ordered)
+            lot_rows = _sort_latest_first(lot_rows, "buy_date")
             st.dataframe(pd.DataFrame(lot_rows), hide_index=True)
         else:
             st.info("기록된 운영 건이 없습니다.")
@@ -42,7 +55,8 @@ def render_history(services: AppServices) -> None:
         )
         fills = services.sheet.load_fills()
         if fills:
-            st.dataframe(pd.DataFrame([f.to_sheet_row() for f in fills]), hide_index=True)
+            fill_rows = _sort_latest_first([f.to_sheet_row() for f in fills], "date")
+            st.dataframe(pd.DataFrame(fill_rows), hide_index=True)
         else:
             st.info("기록된 체결(Fill)이 없습니다.")
 
@@ -55,7 +69,7 @@ def render_history(services: AppServices) -> None:
         )
         signals = services.sheet.load_signals()
         if signals:
-            sig_df = pd.DataFrame(signals)
+            sig_df = pd.DataFrame(_sort_latest_first(signals, "ts"))
             if "symbol" in sig_df.columns:
                 def _normalize_sig_symbol(row: pd.Series) -> str:
                     sym = str(row.get("symbol", "")).strip()
@@ -88,6 +102,6 @@ def render_history(services: AppServices) -> None:
         )
         audits = services.sheet.load_audits()
         if audits:
-            st.dataframe(pd.DataFrame(audits), hide_index=True)
+            st.dataframe(pd.DataFrame(_sort_latest_first(audits, "ts")), hide_index=True)
         else:
             st.info("감사 로그가 없습니다.")
