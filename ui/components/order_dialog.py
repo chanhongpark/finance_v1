@@ -11,7 +11,8 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import math
-from typing import Any, Dict, Optional
+from datetime import date
+from typing import Any, Dict, Optional, Sequence
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -33,7 +34,7 @@ from core.algorithms.base import (
 from core.execution.order_service import OrderService
 from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.kis.client import MockKISClient
-from core.ledger.models import Lot, LotMetrics
+from core.ledger.models import Fill, FillSide, Lot, LotMetrics, LotStatus
 from core.market_calendar import kr_after_hours_phase
 from ui.auth import AppServices
 
@@ -92,11 +93,103 @@ def _mark_signal_consumed(signal: Signal) -> None:
     st.session_state[ORDERED_SIGNAL_KEYS] = keys
 
 
+def build_infinite_avg_price_series(
+    dates: pd.Series,
+    lot: Optional[Lot],
+    fills: Sequence[Fill],
+) -> tuple[Optional[pd.Series], Optional[pd.Timestamp]]:
+    """
+    Build a daily running average-price progression series starting from the
+    US Infinite Buying lot's start date (`lot.buy_date`) through the latest chart bar.
+    Returns (avg_series_aligned_to_dates, start_timestamp).
+    """
+    if lot is None or dates.empty:
+        return None, None
+
+    dt_series = pd.to_datetime(dates, errors="coerce")
+    lot_fills = [
+        f for f in fills
+        if f.lot_id == lot.lot_id and int(f.qty or 0) > 0 and float(f.price or 0.0) > 0.0
+    ]
+
+    # Sort chronologically: same-day BUY before SELL (matches ledger calculator)
+    parsed_fills: list[tuple[pd.Timestamp, int, Fill]] = []
+    for f in lot_fills:
+        f_dt = pd.to_datetime(str(f.date or "")[:10], errors="coerce")
+        if pd.notna(f_dt):
+            side_order = 0 if f.side == FillSide.BUY else 1
+            parsed_fills.append((f_dt, side_order, f))
+    parsed_fills.sort(key=lambda x: (x[0], x[1]))
+
+    start_dt = pd.to_datetime(str(lot.buy_date or "")[:10], errors="coerce")
+    if pd.isna(start_dt) and parsed_fills:
+        start_dt = parsed_fills[0][0]
+    if pd.isna(start_dt):
+        return None, None
+
+    # Replay fills to compute end-of-day running average price on each fill date
+    qty = 0
+    cost = 0.0
+    avg_by_date: dict[pd.Timestamp, float] = {}
+    for f_dt, _, f in parsed_fills:
+        f_qty = int(f.qty)
+        f_price = float(f.price)
+        if f.side == FillSide.BUY:
+            cost += f_qty * f_price
+            qty += f_qty
+            if qty > 0:
+                avg_by_date[f_dt] = cost / qty
+        else:
+            if qty > 0:
+                curr_avg = cost / qty
+                sell_q = min(qty, f_qty)
+                qty -= sell_q
+                cost = max(0.0, cost - curr_avg * sell_q)
+                if qty > 0:
+                    avg_by_date[f_dt] = cost / qty
+                else:
+                    cost = 0.0
+
+    lot_avg = float(lot.avg_price or 0.0)
+    if not avg_by_date:
+        if lot_avg <= 0:
+            return None, start_dt
+        avg_by_date[start_dt] = lot_avg
+    else:
+        first_fill_dt = min(avg_by_date)
+        if start_dt < first_fill_dt:
+            avg_by_date[start_dt] = avg_by_date[first_fill_dt]
+
+    sorted_events = sorted(avg_by_date.items(), key=lambda kv: kv[0])
+    values: list[Optional[float]] = []
+    ev_idx = 0
+    curr_val: Optional[float] = None
+    for bar_dt in dt_series:
+        if pd.isna(bar_dt) or bar_dt < start_dt:
+            values.append(None)
+            continue
+        while ev_idx < len(sorted_events) and sorted_events[ev_idx][0] <= bar_dt:
+            curr_val = sorted_events[ev_idx][1]
+            ev_idx += 1
+        values.append(round(curr_val, 4) if curr_val is not None else None)
+
+    # Pin the latest bar to lot.avg_price if it differs (e.g. after KIS avg_price sync)
+    if lot_avg > 0 and values and values[-1] is not None and abs(values[-1] - lot_avg) > 1e-4:
+        values[-1] = round(lot_avg, 4)
+
+    series = pd.Series(values, index=dates.index, dtype="float64")
+    if series.dropna().empty:
+        return None, start_dt
+    return series, start_dt
+
+
 def _build_price_chart(
     df: pd.DataFrame,
     signal: Signal,
     order_price: Optional[float],
     avg_price: Optional[float],
+    infinite_lot: Optional[Lot] = None,
+    infinite_fills: Sequence[Fill] = (),
 ) -> go.Figure:
     meta = signal.metadata or {}
     is_monthly = signal.algo_id in MONTHLY_TREND_ALGO_IDS
@@ -135,6 +228,14 @@ def _build_price_chart(
                     data = data[data["date"] >= min_dt]
                 else:
                     data = tail_df
+            else:
+                data = data.tail(CHART_BARS)
+        elif signal.algo_id == "us_infinite_buying" and infinite_lot is not None and infinite_lot.buy_date:
+            inf_start_dt = pd.to_datetime(str(infinite_lot.buy_date)[:10], errors="coerce")
+            if pd.notna(inf_start_dt):
+                min_dt = inf_start_dt - pd.Timedelta(days=5)
+                sliced = data[data["date"] >= min_dt]
+                data = sliced if not sliced.empty else data.tail(CHART_BARS)
             else:
                 data = data.tail(CHART_BARS)
         else:
@@ -218,6 +319,31 @@ def _build_price_chart(
     else:
         fig.add_trace(go.Scatter(x=data["date"], y=data["ma20"], name="MA20", line=dict(color="#e8a33d", width=1.4)), row=1, col=1)
         fig.add_trace(go.Scatter(x=data["date"], y=data["ma60"], name="MA60", line=dict(color="#8a63d2", width=1.4)), row=1, col=1)
+
+    if signal.algo_id == "us_infinite_buying" and infinite_lot is not None:
+        avg_series, inf_start_dt = build_infinite_avg_price_series(data["date"], infinite_lot, infinite_fills)
+        if avg_series is not None:
+            fig.add_trace(
+                go.Scatter(
+                    x=data["date"],
+                    y=avg_series,
+                    name="평단가 추이",
+                    mode="lines",
+                    line=dict(color="#f97316", width=2.2, shape="hv"),
+                ),
+                row=1,
+                col=1,
+            )
+            if inf_start_dt is not None and not data.empty and data["date"].iloc[0] <= inf_start_dt <= data["date"].iloc[-1]:
+                fig.add_vline(
+                    x=inf_start_dt.timestamp() * 1000,
+                    line=dict(color="#f97316", width=1.1, dash="dot"),
+                    annotation_text=f"시작 {inf_start_dt.strftime('%Y-%m-%d')}",
+                    annotation_position="top right",
+                    annotation_font_color="#f97316",
+                    row=1,
+                    col=1,
+                )
 
     # Cup & Handle pattern overlay (cup zone, handle zone, key contour points, pivot line)
     if isinstance(cup_pat, dict) and cup_pat.get("p1_date") and cup_pat.get("p2_date"):
@@ -333,7 +459,29 @@ def _build_price_chart(
 
 
 def _render_evidence_chart(services: AppServices, signal: Signal, order_price: Optional[float]) -> None:
+    lot: Optional[Lot] = None
+    all_lots = services.sheet.load_lots()
+    if signal.lot_id:
+        lot = next((l for l in all_lots if l.lot_id == signal.lot_id), None)
+    if lot is None and signal.algo_id == "us_infinite_buying":
+        lot = next(
+            (
+                l for l in all_lots
+                if l.status == LotStatus.OPEN
+                and l.qty > 0
+                and l.algo_id == "us_infinite_buying"
+                and l.symbol.strip().upper() == signal.symbol.strip().upper()
+            ),
+            None,
+        )
+
     lookback = MONTHLY_CHART_LOOKBACK_DAYS if signal.algo_id in MONTHLY_TREND_ALGO_IDS else CHART_LOOKBACK_DAYS
+    if signal.algo_id == "us_infinite_buying" and lot is not None and lot.buy_date:
+        start_ts = pd.to_datetime(str(lot.buy_date)[:10], errors="coerce")
+        if pd.notna(start_ts):
+            days_since = (date.today() - start_ts.date()).days
+            lookback = max(lookback, days_since + 30)
+
     try:
         df = services.data_provider.get_daily_ohlcv(
             signal.symbol,
@@ -348,17 +496,30 @@ def _render_evidence_chart(services: AppServices, signal: Signal, order_price: O
         st.caption("차트 데이터가 없습니다.")
         return
 
-    avg_price = None
-    if signal.lot_id:
-        lot = next((l for l in services.sheet.load_lots() if l.lot_id == signal.lot_id), None)
-        if lot is not None:
-            avg_price = float(lot.avg_price or 0) or None
+    avg_price = float(lot.avg_price or 0) or None if lot is not None else None
     if avg_price is None:
         meta_avg = (signal.metadata or {}).get("avg_price")
         if isinstance(meta_avg, (int, float)) and meta_avg > 0:
             avg_price = float(meta_avg)
 
-    st.plotly_chart(_build_price_chart(df, signal, order_price, avg_price), config={"displayModeBar": False})
+    infinite_fills: Sequence[Fill] = ()
+    if signal.algo_id == "us_infinite_buying" and lot is not None:
+        try:
+            infinite_fills = services.sheet.load_fills()
+        except Exception:
+            infinite_fills = ()
+
+    st.plotly_chart(
+        _build_price_chart(
+            df,
+            signal,
+            order_price,
+            avg_price,
+            infinite_lot=lot if signal.algo_id == "us_infinite_buying" else None,
+            infinite_fills=infinite_fills,
+        ),
+        config={"displayModeBar": False},
+    )
 
 
 def build_lot_order_signal(

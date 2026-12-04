@@ -361,3 +361,53 @@ def test_runner_persists_v4_reverse_transition_and_ui_card(tmp_path: Path) -> No
     lines = compute_lot_guidance(final_lot, avg_price=final_lot.avg_price, current_price=50.0, algo_configs={})
     assert any("리버스모드" in ln for ln in lines)
     assert any("복귀" in ln for ln in lines)
+
+
+def test_order_dialog_infinite_avg_price_progression_chart() -> None:
+    from core.ledger.models import Fill, FillSide
+    from ui.components.order_dialog import _build_price_chart, build_infinite_avg_price_series
+
+    dates = pd.date_range("2026-09-15", periods=15, freq="B")
+    df = pd.DataFrame(
+        {
+            "date": [d.strftime("%Y-%m-%d") for d in dates],
+            "open": [60.0] * len(dates),
+            "high": [62.0] * len(dates),
+            "low": [58.0] * len(dates),
+            "close": [60.0 - i * 0.5 for i in range(len(dates))],
+            "volume": [1000] * len(dates),
+        }
+    )
+    lot = Lot(
+        lot_id="lot_inf_chart",
+        symbol="TQQQ",
+        market="US",
+        algo_id="us_infinite_buying",
+        algo_version="4.0.0",
+        buy_date="2026-09-22",
+        qty=15,
+        avg_price=58.0,
+        algo_state={"current_round": 2.0, "division_count": 40, "total_budget_usd": 5000.0},
+    )
+    fills = [
+        Fill("f1", lot.lot_id, FillSide.BUY, "2026-09-22", 10, 60.0, 0.0, 0.0, "O1"),
+        Fill("f2", lot.lot_id, FillSide.BUY, "2026-09-25", 10, 56.0, 0.0, 0.0, "O2"),
+        Fill("f3", lot.lot_id, FillSide.SELL, "2026-09-29", 5, 59.0, 0.0, 0.0, "O3"),
+    ]
+    series, start_dt = build_infinite_avg_price_series(pd.to_datetime(df["date"]), lot, fills)
+    assert series is not None
+    assert start_dt == pd.Timestamp("2026-09-22")
+    # Before start date -> NaN
+    assert pd.isna(series.iloc[0])
+    # On 2026-09-22 -> 60.0, after 2026-09-25 buy -> (600 + 560) / 20 = 58.0, unchanged after partial sell
+    by_date = dict(zip(df["date"], series))
+    assert by_date["2026-09-22"] == pytest.approx(60.0)
+    assert by_date["2026-09-25"] == pytest.approx(58.0)
+    assert by_date["2026-09-29"] == pytest.approx(58.0)
+
+    sig = Signal(
+        SignalAction.BUY, "us_infinite_buying", "4.0.0", "TQQQ", Market.US, PriceType.LOC, 55.0, qty=2, lot_id=lot.lot_id
+    )
+    fig = _build_price_chart(df, sig, order_price=55.0, avg_price=58.0, infinite_lot=lot, infinite_fills=fills)
+    trace_names = [t.name for t in fig.data]
+    assert "평단가 추이" in trace_names
