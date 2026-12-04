@@ -429,11 +429,14 @@ def run_daily_reconciliation(
         logger.warning("%s (user=%s)", reason, ctx.user_id)
         return ReconciliationReport(ts=utc_now_iso(), is_matched=False, skipped_reason=reason)
 
+    target_markets = {str(m).upper() for m in markets}
+
     # Exclude symbols that still have active unsettled orders so reconciliation never creates duplicate manual lots
     active_pending_keys = [
         (po.market.upper(), po.symbol.upper())
         for po in sheet_manager.load_pending_orders(use_cache=False)
         if po.status in {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+        and po.market.upper() in target_markets
     ]
 
     kis_holdings: List[Dict[str, Any]] = []
@@ -454,6 +457,7 @@ def run_daily_reconciliation(
         sheet_lots,
         actor=f"reconciler:{ctx.user_id}",
         exclude_keys=active_pending_keys,
+        markets=markets,
     )
 
     lots_to_upsert = list(report.created_manual_lots) + list(report.closed_duplicate_lots)

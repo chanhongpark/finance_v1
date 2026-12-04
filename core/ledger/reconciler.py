@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from core.ledger.models import AuditRecord, Fill, FillSide, Lot, LotStatus, generate_id, normalize_symbol, utc_now_iso
 from core.ledger.onboarding import register_existing_holding
@@ -47,11 +47,14 @@ def reconcile_holdings(
     sheet_lots: Sequence[Lot],
     actor: str = "reconciler",
     exclude_keys: Sequence[tuple[str, str]] = (),
+    markets: Optional[Sequence[str]] = None,
 ) -> ReconciliationReport:
     """
     Compare KIS actual holdings against Sheet OPEN lots grouped by (market, symbol).
     Symbols in `exclude_keys` (e.g. with unsettled SUBMITTED/PARTIAL pending orders) are skipped.
+    When `markets` is provided, only holdings and lots belonging to those markets are compared.
     """
+    allowed_markets = {str(m).upper() for m in markets} if markets is not None else None
     excluded = {(str(m).upper(), _norm_reconcile_symbol(s, str(m))) for m, s in exclude_keys}
     kis_map: Dict[tuple[str, str], Dict[str, Any]] = {}
     for h in kis_holdings:
@@ -59,6 +62,8 @@ def reconcile_holdings(
         if qty <= 0:
             continue
         mkt = str(h.get("market", "KR")).upper()
+        if allowed_markets is not None and mkt not in allowed_markets:
+            continue
         key = (mkt, _norm_reconcile_symbol(h.get("symbol", ""), mkt))
         if key in excluded:
             continue
@@ -72,6 +77,8 @@ def reconcile_holdings(
     for lot in sheet_lots:
         if lot.status == LotStatus.OPEN and lot.qty > 0:
             mkt = lot.market.upper()
+            if allowed_markets is not None and mkt not in allowed_markets:
+                continue
             key = (mkt, _norm_reconcile_symbol(lot.symbol, mkt))
             if key in excluded:
                 continue

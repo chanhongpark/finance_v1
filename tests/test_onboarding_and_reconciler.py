@@ -527,3 +527,43 @@ def test_partial_then_remaining_merge_passes_ui_guard_and_same_day_sell_and_outl
     assert len(rec_outlier.created_manual_lots) == 1
     assert rec_outlier.created_manual_lots[0].avg_price == 102.0
     assert any(a.action == "RECONCILE_IMPLIED_PRICE_OUTLIER" for a in rec_outlier.audits)
+
+
+def test_reconciliation_filters_by_requested_markets(tmp_path):
+    """US-only reconciliation must ignore KR Sheet lots instead of reporting KIS 0 vs Sheet N."""
+    from core.context import UserContext, UserCredentials
+    from core.execution.runner import run_daily_reconciliation
+    from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+
+    ctx = UserContext("mkt_filter_user", UserCredentials(is_mock=True), "sheet_mkt_filter", base_data_dir=tmp_path / "data")
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+
+    kr_lot, kr_fill, _ = register_existing_holding(
+        symbol="004020", market="KR", qty=14, avg_price=30000.0, algo_id="kr_monthly_trend", algo_version="1.0.0"
+    )
+    us_lot, us_fill, _ = register_existing_holding(
+        symbol="TQQQ", market="US", qty=10, avg_price=50.0, algo_id="us_infinite_buying", algo_version="4.0.0"
+    )
+    sheet.upsert_lots([kr_lot, us_lot])
+    sheet.append_fills([kr_fill, us_fill])
+
+    # 1. Direct reconcile_holdings with markets=("US",) ignores KR lots
+    direct = reconcile_holdings(
+        [{"symbol": "TQQQ", "market": "US", "qty": 10, "avg_price": 50.0}],
+        sheet_lots=[kr_lot, us_lot],
+        markets=("US",),
+    )
+    assert direct.is_matched
+    assert direct.discrepancies == []
+
+    # 2. run_daily_reconciliation with markets=("US",) only queries US and must NOT trip kill-switch on KR lots
+    class _USOnlyKIS:
+        def inquire_balance(self, market: str = "KR"):
+            if market.upper() == "US":
+                return [{"symbol": "TQQQ", "market": "US", "qty": 10, "avg_price": 50.0}]
+            raise AssertionError("KR balance should not be queried for markets=('US',)")
+
+    report = run_daily_reconciliation(ctx, sheet, _USOnlyKIS(), markets=("US",))
+    assert report.is_matched
+    assert report.discrepancies == []
+    assert sheet.load_user_settings().trading_halted is False
