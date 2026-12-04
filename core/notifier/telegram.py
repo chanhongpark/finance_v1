@@ -61,3 +61,31 @@ class TelegramNotifier:
 
     def notify_error(self, context_label: str, error_msg: str) -> bool:
         return self.send_text(f"⚠️ [오류] {context_label}\n{error_msg}")
+
+    def send_test_message(self, text: str = "🔔 텔레그램 알림 테스트 메시지입니다.") -> tuple[bool, str]:
+        """Send a live test message and return (ok, diagnostic_message) without exposing the bot token."""
+        if not self.is_configured:
+            return False, "TELEGRAM_BOT_TOKEN 또는 TELEGRAM_CHAT_ID가 설정되지 않았습니다."
+        prefix = f"[{self.ctx.user_id} | {'모의' if self.ctx.is_mock else '실전'}]\n"
+        full_msg = prefix + text
+        self.sent_messages.append(full_msg)
+        if self.dry_run:
+            return True, "테스트 발송 성공 (dry_run)"
+
+        url = f"https://api.telegram.org/bot{self.ctx.credentials.telegram_bot_token}/sendMessage"
+        try:
+            resp = requests.post(
+                url,
+                json={"chat_id": self.ctx.credentials.telegram_chat_id, "text": full_msg},
+                timeout=8.0,
+            )
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            if resp.status_code == 200 and body.get("ok"):
+                return True, "텔레그램 테스트 메시지를 전송했습니다."
+            desc = body.get("description") or f"HTTP {resp.status_code}"
+            return False, f"텔레그램 전송 실패 ({resp.status_code}): {desc}"
+        except Exception as exc:
+            return False, f"텔레그램 연결 오류 ({type(exc).__name__})"

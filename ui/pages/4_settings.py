@@ -89,6 +89,19 @@ def render_settings(services: AppServices) -> None:
     fund_ok = getattr(services.data_provider, "fundamental_provider", None) is not None
     (st.success if fund_ok else st.warning)(f"후지모토 3증 필터 데이터 소스: {fund_status}")
 
+    tg_configured = bool(getattr(services.notifier, "is_configured", False))
+    t1, t2 = st.columns([3, 1])
+    if tg_configured:
+        t1.caption("텔레그램 알림이 연결되어 있습니다.")
+    else:
+        t1.caption("텔레그램 알림 미설정 (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` 확인 필요)")
+    if t2.button("🔔 텔레그램 테스트 발송", use_container_width=True, disabled=not tg_configured):
+        ok, detail = services.notifier.send_test_message()
+        if ok:
+            st.success(f"✅ {detail}")
+        else:
+            st.error(f"❌ {detail}")
+
     st.subheader("2. 알고리즘 활성화 및 파라미터 Override")
     algo_cfgs = services.sheet.load_algorithm_configs()
     raw_settings = services.sheet.load_raw_settings()
