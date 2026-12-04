@@ -522,14 +522,27 @@ def _render_evidence_chart(services: AppServices, signal: Signal, order_price: O
 
     infinite_fills: Sequence[Any] = ()
     if signal.algo_id == "us_infinite_buying" and lot is not None:
-        # Prefer actual KIS execution history since lot.buy_date for true held-stock avg progression;
-        # fall back to Sheet Fills if KIS inquiry is unavailable or returns no fills for this symbol.
+        # Prefer KIS CTOS4001R period transaction history (covers full range since lot.buy_date;
+        # TTTS3035R inquire-ccnl only returns the current week), then fall back to inquire_ccnl / Sheet Fills.
         kis_rows: list[Dict[str, Any]] = []
-        if hasattr(services, "kis") and services.kis is not None and hasattr(services.kis, "inquire_ccnl"):
+        kis_client = getattr(services, "kis", None)
+        sym_u = signal.symbol.strip().upper()
+        if kis_client is not None and hasattr(kis_client, "inquire_us_period_transactions"):
             try:
-                ccnl_days = max(30, lookback)
-                raw_ccnl = services.kis.inquire_ccnl(market=signal.market.value, lookback_days=ccnl_days)
-                sym_u = signal.symbol.strip().upper()
+                start_ymd = str(lot.buy_date or "")[:10].replace("-", "")
+                end_ymd = date.today().strftime("%Y%m%d")
+                raw_period = kis_client.inquire_us_period_transactions(
+                    symbol=sym_u, start_date=start_ymd, end_date=end_ymd
+                )
+                kis_rows = [
+                    r for r in (raw_period or [])
+                    if int(r.get("filled_qty", 0) or 0) > 0 and float(r.get("avg_price", 0.0) or 0.0) > 0.0
+                ]
+            except Exception:
+                kis_rows = []
+        if not kis_rows and kis_client is not None and hasattr(kis_client, "inquire_ccnl"):
+            try:
+                raw_ccnl = kis_client.inquire_ccnl(market=signal.market.value, lookback_days=max(30, lookback))
                 kis_rows = [
                     r for r in (raw_ccnl or [])
                     if str(r.get("symbol", "") or "").strip().upper() == sym_u

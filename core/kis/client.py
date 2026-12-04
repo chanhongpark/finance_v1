@@ -567,6 +567,75 @@ class KISClient:
             for r in rows
         ]
 
+    def inquire_us_period_transactions(
+        self,
+        symbol: str = "",
+        start_date: str = "",
+        end_date: str = "",
+    ) -> List[Dict[str, Any]]:
+        """
+        Query full overseas stock period transaction history via CTOS4001R/VCTS4001R
+        (`/uapi/overseas-stock/v1/trading/inquire-period-trans`).
+        Unlike TTTS3035R (`inquire-ccnl`, which only returns the current week),
+        CTOS4001R returns the complete history across `start_date`..`end_date` (YYYYMMDD or YYYY-MM-DD).
+        """
+        now_dt = datetime.now()
+        s_dt = (start_date or (now_dt - timedelta(days=90)).strftime("%Y%m%d")).replace("-", "")[:8]
+        e_dt = (end_date or now_dt.strftime("%Y%m%d")).replace("-", "")[:8]
+        sym_u = str(symbol or "").strip().upper()
+
+        tr_id = "VCTS4001R" if self.ctx.is_mock else "CTOS4001R"
+        url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-period-trans"
+        params = {
+            "CANO": self.ctx.credentials.account_prefix,
+            "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
+            "ERLM_STRT_DT": s_dt,
+            "ERLM_END_DT": e_dt,
+            "OVRS_EXCG_CD": "",
+            "PDNO": sym_u,
+            "SLL_BUY_DVSN_CD": "00",
+            "LOAN_DVSN_CD": "",
+            "CTX_AREA_FK100": "",
+            "CTX_AREA_NK100": "",
+        }
+        rows, _ = self._paged_get(url, tr_id, params, ("CTX_AREA_FK100", "CTX_AREA_NK100"), "output1")
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item_sym = str(r.get("pdno", r.get("symb", "")) or "").strip().upper()
+            if sym_u and item_sym and item_sym != sym_u:
+                continue
+            code = str(r.get("sll_buy_dvsn_cd", "") or "").strip()
+            name = str(r.get("sll_buy_dvsn_name", "") or "").strip()
+            if code in ("02", "2") or "매수" in name:
+                side = "BUY"
+            elif code in ("01", "1") or "매도" in name:
+                side = "SELL"
+            else:
+                continue
+            raw_dt = str(r.get("trad_dt", r.get("ord_dt", "")) or "").strip()
+            fmt_dt = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) == 8 and raw_dt.isdigit() else raw_dt
+            filled_qty = int(float(r.get("ccld_qty") or r.get("ft_ccld_qty") or 0))
+            avg_price = float(
+                r.get("ft_ccld_unpr2")
+                or r.get("ft_ccld_unpr")
+                or r.get("ovrs_stck_ccld_unpr")
+                or 0.0
+            )
+            if filled_qty <= 0 or avg_price <= 0:
+                continue
+            out.append(
+                {
+                    "order_no": str(r.get("odno", r.get("ord_no", "")) or "").strip(),
+                    "ord_dt": fmt_dt,
+                    "symbol": item_sym,
+                    "side": side,
+                    "filled_qty": filled_qty,
+                    "avg_price": avg_price,
+                }
+            )
+        return out
+
 
 class MockKISClient:
     """In-memory mock KIS client for offline/unit/E2E testing without live broker calls."""
