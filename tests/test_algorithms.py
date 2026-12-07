@@ -343,3 +343,68 @@ def test_screening_skips_fujimoto_signal_with_pending_order(tmp_path) -> None:
     ])
     result = _screen(tmp_path / "b")
     assert not any(s.symbol == "MSFT" and s.algo_id == "us_fujimoto_126" for s in result["buy"])
+
+
+def test_monthly_trend_and_cup_and_handle_skip_when_lot_held(monkeypatch) -> None:
+    # 1. Monthly Trend (KR & US)
+    monthly_df = pd.DataFrame(
+        [
+            {"date": f"2025-{m:02d}-28", "open": 90.0, "high": 95.0, "low": 88.0, "close": 90.0, "volume": 10000}
+            for m in range(1, 12)
+        ]
+        + [
+            {"date": "2025-12-28", "open": 90.0, "high": 102.0, "low": 89.0, "close": 101.0, "volume": 12000},
+        ]
+    )
+    for algo_id, sym, mkt in [("kr_monthly_trend", "005930", "KR"), ("us_monthly_trend", "AAPL", "US")]:
+        algo = default_registry.require(algo_id)
+        assert algo.evaluate_entry(sym, monthly_df) is not None
+        held = Lot("l_mt", sym, mkt, algo_id, "1.0.0", "2025-12-28", qty=5, avg_price=101.0)
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, monthly_df, extra={"existing_lot": held, "diagnostics": sink}) is None
+        assert any("이미 보유 중" in n for n in sink["notes"])
+
+    # 2. Cup & Handle (KR & US)
+    base = date(2026, 1, 2)
+    cup_df = pd.DataFrame(
+        [
+            {
+                "date": (base + timedelta(days=i)).strftime("%Y-%m-%d"),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0 if i < 39 else 102.5,
+                "volume": 10000 if i < 39 else 30000,
+            }
+            for i in range(40)
+        ]
+    )
+    fake_pattern = {
+        "is_pattern": True,
+        "is_breakout": True,
+        "status": "breakout",
+        "vol_ratio": 2.5,
+        "pivot_price": 100.0,
+        "target_price": 115.0,
+        "stop_loss_price": 95.0,
+        "p1_date": "2026-01-05",
+        "p1_price": 100.0,
+        "cup_low_date": "2026-01-20",
+        "cup_low_price": 85.0,
+        "p2_date": "2026-02-02",
+        "p2_price": 100.0,
+        "handle_low_date": "2026-02-07",
+        "handle_low_price": 96.0,
+        "breakout_date": "2026-02-10",
+        "cup_depth_pct": 15.0,
+        "handle_depth_pct": 4.0,
+        "score": 85.0,
+    }
+    monkeypatch.setattr("core.algorithms.kr_cup_and_handle.detect_cup_and_handle", lambda **_kw: fake_pattern)
+    for algo_id, sym, mkt in [("kr_cup_and_handle", "005930", "KR"), ("us_cup_and_handle", "NVDA", "US")]:
+        algo = default_registry.require(algo_id)
+        assert algo.evaluate_entry(sym, cup_df) is not None
+        held = Lot("l_ch", sym, mkt, algo_id, "1.0.0", "2026-03-01", qty=3, avg_price=102.5)
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, cup_df, extra={"existing_lot": held, "diagnostics": sink}) is None
+        assert any("이미 보유 중" in n for n in sink["notes"])

@@ -71,6 +71,10 @@ class KRMonthlyTrendAlgorithm(Algorithm):
         extra: Optional[Dict[str, Any]] = None,
     ) -> Optional[Signal]:
         p = self.merge_params(params)
+        existing_lot = (extra or {}).get("existing_lot")
+        if existing_lot is not None and int(getattr(existing_lot, "qty", 0) or 0) > 0:
+            self._diag(extra, note="이미 보유 중 → 중복 매수 제외")
+            return None
         sma_period = int(p["monthly_sma_period"])
         monthly = self._get_monthly_df(data, extra)
         if monthly.empty or len(monthly) < sma_period + 1:

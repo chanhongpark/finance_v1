@@ -66,6 +66,10 @@ class KRCupAndHandleAlgorithm(Algorithm):
         extra: Optional[Dict[str, Any]] = None,
     ) -> Optional[Signal]:
         p = self.merge_params(params)
+        existing_lot = (extra or {}).get("existing_lot")
+        if existing_lot is not None and int(getattr(existing_lot, "qty", 0) or 0) > 0:
+            self._diag(extra, note="이미 보유 중 → 중복 매수 제외")
+            return None
         df = calculate_technical_indicators(data, min_bars=35)
         if df is None or len(df) < 35:
             self._diag(extra, note=f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < 35봉)")
