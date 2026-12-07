@@ -401,3 +401,88 @@ def test_order_dialog_phase_transition_blocks_click_and_refreshes_options(tmp_pa
     assert not at.exception
     assert len(kis.placed_orders) == 1
     assert kis.placed_orders[0]["price_type"] == PriceType.AFTER_MARKET_LIMIT.value
+
+
+def test_cup_and_handle_pattern_persisted_on_buy_and_preserved_on_exit_and_chart(tmp_path):
+    """Cup & Handle pattern metadata must survive BUY fill -> lot.algo_state -> order dialog & exit signal."""
+    from core.algorithms.base import Signal
+    from core.algorithms.kr_cup_and_handle import KRCupAndHandleAlgorithm
+
+    ctx = UserContext(
+        "u_cup",
+        UserCredentials(is_mock=True),
+        "sheet_cup",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data",
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis)
+
+    ohlcv = _sample_ohlcv(120, base=70_000.0)
+    cup_pat = {
+        "p1_date": ohlcv["date"].iloc[20],
+        "p1_price": 75_000.0,
+        "cup_low_date": ohlcv["date"].iloc[45],
+        "cup_low_price": 66_000.0,
+        "p2_date": ohlcv["date"].iloc[75],
+        "p2_price": 74_800.0,
+        "handle_low_date": ohlcv["date"].iloc[85],
+        "handle_low_price": 72_000.0,
+        "breakout_date": ohlcv["date"].iloc[90],
+        "pivot_price": 75_000.0,
+        "cup_depth_pct": 12.0,
+        "handle_depth_pct": 3.7,
+    }
+    buy_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="kr_cup_and_handle",
+        algo_version="1.0.0",
+        symbol="005930",
+        market=Market.KR,
+        price_type=PriceType.LIMIT,
+        price=75_500.0,
+        qty=5,
+        metadata={
+            "target_price": 84_000.0,
+            "stop_loss_price": 71_000.0,
+            "pivot_price": 75_000.0,
+            "cup_pattern": cup_pat,
+        },
+    )
+
+    outcome = svc.execute_signal(buy_sig, user_confirmed=True)
+    assert outcome.executed
+    lots = sheet.load_lots()
+    assert len(lots) == 1
+    lot = lots[0]
+    assert lot.algo_state["pivot_price"] == 75_000.0
+    assert lot.algo_state["cup_pattern"] == cup_pat
+    assert lot.algo_state["target_price"] == 84_000.0
+    assert lot.algo_state["stop_loss_price"] == 71_000.0
+
+    # Dashboard "주문 확인" signal builder must carry cup_pattern & pivot_price and render cup overlay
+    sell_dialog_sig = build_lot_order_signal(
+        lot=lot,
+        metrics=_metrics_for(lot),
+        current_price=78_000.0,
+        algo_configs={},
+        global_hard_stop_loss_pct=-0.15,
+    )
+    assert sell_dialog_sig.metadata["pivot_price"] == 75_000.0
+    assert sell_dialog_sig.metadata["cup_pattern"] == cup_pat
+    fig = _build_price_chart(ohlcv, sell_dialog_sig, sell_dialog_sig.price, lot.avg_price)
+    trace_names = [getattr(t, "name", "") for t in fig.data]
+    assert any("컵앤핸들" in n for n in trace_names)
+
+    # Algorithm evaluate_exit() must also preserve cup_pattern & pivot_price in SELL Signal.metadata
+    exit_df = ohlcv.copy()
+    exit_df.loc[exit_df.index[-1], "close"] = 85_000.0  # hits target_price
+    algo = KRCupAndHandleAlgorithm()
+    exit_sig = algo.evaluate_exit(lot, exit_df)
+    assert exit_sig is not None
+    assert exit_sig.metadata["pivot_price"] == 75_000.0
+    assert exit_sig.metadata["cup_pattern"] == cup_pat
+    assert exit_sig.metadata["target_price"] == 84_000.0
+    assert exit_sig.metadata["stop_loss_price"] == 71_000.0

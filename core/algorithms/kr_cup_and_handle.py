@@ -221,6 +221,17 @@ class KRCupAndHandleAlgorithm(Algorithm):
         if not reason:
             return None
 
+        state = lot.algo_state or {}
+        exit_meta: Dict[str, Any] = {}
+        if custom_target > 0:
+            exit_meta["target_price"] = custom_target
+        if custom_stop > 0:
+            exit_meta["stop_loss_price"] = custom_stop
+        if state.get("pivot_price"):
+            exit_meta["pivot_price"] = float(state["pivot_price"])
+        if isinstance(state.get("cup_pattern"), dict):
+            exit_meta["cup_pattern"] = dict(state["cup_pattern"])
+
         return Signal(
             action=SignalAction.SELL,
             algo_id=self.id,
@@ -235,6 +246,7 @@ class KRCupAndHandleAlgorithm(Algorithm):
             score=100.0,
             reason_text=reason,
             lot_id=lot.lot_id,
+            metadata=exit_meta,
         )
 
 

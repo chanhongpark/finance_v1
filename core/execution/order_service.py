@@ -1118,6 +1118,10 @@ class OrderService:
             updated["target_price"] = signal.metadata["target_price"]
         if "stop_loss_price" in signal.metadata:
             updated["stop_loss_price"] = signal.metadata["stop_loss_price"]
+        if "pivot_price" in signal.metadata and signal.metadata["pivot_price"] is not None:
+            updated["pivot_price"] = signal.metadata["pivot_price"]
+        if isinstance(signal.metadata.get("cup_pattern"), dict):
+            updated["cup_pattern"] = dict(signal.metadata["cup_pattern"])
         return updated
 
     def _record_signal(self, signal: Signal, decision: str) -> None:
