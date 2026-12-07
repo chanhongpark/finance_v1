@@ -192,6 +192,16 @@ class KISClient:
             tr_cont = "N"
         raise RuntimeError(f"KIS {tr_id} pagination exceeded {max_pages} pages; refusing truncated result")
 
+    @staticmethod
+    def _apply_kis_sign(value: float, sign: str) -> float:
+        if sign in {"4", "5"} and value > 0:
+            return -value
+        if sign in {"1", "2"} and value < 0:
+            return abs(value)
+        if sign == "3":
+            return 0.0
+        return value
+
     def get_current_price(self, symbol: str, market: str = "KR", exchange: str = "NAS") -> Optional[Dict[str, Any]]:
         """Fetch real-time quote for a single symbol (Stage 2 only)."""
         if market.upper() == "KR":
@@ -205,6 +215,27 @@ class KISClient:
             price = float(out.get("stck_prpr", 0) or 0)
             if price <= 0:
                 return None
+
+            sign = str(out.get("prdy_vrss_sign", "") or "").strip()
+            prev_close = float(out.get("stck_sdpr", 0) or 0)
+            raw_change = out.get("prdy_vrss")
+            raw_change_pct = out.get("prdy_ctrt")
+
+            day_change: Optional[float] = None
+            if raw_change not in (None, ""):
+                day_change = self._apply_kis_sign(float(raw_change), sign)
+            elif prev_close > 0:
+                day_change = price - prev_close
+
+            if prev_close <= 0 and day_change is not None:
+                prev_close = price - day_change
+
+            day_change_pct: Optional[float] = None
+            if raw_change_pct not in (None, ""):
+                day_change_pct = self._apply_kis_sign(float(raw_change_pct), sign)
+            elif day_change is not None and prev_close > 0:
+                day_change_pct = (day_change / prev_close) * 100.0
+
             return {
                 "symbol": symbol,
                 "price": price,
@@ -212,6 +243,9 @@ class KISClient:
                 "high": float(out.get("stck_hgpr", price) or price),
                 "low": float(out.get("stck_lwpr", price) or price),
                 "volume": float(out.get("acml_vol", 0) or 0),
+                "prev_close": prev_close,
+                "day_change": day_change,
+                "day_change_pct": day_change_pct,
             }
 
         sym = symbol.upper()
@@ -233,6 +267,20 @@ class KISClient:
             price = float(out.get("last", 0) or out.get("base", 0) or 0)
             if price > 0:
                 self._us_exchange_cache[sym] = excd
+                prev_close = float(out.get("base", 0) or 0)
+                sign = str(out.get("sign", "") or "").strip()
+                day_change = None
+                day_change_pct = None
+                if prev_close > 0:
+                    day_change = price - prev_close
+                    day_change_pct = (day_change / prev_close) * 100.0
+                else:
+                    raw_diff = out.get("diff")
+                    raw_rate = out.get("rate")
+                    if raw_diff not in (None, ""):
+                        day_change = self._apply_kis_sign(float(raw_diff), sign)
+                    if raw_rate not in (None, ""):
+                        day_change_pct = self._apply_kis_sign(float(raw_rate), sign)
                 return {
                     "symbol": sym,
                     "exchange": excd,
@@ -241,7 +289,9 @@ class KISClient:
                     "high": float(out.get("high", price) or price),
                     "low": float(out.get("low", price) or price),
                     "volume": float(out.get("tvol", 0) or 0),
-                    "prev_close": float(out.get("base", 0) or 0),
+                    "prev_close": prev_close,
+                    "day_change": day_change,
+                    "day_change_pct": day_change_pct,
                 }
         return None
 

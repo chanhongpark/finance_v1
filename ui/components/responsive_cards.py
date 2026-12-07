@@ -3,7 +3,7 @@ Mobile-friendly card view renderer for Lots and Signals (R3.5).
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -201,6 +201,64 @@ def _format_symbol_title(symbol: str, market: str, symbol_name: Optional[str]) -
     return f"{sym} ({name})"
 
 
+_UP_COLOR = "#d6334c"
+_DOWN_COLOR = "#2f6fdb"
+_FLAT_COLOR = "#6b7280"
+_CHANGE_EPS = 1e-9
+
+
+def format_current_price_display(
+    current_price: Optional[float],
+    is_kr: bool,
+    day_change: Optional[float] = None,
+    day_change_pct: Optional[float] = None,
+) -> Tuple[str, str, Optional[str]]:
+    """
+    Format current price and previous-day change for a holding card.
+    Returns `(price_text, change_text, color_hex_or_none)` using Korean market convention
+    (red for up, blue for down, gray for flat).
+    """
+    if current_price is None or current_price <= 0:
+        return "-", "", None
+
+    price_fmt = "{:,.0f}" if is_kr else "{:,.2f}"
+    price_text = price_fmt.format(current_price)
+
+    if day_change is None and day_change_pct is None:
+        return price_text, "", None
+
+    ref = day_change if day_change is not None else float(day_change_pct or 0.0)
+    if ref > _CHANGE_EPS:
+        color, arrow = _UP_COLOR, "▲"
+    elif ref < -_CHANGE_EPS:
+        color, arrow = _DOWN_COLOR, "▼"
+    else:
+        color, arrow = _FLAT_COLOR, ""
+
+    chg_part = ""
+    if day_change is not None:
+        amt = 0.0 if abs(day_change) <= _CHANGE_EPS else abs(day_change)
+        chg_part = f"{arrow}{price_fmt.format(amt)}"
+
+    pct_part = ""
+    if day_change_pct is not None:
+        if abs(day_change_pct) <= _CHANGE_EPS:
+            pct_part = "(0.00%)"
+        else:
+            pct_part = f"({day_change_pct:+.2f}%)"
+
+    if chg_part and pct_part:
+        change_text = f"{chg_part} {pct_part}"
+    elif chg_part:
+        change_text = chg_part
+    elif pct_part:
+        change_text = f"{arrow}{pct_part}" if arrow else pct_part
+    else:
+        change_text = ""
+
+    return price_text, change_text, color
+
+
 def render_lot_card(
     lot: Lot,
     metrics: LotMetrics,
@@ -209,6 +267,8 @@ def render_lot_card(
     on_order_click: Optional[Callable[[Lot], None]] = None,
     symbol_name: Optional[str] = None,
     guidance_items: Optional[List[str]] = None,
+    day_change: Optional[float] = None,
+    day_change_pct: Optional[float] = None,
 ) -> None:
     eval_price = current_price if (current_price and current_price > 0) else metrics.avg_price
     unrealized_pnl = (eval_price - metrics.avg_price) * metrics.remaining_qty
@@ -237,8 +297,19 @@ def render_lot_card(
         price_fmt = "{:,.0f}" if is_kr else "{:,.2f}"
         pnl_fmt = "{:+,.0f}" if is_kr else "{:+,.2f}"
         has_live = current_price is not None and current_price > 0
-        pnl_color = "#d6334c" if unrealized_pnl > 0 else ("#2f6fdb" if unrealized_pnl < 0 else "#6b7280")
-        curr_txt = price_fmt.format(eval_price) if has_live else "-"
+        pnl_color = _UP_COLOR if unrealized_pnl > 0 else (_DOWN_COLOR if unrealized_pnl < 0 else _FLAT_COLOR)
+        curr_txt, day_chg_txt, curr_color = format_current_price_display(
+            current_price=current_price,
+            is_kr=is_kr,
+            day_change=day_change,
+            day_change_pct=day_change_pct,
+        )
+        curr_style = f' style="color:{curr_color};"' if curr_color else ""
+        curr_html = (
+            f'<b{curr_style}>{curr_txt} <span style="font-size:0.80rem;font-weight:600;">{day_chg_txt}</span></b>'
+            if day_chg_txt
+            else f"<b{curr_style}>{curr_txt}</b>"
+        )
         pnl_txt = f"{pnl_fmt.format(unrealized_pnl)} ({unrealized_pct:+.2f}%)" if has_live else "-"
 
         st.markdown(
@@ -246,7 +317,7 @@ def render_lot_card(
             <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:baseline;font-size:0.86rem;line-height:1.4;margin:2px 0 4px 0;">
                 <span><span style="color:#6b7280;">잔량</span> <b>{metrics.remaining_qty:,}주</b></span>
                 <span><span style="color:#6b7280;">평단가</span> <b>{price_fmt.format(metrics.avg_price)}</b></span>
-                <span><span style="color:#6b7280;">현재가</span> <b>{curr_txt}</b></span>
+                <span><span style="color:#6b7280;">현재가</span> {curr_html}</span>
                 <span><span style="color:#6b7280;">평가손익</span> <b style="color:{pnl_color};">{pnl_txt}</b></span>
                 <span><span style="color:#6b7280;">실현손익</span> <b>{pnl_fmt.format(metrics.realized_pnl)}</b></span>
             </div>

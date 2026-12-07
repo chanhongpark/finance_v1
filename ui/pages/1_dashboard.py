@@ -22,8 +22,33 @@ from ui.components.responsive_cards import compute_lot_guidance, render_lot_card
 _KST = ZoneInfo("Asia/Seoul")
 _PRICE_REFRESH_INTERVAL = "60s"
 _PENDING_DIALOG_KEY = "_dashboard_pending_dialog"
-# {(market, symbol): (price, fetched_at_kst)} — last fetched quote, reused while the market is closed
+# {(market, symbol): {"price": float, "day_change": float|None, "day_change_pct": float|None, "fetched_at": datetime}}
 _PRICE_CACHE_KEY = "_dashboard_live_price_cache"
+
+
+def _extract_quote_info(quote: dict | None) -> tuple[float, float | None, float | None]:
+    """Extract `(price, day_change, day_change_pct)` from a KIS/provider live quote dict."""
+    if not quote:
+        return 0.0, None, None
+    price = float(quote.get("price", 0.0) or 0.0)
+    if price <= 0:
+        return 0.0, None, None
+
+    prev_close = float(quote.get("prev_close", 0.0) or 0.0)
+    raw_change = quote.get("day_change")
+    raw_change_pct = quote.get("day_change_pct")
+
+    day_change: float | None = float(raw_change) if raw_change is not None else None
+    if day_change is None and prev_close > 0:
+        day_change = price - prev_close
+
+    day_change_pct: float | None = float(raw_change_pct) if raw_change_pct is not None else None
+    if day_change_pct is None and day_change is not None:
+        base = prev_close if prev_close > 0 else (price - day_change)
+        if base > 0:
+            day_change_pct = (day_change / base) * 100.0
+
+    return price, day_change, day_change_pct
 
 _DASHBOARD_COMPACT_CSS = """
 <style>
@@ -174,28 +199,46 @@ def _render_live_price_section(
         "KR": is_market_regular_session_open("KR") or kr_after_hours_phase() is not None,
         "US": is_market_regular_session_open("US"),
     }
-    price_cache: dict[tuple[str, str], tuple[float, datetime]] = st.session_state.setdefault(_PRICE_CACHE_KEY, {})
-    live_prices: dict[tuple[str, str], float] = {}
+    price_cache: dict[tuple[str, str], dict] = st.session_state.setdefault(_PRICE_CACHE_KEY, {})
+    live_quotes: dict[tuple[str, str], dict] = {}
     failed = 0
     for lot in [*kr_open, *us_open]:
         key = (lot.market.upper(), lot.symbol)
-        if key in live_prices:
+        if key in live_quotes:
             continue
-        cached = price_cache.get(key)
-        if cached is not None and cached[0] > 0 and not session_open.get(key[0], False):
-            live_prices[key] = cached[0]
+        raw_cached = price_cache.get(key)
+        cached = raw_cached if isinstance(raw_cached, dict) else None
+        if cached is not None and float(cached.get("price", 0.0) or 0.0) > 0 and not session_open.get(key[0], False):
+            live_quotes[key] = cached
             continue
         quote = services.data_provider.get_live_quote(lot.symbol, market=lot.market)
-        price = float(quote.get("price", 0.0) or 0.0) if quote else 0.0
+        price, day_change, day_change_pct = _extract_quote_info(quote)
         if price > 0:
-            price_cache[key] = (price, now)
-            live_prices[key] = price
+            entry = {
+                "price": price,
+                "day_change": day_change,
+                "day_change_pct": day_change_pct,
+                "fetched_at": now,
+            }
+            price_cache[key] = entry
+            live_quotes[key] = entry
         else:
             failed += 1
-            live_prices[key] = cached[0] if cached is not None else 0.0
+            if cached is not None:
+                live_quotes[key] = cached
+            elif isinstance(raw_cached, tuple) and raw_cached:
+                live_quotes[key] = {"price": float(raw_cached[0] or 0.0), "day_change": None, "day_change_pct": None}
+            else:
+                live_quotes[key] = {"price": 0.0, "day_change": None, "day_change_pct": None}
 
     def _market_status(mkt: str, flag: str, lots_in_market: list) -> str:
-        times = [price_cache[(mkt, l.symbol)][1] for l in lots_in_market if (mkt, l.symbol) in price_cache]
+        times = []
+        for l in lots_in_market:
+            entry = price_cache.get((mkt, l.symbol))
+            if isinstance(entry, dict) and isinstance(entry.get("fetched_at"), datetime):
+                times.append(entry["fetched_at"])
+            elif isinstance(entry, tuple) and len(entry) >= 2 and isinstance(entry[1], datetime):
+                times.append(entry[1])
         last = max(times).strftime("%m-%d %H:%M:%S") if times else "-"
         state = "장중 · 1분마다 갱신" if session_open[mkt] else "장 마감 · 조회 중지"
         return f"{flag} {last} ({state})"
@@ -210,9 +253,9 @@ def _render_live_price_section(
 
     tab_kr, tab_us = st.tabs([f"🇰🇷 한국 주식 ({len(kr_open)})", f"🇺🇸 미국 주식 ({len(us_open)})"])
     with tab_kr:
-        _render_market_section(services, "KR", lots, fills, kr_open, live_prices, algo_configs, global_hard_stop_loss_pct)
+        _render_market_section(services, "KR", lots, fills, kr_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
     with tab_us:
-        _render_market_section(services, "US", lots, fills, us_open, live_prices, algo_configs, global_hard_stop_loss_pct)
+        _render_market_section(services, "US", lots, fills, us_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
 
 
 def _render_market_section(
@@ -221,7 +264,7 @@ def _render_market_section(
     all_lots: list,
     fills: list,
     open_lots: list,
-    live_prices: dict[tuple[str, str], float],
+    live_quotes: dict[tuple[str, str], dict],
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
 ) -> None:
@@ -233,7 +276,7 @@ def _render_market_section(
     lot_metrics_list = [(lot, recalculate_lot_from_fills(lot, fills)) for lot in open_lots]
     total_invested = sum(m.remaining_qty * m.avg_price for _, m in lot_metrics_list)
     total_eval = sum(
-        (live_prices.get((lot.market.upper(), lot.symbol), 0.0) or m.avg_price) * m.remaining_qty
+        (float(live_quotes.get((lot.market.upper(), lot.symbol), {}).get("price", 0.0) or 0.0) or m.avg_price) * m.remaining_qty
         for lot, m in lot_metrics_list
     )
     total_unrealized = total_eval - total_invested
@@ -257,7 +300,10 @@ def _render_market_section(
         )
     else:
         for lot, metrics in lot_metrics_list:
-            curr_price = live_prices.get((lot.market.upper(), lot.symbol), 0.0)
+            q_info = live_quotes.get((lot.market.upper(), lot.symbol), {})
+            curr_price = float(q_info.get("price", 0.0) or 0.0)
+            day_change = q_info.get("day_change")
+            day_change_pct = q_info.get("day_change_pct")
             cached_df = services.data_provider.cache.load_ohlcv(lot.market, lot.symbol)
             guidance = compute_lot_guidance(
                 lot=lot,
@@ -289,6 +335,8 @@ def _render_market_section(
                 lot=lot,
                 metrics=metrics,
                 current_price=curr_price if curr_price > 0 else None,
+                day_change=day_change,
+                day_change_pct=day_change_pct,
                 on_map_click=lambda target_lot: _request_dialog(
                     lambda: open_lot_editor_dialog(services, manual_lot=target_lot)
                 ),
