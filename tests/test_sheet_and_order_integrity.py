@@ -670,6 +670,86 @@ def test_us_unfilled_sell_expires_immediately_after_1630_et(tmp_path: Path, monk
     assert sheet.load_pending_orders(use_cache=False)[0].status == PendingOrderStatus.EXPIRED
 
 
+def test_us_inquire_ccnl_leaves_odno_blank_and_uses_kst_end_date(tmp_path: Path, monkeypatch) -> None:
+    """US TTTS3035R must leave ODNO blank (Python matches order_no) and query ORD_END_DT in KST."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from core.kis.client import KISClient
+
+    ctx = UserContext(
+        "u_us_ccnl",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_us_ccnl",
+        base_data_dir=tmp_path / "data",
+    )
+    client = KISClient(ctx, calls_per_second=1000.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+
+    # Simulate 2026-12-08 07:05 KST (2026-12-07 22:05 UTC)
+    kst = ZoneInfo("Asia/Seoul")
+    monkeypatch.setattr("core.kis.client.market_now", lambda m: datetime(2026, 12, 8, 7, 5, tzinfo=kst))
+
+    captured: list[dict[str, Any]] = []
+
+    class DummyResp:
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"rt_cd": "0", "output": []}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        captured.append({"url": url, "tr_id": headers.get("tr_id"), "params": dict(params or {})})
+        return DummyResp()
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    client.inquire_ccnl(order_no="0030123456", market="US", lookback_days=5)
+
+    assert len(captured) == 1
+    assert captured[0]["tr_id"] == "TTTS3035R"
+    assert captured[0]["params"]["ODNO"] == ""
+    assert captured[0]["params"]["ORD_END_DT"] == "20261208"
+    assert captured[0]["params"]["ORD_STRT_DT"] == "20261203"
+
+
+def test_us_order_placed_after_kst_midnight_expires_at_0705_kst(tmp_path: Path, monkeypatch) -> None:
+    """US order placed at 00:10 KST (order_date=next KST day, created_at=US session UTC) expires at 07:05 KST."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+
+    # Placed 2026-12-08 00:10 KST = 2026-12-07 15:10 UTC = 2026-12-07 10:10 EST
+    po = PendingOrder(
+        "U_MIDNIGHT", "TQQQ", "US", "us_infinite_buying", "4.0.0", "SELL",
+        req_qty=3, limit_price=55.0, order_date="2026-12-08",
+        created_at="2026-12-07T15:10:00Z",
+    )
+    sheet.upsert_pending_orders([po])
+
+    class UnfilledKIS(MockKISClient):
+        def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
+            return [{"order_no": "U_MIDNIGHT", "ord_dt": "2026-12-08", "symbol": "TQQQ", "side": "SELL", "filled_qty": 0, "unfilled_qty": 3, "avg_price": 0.0}]
+
+    svc = OrderService(ctx, sheet, UnfilledKIS(ctx), notifier=TelegramNotifier(ctx, dry_run=True))
+
+    et = ZoneInfo("America/New_York")
+    kst = ZoneInfo("Asia/Seoul")
+    # 2026-12-08 07:05 KST = 2026-12-07 17:05 EST (after 16:30 ET)
+    def fake_market_now(m: str, dt=None):
+        if dt is not None:
+            return dt.astimezone(et if m.upper() == "US" else kst)
+        return datetime(2026, 12, 7, 17, 5, tzinfo=et) if m.upper() == "US" else datetime(2026, 12, 8, 7, 5, tzinfo=kst)
+
+    monkeypatch.setattr("core.execution.order_service.market_now", fake_market_now)
+    svc.sync_pending_orders(markets=("US",))
+    assert sheet.load_pending_orders(use_cache=False)[0].status == PendingOrderStatus.EXPIRED
+
+
 def test_duplicate_sell_settlement_returns_early_without_extra_notifications(tmp_path: Path) -> None:
     """Re-applying an already-recorded SELL fill must not emit duplicate Signals/Audits/Telegram alerts."""
     ctx = _make_ctx(tmp_path)

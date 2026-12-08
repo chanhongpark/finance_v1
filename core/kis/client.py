@@ -551,9 +551,10 @@ class KISClient:
     def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
         """Query executions (all pages) across a lookback window so timezone/LOC next-day fills are captured (R5.5)."""
         mkt = market.upper()
-        now_local = market_now("KR") if mkt == "KR" else datetime.now()
-        start_str = (now_local - timedelta(days=max(0, int(lookback_days)))).strftime("%Y%m%d")
-        end_str = now_local.strftime("%Y%m%d")
+        # KIS inquire-daily-ccld / overseas inquire-ccnl both interpret ORD_STRT_DT/ORD_END_DT in KST.
+        now_kst = market_now("KR")
+        start_str = (now_kst - timedelta(days=max(0, int(lookback_days)))).strftime("%Y%m%d")
+        end_str = now_kst.strftime("%Y%m%d")
 
         def _fmt_ord_dt(raw_dt: Any) -> str:
             s = str(raw_dt or "").strip()
@@ -606,6 +607,8 @@ class KISClient:
                 for r in rows
             ]
         # US overseas stock execution inquiry (5-day lookback covers KST/EST offset & next-day LOC settlement)
+        # Leave ODNO blank (same as KR TTTC0081R) because passing ODNO without ORD_GNO_BRNO/ORD_DT
+        # or with stripped leading zeros causes KIS TTTS3035R to return 0 rows; caller matches in Python.
         tr_id = "VTTS3035R" if self.ctx.is_mock else "TTTS3035R"
         url = f"{self.base_url}/uapi/overseas-stock/v1/trading/inquire-ccnl"
         params = {
@@ -620,7 +623,7 @@ class KISClient:
             "SORT_SQN": "DS",
             "ORD_DT": "",
             "ORD_GNO_BRNO": "",
-            "ODNO": order_no,
+            "ODNO": "",
             "CTX_AREA_NK200": "",
             "CTX_AREA_FK200": "",
         }

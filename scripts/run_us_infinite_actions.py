@@ -7,6 +7,7 @@ GitHub Actions CLI entry point for US Infinite Buying automated execution (R1.5,
 """
 from __future__ import annotations
 
+from datetime import datetime, time
 import logging
 import os
 import sys
@@ -21,14 +22,21 @@ from core.data.market_data_provider import HybridMarketDataProvider
 from core.execution.runner import run_daily_reconciliation, run_us_infinite_buying
 from core.kis.client import KISClient
 from core.ledger.models import LotStatus
-from core.market_calendar import is_us_market_holiday
+from core.market_calendar import is_us_market_holiday, market_now
 from core.notifier.telegram import TelegramNotifier
 from core.sheets.user_sheet_manager import UserSheetManager
 
 DEFAULT_US_INFINITE_SYMBOLS = ("TQQQ", "SOXL")
+US_REGULAR_CLOSE_ET = time(16, 0)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("us_infinite_actions")
+
+
+def is_us_post_close(now_et: datetime | None = None) -> bool:
+    """Return True once US regular session has closed (>= 16:00 ET); morning cron runs reconcile-only."""
+    et = market_now("US", now_et)
+    return et.time() >= US_REGULAR_CLOSE_ET
 
 
 def resolve_target_us_symbols(sheet: UserSheetManager, env_symbols: str | None = None) -> list[str]:
@@ -86,6 +94,16 @@ def main() -> int:
         logger.error("Kill-switch is engaged; skipping automatic orders.")
         notifier.send_text("⛔ [미국 무한매수 자동주문 중단]\n킬스위치가 해제되지 않았습니다. 원장 확인 후 설정 화면에서 해제하세요.")
         return 2
+
+    # 1.5. Post-close morning settlement run (e.g. 07:05 KST = 17:05 EST / 18:05 EDT):
+    #      Reconciliation & pending-order expiry above are complete; do NOT place new orders in after-hours.
+    force_run = os.getenv("FORCE_RUN", "").lower() == "true"
+    if is_us_post_close() and not force_run:
+        logger.info(
+            "US regular session already closed (%s ET). Reconciliation completed; skipping order placement.",
+            market_now("US").strftime("%Y-%m-%d %H:%M"),
+        )
+        return 0
 
     # 2. Target US symbols from personal Sheet Settings, env var, or active OPEN infinite-buying lots
     symbols = resolve_target_us_symbols(sheet)

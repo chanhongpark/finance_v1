@@ -727,3 +727,18 @@ def test_resolve_target_us_symbols_handles_empty_env_and_open_lots(tmp_path):
     # 3. Sheet setting present -> combines Sheet setting + active OPEN lots without duplicates
     sheet.save_setting("us_infinite_symbols", "TQQQ")
     assert resolve_target_us_symbols(sheet, env_symbols="") == ["TQQQ", "SOXL"]
+
+
+def test_us_infinite_actions_skips_orders_after_us_close() -> None:
+    """Morning 07:05 KST cron (17:05 EST / 18:05 EDT) is post-close; evening 22:10 KST is pre-close."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from scripts.run_us_infinite_actions import is_us_post_close
+
+    kst = ZoneInfo("Asia/Seoul")
+    # Winter (EST): 07:05 KST = 17:05 EST (post-close), 22:10 KST = 08:10 EST (pre-close)
+    assert is_us_post_close(datetime(2026, 12, 8, 7, 5, tzinfo=kst)) is True
+    assert is_us_post_close(datetime(2026, 12, 7, 22, 10, tzinfo=kst)) is False
+    # Summer (EDT): 07:05 KST = 18:05 EDT (post-close), 22:10 KST = 09:10 EDT (pre-close)
+    assert is_us_post_close(datetime(2026, 7, 8, 7, 5, tzinfo=kst)) is True
+    assert is_us_post_close(datetime(2026, 7, 7, 22, 10, tzinfo=kst)) is False

@@ -7,7 +7,7 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from dataclasses import dataclass
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.algorithms.base import (
@@ -131,6 +131,18 @@ def _market_today_str(market: Market) -> str:
     if market == Market.KR:
         return market_now("KR").date().strftime("%Y-%m-%d")
     return date.today().strftime("%Y-%m-%d")
+
+
+def _us_order_session_date(po: PendingOrder) -> Optional[date]:
+    """Determine the US Eastern session date of a PendingOrder (prefer UTC created_at to avoid KST/UTC skew)."""
+    raw_ts = str(po.created_at or "").strip()
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            return market_now("US", dt).date()
+        except ValueError:
+            pass
+    return parse_date_str(po.order_date)
 
 
 @dataclass
@@ -490,17 +502,19 @@ class OrderService:
                     )
                 ]
                 order_dt = parse_date_str(po.order_date)
-                today = today_kst if po.market.upper() == "KR" else date.today()
-                if order_dt is not None:
+                us_now = market_now("US") if po.market.upper() == "US" else None
+                today = us_now.date() if us_now is not None else today_kst
+                if us_now is not None:
                     # Day orders (LOC/limit) do not roll over across sessions.
-                    # For US, check US Eastern time (16:30 ET = 30m after regular close for LOC settlement).
-                    if po.market.upper() == "US":
-                        us_now = market_now("US")
-                        is_session_closed = (order_dt < us_now.date()) or (
-                            order_dt == us_now.date() and us_now.time() >= time(16, 30)
-                        )
-                    else:
-                        is_session_closed = order_dt < today_kst
+                    # Check US Eastern time (16:30 ET = 30m after regular close for LOC settlement)
+                    # against the order's US Eastern session date (derived from UTC created_at when available).
+                    us_order_dt = _us_order_session_date(po)
+                    is_session_closed = us_order_dt is not None and (
+                        (us_order_dt < us_now.date())
+                        or (us_order_dt == us_now.date() and us_now.time() >= time(16, 30))
+                    )
+                elif order_dt is not None:
+                    is_session_closed = order_dt < today_kst
                 else:
                     is_session_closed = False
                 is_expired_window = order_dt is not None and (today - order_dt) >= timedelta(days=PENDING_ORDER_EXPIRE_DAYS)
