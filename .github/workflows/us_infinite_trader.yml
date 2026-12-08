@@ -1,12 +1,41 @@
 name: US Infinite Buying Auto Trader
 
 on:
-  #schedule:
-    # 1) 한국시간(KST) 평일 밤 22:10 (UTC 13:10) - 당일 LOC 매수 & 익절 매도 주문 발주 (30분 앞당김)
-   # - cron: '10 13 * * 1-5'
-    # 2) 한국시간(KST) 화~토 아침 05:14 (UTC 20:14) - 장 마감 1시간 후 체결 결과 확인 & Google Sheets 동기화
-   # - cron: '14 20 * * 1-5'
-  workflow_dispatch: # GitHub 웹 UI에서 수동 실행 버튼 제공
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "휴장일/장마감 무시 강제 실행 (true/false)"
+        required: false
+        default: "false"
+        type: string
+  workflow_call:
+    inputs:
+      force_run:
+        description: "휴장일/장마감 무시 강제 실행 (true/false)"
+        required: false
+        default: "false"
+        type: string
+    secrets:
+      USER_ID:
+        required: false
+      SHEET_ID:
+        required: true
+      KIS_APP_KEY:
+        required: true
+      KIS_APP_SECRET:
+        required: true
+      KIS_ACCOUNT_NO:
+        required: true
+      IS_MOCK:
+        required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
+      GCP_SERVICE_ACCOUNT_JSON:
+        required: true
+      US_INFINITE_SYMBOLS:
+        required: false
 
 
 jobs:
@@ -14,6 +43,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: chanhongpark/finance_v1
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -33,5 +65,5 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
           US_INFINITE_SYMBOLS: ${{ secrets.US_INFINITE_SYMBOLS }}
-          FORCE_RUN: ${{ github.event.inputs.force_run }}
+          FORCE_RUN: ${{ inputs.force_run || github.event.inputs.force_run || 'false' }}
         run: python scripts/run_us_infinite_actions.py

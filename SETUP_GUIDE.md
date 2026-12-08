@@ -25,13 +25,52 @@
 ---
 
 ## 4. GitHub Actions 활성화 (미국 무한매수 자동매매)
-> **주의**: GitHub 정책상 Fork한 저장소는 처음에 Actions가 비활성화되어 있습니다.
-1. 본인 Fork 저장소의 **`Actions`** 탭으로 이동 → 녹색 버튼 **`I understand my workflows, go ahead and enable them`** 을 1회 클릭합니다.
-2. **`Settings` → `Secrets and variables` → `Actions`** 에 아래 Repository Secrets를 등록합니다:
+
+### 방법 A (권장): Fork 없이 개인 Private 저장소에서 공용 워크플로우 호출 (`workflow_call`)
+원본(`chanhongpark/finance_v1`)에 코드가 업데이트될 때 **`Sync fork` 없이 항상 최신 코드가 자동 반영**되며, 각자의 키는 본인 Private 저장소에만 안전하게 격리됩니다.
+
+1. 본인 GitHub 계정에 **Private** 빈 저장소(예: `my-us-infinite`)를 생성합니다.
+2. 아래 내용으로 `.github/workflows/run.yml` 파일 1개만 추가합니다:
+   ```yaml
+   name: My US Infinite Trader
+
+   on:
+     workflow_dispatch:
+       inputs:
+         force_run:
+           description: "휴장일/장마감 무시 강제 실행 (true/false)"
+           required: false
+           default: "false"
+           type: string
+
+   jobs:
+     run:
+       uses: chanhongpark/finance_v1/.github/workflows/us_infinite_trader.yml@main
+       with:
+         force_run: ${{ github.event.inputs.force_run || 'false' }}
+       secrets:
+         USER_ID: ${{ secrets.USER_ID }}
+         SHEET_ID: ${{ secrets.SHEET_ID }}
+         KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+         KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+         KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+         IS_MOCK: ${{ secrets.IS_MOCK }}
+         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+         GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+         US_INFINITE_SYMBOLS: ${{ secrets.US_INFINITE_SYMBOLS }}
+   ```
+3. 본인 Private 저장소의 **`Settings` → `Secrets and variables` → `Actions`** 에 아래 Repository Secrets를 등록합니다:
    - `USER_ID`, `SHEET_ID`, `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO`, `IS_MOCK` (`true` 또는 `false`)
    - `GCP_SERVICE_ACCOUNT_JSON` (서비스 계정 JSON 전체 문자열)
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (선택)
    - `US_INFINITE_SYMBOLS` (예: `TQQQ,SOXL`)
+4. 외부 스케줄러(`cron-job.org` 등)에서 본인 저장소의 `run.yml`을 장초반(예: 22:10 KST)과 장마감 후 정산(예: 07:05 KST) 2회 호출하도록 연결합니다.
+
+### 방법 B: Fork 저장소에서 직접 실행
+> **주의**: GitHub 정책상 Fork한 저장소는 처음에 Actions가 비활성화되어 있습니다.
+1. 본인 Fork 저장소의 **`Actions`** 탭으로 이동 → 녹색 버튼 **`I understand my workflows, go ahead and enable them`** 을 1회 클릭합니다.
+2. 위와 동일하게 **`Settings` → `Secrets and variables` → `Actions`** 에 Repository Secrets를 등록합니다.
 
 ---
 
