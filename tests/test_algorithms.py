@@ -49,7 +49,7 @@ def test_kr_monthly_trend_golden_cross_and_latest_version_exit_r14() -> None:
     closes = [10_000] * 10 + [9_800, 10_600]
     dates = [f"2025-{m:02d}-28" for m in range(1, 13)]
     monthly_df = pd.DataFrame(
-        {"date": dates, "open": closes, "high": closes, "low": closes, "close": closes, "volume": [1000] * 12}
+        {"date": dates, "open": closes, "high": closes, "low": closes, "close": closes, "volume": [1000] * 11 + [1500]}
     )
 
     algo = default_registry.require("kr_monthly_trend")
@@ -181,7 +181,7 @@ def test_us_monthly_trend_and_fujimoto_use_usd_pricing() -> None:
     closes = [100.0] * 10 + [98.5, 106.25]
     dates = [f"2025-{m:02d}-28" for m in range(1, 13)]
     monthly_df = pd.DataFrame(
-        {"date": dates, "open": closes, "high": closes, "low": closes, "close": closes, "volume": [1000] * 12}
+        {"date": dates, "open": closes, "high": closes, "low": closes, "close": closes, "volume": [1000] * 11 + [1500]}
     )
 
     us_trend = default_registry.require("us_monthly_trend")
@@ -408,3 +408,64 @@ def test_monthly_trend_and_cup_and_handle_skip_when_lot_held(monkeypatch) -> Non
         sink = {"conditions": [], "notes": []}
         assert algo.evaluate_entry(sym, cup_df, extra={"existing_lot": held, "diagnostics": sink}) is None
         assert any("이미 보유 중" in n for n in sink["notes"])
+
+
+def test_monthly_trend_quality_filters() -> None:
+    """Verify built-in box/volume, SMA slope, and candle-shape filters on monthly_trend without adding params."""
+    dates = [f"2025-{m:02d}-28" for m in range(1, 13)]
+
+    def _make_df(closes, opens=None, highs=None, lows=None, vols=None):
+        opens = opens if opens is not None else closes
+        highs = highs if highs is not None else [max(o, c) for o, c in zip(opens, closes)]
+        lows = lows if lows is not None else [min(o, c) for o, c in zip(opens, closes)]
+        vols = vols if vols is not None else ([1000] * 11 + [1500])
+        return pd.DataFrame({"date": dates, "open": opens, "high": highs, "low": lows, "close": closes, "volume": vols})
+
+    for algo_id, sym in [("kr_monthly_trend", "005930"), ("us_monthly_trend", "AAPL")]:
+        algo = default_registry.require(algo_id)
+
+        # 0. Clean breakout passes
+        clean_closes = [100.0] * 10 + [98.0, 106.0]
+        clean_opens = [100.0] * 10 + [99.0, 99.0]
+        clean_highs = [100.0] * 10 + [100.0, 108.0]  # upper wick 2 <= body 7
+        clean_df = _make_df(clean_closes, opens=clean_opens, highs=clean_highs)
+        sig = algo.evaluate_entry(sym, clean_df, extra={"monthly_df": clean_df})
+        assert sig is not None
+
+        # 1a. Sideways box breakout without clearing 6M box high (105) -> rejected
+        box_closes = [100.0, 100.0, 100.0, 100.0, 100.0, 105.0, 97.0, 104.0, 98.0, 103.0, 98.0, 103.0]
+        box_opens = [100.0] * 11 + [99.0]
+        box_df = _make_df(box_closes, opens=box_opens)
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, box_df, extra={"monthly_df": box_df, "diagnostics": sink}) is None
+        assert any(c.name == "박스권 상단 돌파" and not c.passed for c in sink["conditions"])
+
+        # 1b. Breakout without volume confirmation (< 1.2x) -> rejected
+        low_vol_df = _make_df(clean_closes, opens=clean_opens, highs=clean_highs, vols=[1000] * 11 + [1000])
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, low_vol_df, extra={"monthly_df": low_vol_df, "diagnostics": sink}) is None
+        assert any(c.name == "돌파 거래량 배수" and not c.passed for c in sink["conditions"])
+
+        # 3. Declining SMA10 (counter-trend rebound) -> rejected
+        down_closes = [200.0, 190.0, 180.0, 170.0, 160.0, 150.0, 140.0, 130.0, 120.0, 110.0, 105.0, 145.0]
+        down_opens = down_closes[:-1] + [110.0]
+        down_df = _make_df(down_closes, opens=down_opens)
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, down_df, extra={"monthly_df": down_df, "diagnostics": sink}) is None
+        assert any(c.name == "SMA(10) 기울기(%)" and not c.passed for c in sink["conditions"])
+
+        # 4a. Bearish candle (close < open) -> rejected
+        bear_opens = [100.0] * 10 + [99.0, 108.0]
+        bear_df = _make_df(clean_closes, opens=bear_opens)
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, bear_df, extra={"monthly_df": bear_df, "diagnostics": sink}) is None
+        assert any(c.name == "월봉 캔들 형태" and not c.passed for c in sink["conditions"])
+
+        # 4b. Shooting-star / long upper wick (upper wick > body) -> rejected
+        wick_opens = [100.0] * 10 + [99.0, 104.0]   # body = 2
+        wick_highs = [100.0] * 10 + [100.0, 112.0]  # upper wick = 6 > body 2
+        wick_df = _make_df(clean_closes, opens=wick_opens, highs=wick_highs)
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(sym, wick_df, extra={"monthly_df": wick_df, "diagnostics": sink}) is None
+        assert any(c.name == "월봉 캔들 형태" and not c.passed for c in sink["conditions"])
+
