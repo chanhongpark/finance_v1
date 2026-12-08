@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from core.algorithms import default_registry
+from core.algorithms import Market, default_registry
 from core.context import ExecutionMode
 from core.execution.runner import release_kill_switch
 from ui.auth import AppServices
@@ -107,125 +107,144 @@ def render_settings(services: AppServices) -> None:
     raw_settings = services.sheet.load_raw_settings()
     all_lots = services.sheet.load_lots()
 
-    for algo in default_registry.list_all():
-        cfg = algo_cfgs.get(algo.id, {"enabled": True, "params": {}})
-        raw_algo_params = dict(cfg.get("params", {}) or {})
-        merged = algo.merge_params(raw_algo_params)
+    kr_algos = default_registry.list_all(market=Market.KR)
+    us_algos = default_registry.list_all(market=Market.US)
+    tab_kr, tab_us = st.tabs(
+        [f"🇰🇷 한국 주식 전략 ({len(kr_algos)})", f"🇺🇸 미국 주식 전략 ({len(us_algos)})"]
+    )
+    with tab_kr:
+        for algo in kr_algos:
+            _render_algorithm_expander(services, algo, algo_cfgs, raw_settings, all_lots)
+    with tab_us:
+        for algo in us_algos:
+            _render_algorithm_expander(services, algo, algo_cfgs, raw_settings, all_lots)
 
-        with st.expander(f"{algo.name} ({algo.market.value} · v{algo.version})", expanded=False):
-            st.caption(algo.description, help=build_algorithm_tooltip(algo))
-            with st.form(f"algo_form_{algo.id}"):
-                enabled = st.toggle("알고리즘 활성화", value=bool(cfg.get("enabled", True)))
-                updated_params = {}
-                if algo.id == "us_infinite_buying":
-                    st.caption("아래 전역 값은 개별 설정이 없는 신규 종목의 기본값으로 사용됩니다.")
-                for spec in algo.params_schema:
-                    cur = merged.get(spec.key, spec.default)
-                    if spec.param_type == "bool":
-                        updated_params[spec.key] = st.checkbox(spec.label, value=bool(cur), help=spec.description)
-                    elif spec.param_type == "select" and spec.options:
-                        coerced_cur = cur
-                        if cur not in spec.options and all(isinstance(o, int) for o in spec.options):
-                            try:
-                                coerced_cur = int(float(cur))
-                            except (TypeError, ValueError):
-                                coerced_cur = cur
-                        idx = spec.options.index(coerced_cur) if coerced_cur in spec.options else 0
-                        updated_params[spec.key] = st.selectbox(spec.label, options=spec.options, index=idx, help=spec.description)
-                    elif spec.param_type == "int":
-                        updated_params[spec.key] = int(
-                            st.number_input(
-                                spec.label,
-                                min_value=int(spec.min_value) if spec.min_value is not None else None,
-                                max_value=int(spec.max_value) if spec.max_value is not None else None,
-                                value=int(cur),
-                                step=int(spec.step or 1),
-                                help=spec.description,
+
+def _render_algorithm_expander(
+    services: AppServices,
+    algo,
+    algo_cfgs: dict,
+    raw_settings: dict,
+    all_lots: list,
+) -> None:
+    cfg = algo_cfgs.get(algo.id, {"enabled": True, "params": {}})
+    raw_algo_params = dict(cfg.get("params", {}) or {})
+    merged = algo.merge_params(raw_algo_params)
+
+    with st.expander(f"{algo.name} ({algo.market.value} · v{algo.version})", expanded=False):
+        st.caption(algo.description, help=build_algorithm_tooltip(algo))
+        with st.form(f"algo_form_{algo.id}"):
+            enabled = st.toggle("알고리즘 활성화", value=bool(cfg.get("enabled", True)))
+            updated_params = {}
+            if algo.id == "us_infinite_buying":
+                st.caption("아래 전역 값은 개별 설정이 없는 신규 종목의 기본값으로 사용됩니다.")
+            for spec in algo.params_schema:
+                cur = merged.get(spec.key, spec.default)
+                if spec.param_type == "bool":
+                    updated_params[spec.key] = st.checkbox(spec.label, value=bool(cur), help=spec.description)
+                elif spec.param_type == "select" and spec.options:
+                    coerced_cur = cur
+                    if cur not in spec.options and all(isinstance(o, int) for o in spec.options):
+                        try:
+                            coerced_cur = int(float(cur))
+                        except (TypeError, ValueError):
+                            coerced_cur = cur
+                    idx = spec.options.index(coerced_cur) if coerced_cur in spec.options else 0
+                    updated_params[spec.key] = st.selectbox(spec.label, options=spec.options, index=idx, help=spec.description)
+                elif spec.param_type == "int":
+                    updated_params[spec.key] = int(
+                        st.number_input(
+                            spec.label,
+                            min_value=int(spec.min_value) if spec.min_value is not None else None,
+                            max_value=int(spec.max_value) if spec.max_value is not None else None,
+                            value=int(cur),
+                            step=int(spec.step or 1),
+                            help=spec.description,
+                        )
+                    )
+                else:
+                    updated_params[spec.key] = float(
+                        st.number_input(
+                            spec.label,
+                            min_value=float(spec.min_value) if spec.min_value is not None else None,
+                            max_value=float(spec.max_value) if spec.max_value is not None else None,
+                            value=float(cur),
+                            step=float(spec.step or 0.01),
+                            help=spec.description,
+                        )
+                    )
+
+            # US Infinite Buying: per-symbol budget / division / target_roi overrides
+            sym_configs_out = {}
+            open_inf_lots_by_sym = {}
+            if algo.id == "us_infinite_buying":
+                from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
+                from core.ledger.models import LotStatus
+
+                for l in all_lots:
+                    if l.status == LotStatus.OPEN and l.qty > 0 and l.algo_id == "us_infinite_buying":
+                        open_inf_lots_by_sym.setdefault(l.symbol.strip().upper(), []).append(l)
+                saved_syms_csv = raw_settings.get("us_infinite_symbols", "TQQQ,SOXL")
+                cfg_syms = [s.strip().upper() for s in saved_syms_csv.split(",") if s.strip()]
+                existing_sc = raw_algo_params.get("symbol_configs") if isinstance(raw_algo_params.get("symbol_configs"), dict) else {}
+                sym_list = list(dict.fromkeys(cfg_syms + list(open_inf_lots_by_sym.keys()) + [str(k).upper() for k in existing_sc.keys()]))
+
+                if sym_list:
+                    st.markdown("##### 종목별 무한매수 설정")
+                    st.caption("종목마다 다른 예산 · 분할수 · 목표익절률을 지정합니다. 저장 시 진행 중인 보유 Lot에도 즉시 반영됩니다 (T값·리버스 상태 유지).")
+                    div_opts = [20, 30, 40]
+                    for sym in sym_list:
+                        sym_lots = open_inf_lots_by_sym.get(sym, [])
+                        lot_st = sym_lots[0].algo_state if sym_lots else {}
+                        eff = USInfiniteBuyingAlgorithm.resolve_symbol_params(sym, state=lot_st, params=raw_algo_params)
+                        sc1, sc2, sc3 = st.columns([2, 1, 1.5])
+                        sym_budget = float(
+                            sc1.number_input(
+                                f"{sym} 총 예산 ($)",
+                                min_value=500.0,
+                                max_value=200_000.0,
+                                value=float(eff["total_budget_usd"]),
+                                step=500.0,
+                                key=f"inf_budget_{sym}",
                             )
                         )
-                    else:
-                        updated_params[spec.key] = float(
-                            st.number_input(
-                                spec.label,
-                                min_value=float(spec.min_value) if spec.min_value is not None else None,
-                                max_value=float(spec.max_value) if spec.max_value is not None else None,
-                                value=float(cur),
-                                step=float(spec.step or 0.01),
-                                help=spec.description,
+                        cur_div = int(eff["division_count"])
+                        opts_for_sym = div_opts if cur_div in div_opts else sorted(set(div_opts + [cur_div]))
+                        sym_div = int(
+                            sc2.selectbox(
+                                f"{sym} 분할수",
+                                options=opts_for_sym,
+                                index=opts_for_sym.index(cur_div),
+                                key=f"inf_div_{sym}",
                             )
                         )
-
-                # US Infinite Buying: per-symbol budget / division / target_roi overrides
-                sym_configs_out = {}
-                open_inf_lots_by_sym = {}
-                if algo.id == "us_infinite_buying":
-                    from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
-                    from core.ledger.models import LotStatus
-
-                    for l in all_lots:
-                        if l.status == LotStatus.OPEN and l.qty > 0 and l.algo_id == "us_infinite_buying":
-                            open_inf_lots_by_sym.setdefault(l.symbol.strip().upper(), []).append(l)
-                    saved_syms_csv = raw_settings.get("us_infinite_symbols", "TQQQ,SOXL")
-                    cfg_syms = [s.strip().upper() for s in saved_syms_csv.split(",") if s.strip()]
-                    existing_sc = raw_algo_params.get("symbol_configs") if isinstance(raw_algo_params.get("symbol_configs"), dict) else {}
-                    sym_list = list(dict.fromkeys(cfg_syms + list(open_inf_lots_by_sym.keys()) + [str(k).upper() for k in existing_sc.keys()]))
-
-                    if sym_list:
-                        st.markdown("##### 종목별 무한매수 설정")
-                        st.caption("종목마다 다른 예산 · 분할수 · 목표익절률을 지정합니다. 저장 시 진행 중인 보유 Lot에도 즉시 반영됩니다 (T값·리버스 상태 유지).")
-                        div_opts = [20, 30, 40]
-                        for sym in sym_list:
-                            sym_lots = open_inf_lots_by_sym.get(sym, [])
-                            lot_st = sym_lots[0].algo_state if sym_lots else {}
-                            eff = USInfiniteBuyingAlgorithm.resolve_symbol_params(sym, state=lot_st, params=raw_algo_params)
-                            sc1, sc2, sc3 = st.columns([2, 1, 1.5])
-                            sym_budget = float(
-                                sc1.number_input(
-                                    f"{sym} 총 예산 ($)",
-                                    min_value=500.0,
-                                    max_value=200_000.0,
-                                    value=float(eff["total_budget_usd"]),
-                                    step=500.0,
-                                    key=f"inf_budget_{sym}",
-                                )
+                        sym_roi_pct = float(
+                            sc3.number_input(
+                                f"{sym} 목표익절률 (%)",
+                                min_value=3.0,
+                                max_value=50.0,
+                                value=round(float(eff["target_roi"]) * 100.0, 1),
+                                step=1.0,
+                                key=f"inf_roi_{sym}",
                             )
-                            cur_div = int(eff["division_count"])
-                            opts_for_sym = div_opts if cur_div in div_opts else sorted(set(div_opts + [cur_div]))
-                            sym_div = int(
-                                sc2.selectbox(
-                                    f"{sym} 분할수",
-                                    options=opts_for_sym,
-                                    index=opts_for_sym.index(cur_div),
-                                    key=f"inf_div_{sym}",
-                                )
-                            )
-                            sym_roi_pct = float(
-                                sc3.number_input(
-                                    f"{sym} 목표익절률 (%)",
-                                    min_value=3.0,
-                                    max_value=50.0,
-                                    value=round(float(eff["target_roi"]) * 100.0, 1),
-                                    step=1.0,
-                                    key=f"inf_roi_{sym}",
-                                )
-                            )
-                            sym_configs_out[sym] = {
-                                "total_budget_usd": sym_budget,
-                                "division_count": sym_div,
-                                "target_roi": round(sym_roi_pct / 100.0, 4),
-                            }
-                        updated_params["symbol_configs"] = sym_configs_out
+                        )
+                        sym_configs_out[sym] = {
+                            "total_budget_usd": sym_budget,
+                            "division_count": sym_div,
+                            "target_roi": round(sym_roi_pct / 100.0, 4),
+                        }
+                    updated_params["symbol_configs"] = sym_configs_out
 
-                if st.form_submit_button(f"{algo.name} 설정 저장"):
-                    services.sheet.save_algorithm_config(algo.id, enabled=enabled, params=updated_params)
-                    if algo.id == "us_infinite_buying" and sym_configs_out:
-                        lots_to_sync = []
-                        for sym, sc in sym_configs_out.items():
-                            for lot_obj in open_inf_lots_by_sym.get(sym, []):
-                                lot_obj.algo_state["total_budget_usd"] = sc["total_budget_usd"]
-                                lot_obj.algo_state["division_count"] = sc["division_count"]
-                                lot_obj.algo_state["target_roi"] = sc["target_roi"]
-                                lots_to_sync.append(lot_obj)
-                        if lots_to_sync:
-                            services.sheet.upsert_lots(lots_to_sync)
-                    st.success(f"✅ `{algo.id}` 설정이 저장되었습니다.")
+            if st.form_submit_button(f"{algo.name} 설정 저장"):
+                services.sheet.save_algorithm_config(algo.id, enabled=enabled, params=updated_params)
+                if algo.id == "us_infinite_buying" and sym_configs_out:
+                    lots_to_sync = []
+                    for sym, sc in sym_configs_out.items():
+                        for lot_obj in open_inf_lots_by_sym.get(sym, []):
+                            lot_obj.algo_state["total_budget_usd"] = sc["total_budget_usd"]
+                            lot_obj.algo_state["division_count"] = sc["division_count"]
+                            lot_obj.algo_state["target_roi"] = sc["target_roi"]
+                            lots_to_sync.append(lot_obj)
+                    if lots_to_sync:
+                        services.sheet.upsert_lots(lots_to_sync)
+                st.success(f"✅ `{algo.id}` 설정이 저장되었습니다.")
