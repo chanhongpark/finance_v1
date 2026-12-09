@@ -80,7 +80,7 @@ def test_kr_report_lists_every_symbol_and_algorithm_with_reasons(tmp_path: Path)
     assert fuj_no["verdict"] == "NO_SIGNAL"
     failed = [c for c in fuj_no["conditions"] if not c["passed"]]
     assert failed and failed[0]["name"].startswith("RSI")
-    assert any("3증(DART) 조회 생략" in n for n in fuj_no["notes"])
+    assert any("3증(재무) 조회 생략" in n for n in fuj_no["notes"])
     assert short_reason(fuj_no).startswith("❌ RSI")
 
     cup = next(r for r in report["000660"]["algos"] if r["algo_id"] == "kr_cup_and_handle")

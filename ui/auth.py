@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 import streamlit as st
 
 from core.context import UserContext, load_user_context_from_mapping
-from core.data.fundamentals import DartFundamentalProvider
+from core.data.fundamentals import DartFundamentalProvider, NaverFundamentalProvider
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.kis.client import KISClient, MockKISClient
 from core.notifier.telegram import TelegramNotifier
@@ -215,18 +215,12 @@ def find_dart_api_key(raw_secrets: Dict[str, Any], user_secrets: Dict[str, Any])
 
 def _build_fundamental_provider(
     raw_secrets: Dict[str, Any], user_secrets: Dict[str, Any]
-) -> tuple[Optional[DartFundamentalProvider], str]:
-    """DART OpenAPI provider for the Fujimoto 3증 filter and a human-readable status string."""
-    api_key, location = find_dart_api_key(raw_secrets, user_secrets)
-    if not api_key:
-        return None, "DART_API_KEY 미설정"
+) -> tuple[Optional[Any], str]:
+    """Naver Finance annual fundamentals provider for the Fujimoto 3증 filter (works without API key / overseas IP blocks)."""
     try:
-        provider = DartFundamentalProvider(api_key=api_key)
+        return NaverFundamentalProvider(), "네이버 금융 연결됨 (연간 실적·배당)"
     except Exception as exc:
-        return None, f"DART 초기화 실패: {type(exc).__name__}: {exc}"
-    if location not in {"user", "top-level"}:
-        return provider, f"DART 연결됨 (⚠️ 키가 [{location}] 섹션 안에 있음 — Secrets 최상단으로 옮기는 것을 권장)"
-    return provider, "DART 연결됨"
+        return None, f"네이버 금융 초기화 실패: {type(exc).__name__}: {exc}"
 
 
 def get_app_services() -> AppServices:
@@ -249,14 +243,13 @@ def get_app_services() -> AppServices:
         effective_secrets = raw_secrets
 
     cached = st.session_state.get("app_services")
-    dart_key_now, _ = find_dart_api_key(raw_secrets, effective_secrets)
     if (
         cached is not None
         and type(cached.data_provider) is HybridMarketDataProvider
         and hasattr(cached.data_provider, "get_symbol_name")
         and hasattr(cached.data_provider, "format_symbol_display")
-        # Rebuild when DART_API_KEY was added to Secrets after this session started
-        and not (dart_key_now and getattr(cached.data_provider, "fundamental_provider", None) is None)
+        # Rebuild stale sessions still holding a DartFundamentalProvider or None
+        and isinstance(getattr(cached.data_provider, "fundamental_provider", None), NaverFundamentalProvider)
     ):
         return cached
 

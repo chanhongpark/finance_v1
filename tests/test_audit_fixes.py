@@ -245,6 +245,72 @@ def test_dart_provider_falls_back_to_fnltt_singl_acnt_all(tmp_path: Path) -> Non
     assert evaluate_three_up(snap).passed
 
 
+def test_naver_provider_parses_annual_actuals_excludes_consensus_and_caches(tmp_path: Path) -> None:
+    from core.data.fundamentals import NaverFundamentalProvider
+
+    payload = {
+        "itemCode": "071320",
+        "financeInfo": {
+            "trTitleList": [
+                {"isConsensus": "N", "title": "2023.12.", "key": "202312"},
+                {"isConsensus": "N", "title": "2024.12.", "key": "202412"},
+                {"isConsensus": "N", "title": "2025.12.", "key": "202512"},
+                {"isConsensus": "Y", "title": "2026.12.", "key": "202612"},
+            ],
+            "rowList": [
+                {"title": "매출액", "columns": {"202412": {"value": "35,703"}, "202512": {"value": "39,982"}, "202612": {"value": "38,622"}}},
+                {"title": "영업이익", "columns": {"202412": {"value": "3,279"}, "202512": {"value": "5,296"}, "202612": {"value": "4,259"}}},
+                {"title": "당기순이익", "columns": {"202412": {"value": "2,099"}, "202512": {"value": "3,389"}, "202612": {"value": "2,627"}}},
+                {"title": "주당배당금", "columns": {"202412": {"value": "3,879"}, "202512": {"value": "6,157"}, "202612": {"value": "5,637"}}},
+            ],
+        },
+    }
+
+    calls = []
+
+    class Resp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    def http_get(url: str, params: dict):
+        calls.append(url)
+        return Resp(payload)
+
+    provider = NaverFundamentalProvider(cache_dir=tmp_path / "naver", http_get=http_get, min_interval_seconds=0)
+    snap = provider.get_snapshot("071320", as_of=date(2026, 12, 9))
+    assert snap is not None
+    assert snap.source == "NAVER"
+    assert snap.fiscal_year == 2025
+    assert snap.revenue == 39982 * 1e8 and snap.prev_revenue == 35703 * 1e8
+    assert snap.op_income == 5296 * 1e8 and snap.prev_op_income == 3279 * 1e8
+    assert snap.dps == 6157.0 and snap.prev_dps == 3879.0
+    assert evaluate_three_up(snap).passed
+    assert len(calls) == 1
+
+    # Disk cache hit on a fresh provider: 0 HTTP calls
+    provider2 = NaverFundamentalProvider(
+        cache_dir=tmp_path / "naver",
+        http_get=lambda u, p: (_ for _ in ()).throw(AssertionError("should use cache")),
+        min_interval_seconds=0,
+    )
+    assert provider2.get_snapshot("071320", as_of=date(2026, 12, 9)) == snap
+
+    # ETF / empty columns -> fail-closed None with diagnostic reason
+    etf_provider = NaverFundamentalProvider(
+        cache_dir=tmp_path / "naver_etf",
+        http_get=lambda u, p: Resp({"financeInfo": {"trTitleList": [], "rowList": []}}),
+        min_interval_seconds=0,
+    )
+    assert etf_provider.get_snapshot("069500", as_of=date(2026, 12, 9)) is None
+    assert "확정 연간 실적 부족" in etf_provider.get_last_error("069500")
+
+
 def test_kr_screening_without_dart_key_reports_note_and_no_fujimoto_buy(tmp_path: Path) -> None:
     from core.data.cache_store import SharedMarketCache
     from core.data.market_data_provider import HybridMarketDataProvider

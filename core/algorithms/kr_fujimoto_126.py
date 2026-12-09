@@ -61,7 +61,7 @@ def _common_entry_params(require_three_up_default: bool) -> List[ParamSpec]:
         ParamSpec("stop_loss_rate", "비상 손절률", "float", -0.05, "비상 손절 기준 수익률 (-0.05 = -5%)", -0.20, -0.01, 0.005),
         ParamSpec(
             "require_three_up", "3증(증수·증익·증배) 필터", "bool", require_three_up_default,
-            "DART 사업보고서 기준 매출·영업이익·현금배당이 모두 증가한 종목만 매수 (확인 불가 시 매수 보류)",
+            "네이버 금융 연간 재무제표 기준 매출·영업이익·현금배당이 모두 증가한 종목만 매수 (확인 불가 시 매수 보류)",
         ),
         ParamSpec(
             "stage2_ma_period", "2단계 이평선 회복 기준(일)", "int", 20,
@@ -113,7 +113,8 @@ class KRFujimoto126Algorithm(Algorithm):
                 except Exception:
                     missing_reason = ""
         res = evaluate_three_up(snap, missing_reason=missing_reason)
-        cond = Condition("3증(증수·증익·증배)", res.summary, "모두 충족", "==", res.passed, "DART 사업보고서 기준 펀더멘털 필터")
+        src_label = "네이버 금융" if (snap and snap.source == "NAVER") else "연간 재무제표"
+        cond = Condition("3증(증수·증익·증배)", res.summary, "모두 충족", "==", res.passed, f"{src_label} 기준 펀더멘털 필터")
         return res.passed, cond
 
     @staticmethod
@@ -233,7 +234,7 @@ class KRFujimoto126Algorithm(Algorithm):
         self._diag(extra, *tech)
         if not all(c.passed for c in tech):
             if _as_bool(p.get("require_three_up", False)):
-                self._diag(extra, note="기술적 조건 미충족 → 3증(DART) 조회 생략")
+                self._diag(extra, note="기술적 조건 미충족 → 3증(재무) 조회 생략")
             return None
 
         # Fundamental 3증 gate (fetched lazily only after the technical conditions pass)

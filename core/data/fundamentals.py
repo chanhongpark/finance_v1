@@ -417,3 +417,231 @@ class DartFundamentalProvider:
         self._save_snapshot(sym, snap, reason=missing_reason)
         self._memo[memo_key] = snap
         return snap
+
+
+NAVER_FINANCE_ANNUAL_URL = "https://m.stock.naver.com/api/stock/{symbol}/finance/annual"
+_NAVER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
+_NAVER_DPS_NAMES = ("주당배당금", "주당현금배당금", "주당배당금(원)")
+_EOK_WON = 1e8
+
+
+def _parse_naver_period_year(col: Dict[str, Any]) -> Optional[int]:
+    key = str(col.get("key") or "").strip()
+    if len(key) >= 4 and key[:4].isdigit():
+        return int(key[:4])
+    title = str(col.get("title") or "").strip()
+    if len(title) >= 4 and title[:4].isdigit():
+        return int(title[:4])
+    return None
+
+
+def _pick_naver_row(
+    rows: List[Dict[str, Any]],
+    names: Tuple[str, ...],
+    curr_key: str,
+    prev_key: str,
+    scale: float = 1.0,
+) -> Tuple[Optional[float], Optional[float]]:
+    norm_targets = tuple(_normalize_account_name(n) for n in names)
+    for raw_name, norm_name in zip(names, norm_targets):
+        for row in rows:
+            title = str(row.get("title") or "").strip()
+            if title == raw_name or _normalize_account_name(title) == norm_name:
+                cols = row.get("columns") or {}
+                c_raw = (cols.get(curr_key) or {}).get("value") if isinstance(cols.get(curr_key), dict) else None
+                p_raw = (cols.get(prev_key) or {}).get("value") if isinstance(cols.get(prev_key), dict) else None
+                c_val = _parse_amount(c_raw)
+                p_val = _parse_amount(p_raw)
+                return (
+                    c_val * scale if c_val is not None else None,
+                    p_val * scale if p_val is not None else None,
+                )
+    return None, None
+
+
+class NaverFundamentalProvider:
+    """
+    Naver Finance mobile JSON-backed 3-up fundamentals (no API key required, works from overseas cloud IPs).
+    Endpoint: https://m.stock.naver.com/api/stock/{symbol}/finance/annual
+    Look-ahead safety: excludes consensus columns (`isConsensus == 'Y'`) and periods with year >= `as_of.year`.
+    """
+
+    def __init__(
+        self,
+        cache_dir: Path | str = Path("data") / "shared" / "fundamentals",
+        http_get: Optional[HttpGet] = None,
+        timeout: float = 10.0,
+        min_interval_seconds: float = 0.1,
+        max_retries: int = 2,
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.timeout = float(timeout)
+        self._custom_http_get = http_get
+        self._min_interval = float(min_interval_seconds)
+        self._max_retries = max(0, int(max_retries))
+        self._last_call = 0.0
+        self._memo: Dict[str, Optional[FundamentalSnapshot]] = {}
+        self._last_errors: Dict[str, str] = {}
+
+    def get_last_error(self, symbol: str) -> str:
+        sym = str(symbol).strip()
+        if sym.isdigit() and len(sym) < 6:
+            sym = sym.zfill(6)
+        return self._last_errors.get(sym, "")
+
+    def _get(self, symbol: str) -> requests.Response:
+        url = NAVER_FINANCE_ANNUAL_URL.format(symbol=symbol)
+        last_exc: Optional[Exception] = None
+        for attempt in range(self._max_retries + 1):
+            wait = self._min_interval - (time.monotonic() - self._last_call)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_call = time.monotonic()
+            try:
+                if self._custom_http_get is not None:
+                    resp = self._custom_http_get(url, {})
+                else:
+                    headers = {
+                        **_NAVER_HEADERS,
+                        "Referer": f"https://m.stock.naver.com/domestic/stock/{symbol}/finance/annual",
+                    }
+                    resp = requests.get(url, headers=headers, timeout=(self.timeout, max(self.timeout, 15.0)))
+                resp.raise_for_status()
+                return resp
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                last_exc = exc
+                if attempt < self._max_retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def _snapshot_path(self, symbol: str) -> Path:
+        return self.cache_dir / f"KR_{symbol}_NAVER.json"
+
+    def _load_cached_snapshot(self, symbol: str, as_of: date) -> Tuple[bool, Optional[FundamentalSnapshot], str]:
+        path = self._snapshot_path(symbol)
+        if not path.exists():
+            return False, None, ""
+        age = time.time() - path.stat().st_mtime
+        if age >= SNAPSHOT_TTL_SECONDS:
+            return False, None, ""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False, None, ""
+        if data.get("missing"):
+            if age >= MISSING_SNAPSHOT_TTL_SECONDS or int(data.get("schema", 1)) < _CACHE_SCHEMA_VERSION:
+                return False, None, ""
+            return True, None, str(data.get("reason", "") or "네이버 금융 재무제표 미제공")
+        snap = FundamentalSnapshot.from_dict(data)
+        if int(snap.fiscal_year or 0) >= as_of.year:
+            return False, None, ""
+        return True, snap, ""
+
+    def _save_snapshot(self, symbol: str, snap: Optional[FundamentalSnapshot], reason: str = "") -> None:
+        if snap is not None:
+            payload: Dict[str, Any] = snap.to_dict()
+        else:
+            payload = {"symbol": symbol, "missing": True, "schema": _CACHE_SCHEMA_VERSION, "reason": reason}
+        self._snapshot_path(symbol).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    def _parse_payload(self, symbol: str, payload: Dict[str, Any], as_of: date) -> Tuple[Optional[FundamentalSnapshot], str]:
+        fi = payload.get("financeInfo") if isinstance(payload, dict) else None
+        if not isinstance(fi, dict):
+            return None, "네이버 금융 재무제표 미제공"
+        cols = fi.get("trTitleList") or []
+        rows = fi.get("rowList") or []
+
+        actual_cols: List[Tuple[str, int]] = []
+        for col in cols:
+            if not isinstance(col, dict):
+                continue
+            if str(col.get("isConsensus", "N")).strip().upper() == "Y":
+                continue
+            year = _parse_naver_period_year(col)
+            key = str(col.get("key") or "").strip()
+            if year is None or not key or year >= as_of.year:
+                continue
+            actual_cols.append((key, year))
+
+        actual_cols.sort(key=lambda item: item[0])
+        if len(actual_cols) < 2:
+            return None, "네이버 금융 확정 연간 실적 부족(2개년 미만)"
+
+        prev_key, _prev_year = actual_cols[-2]
+        curr_key, curr_year = actual_cols[-1]
+        rev, prev_rev = _pick_naver_row(rows, _REVENUE_NAMES, curr_key, prev_key, scale=_EOK_WON)
+        op, prev_op = _pick_naver_row(rows, _OP_INCOME_NAMES, curr_key, prev_key, scale=_EOK_WON)
+        net, prev_net = _pick_naver_row(rows, _NET_INCOME_NAMES, curr_key, prev_key, scale=_EOK_WON)
+        dps, prev_dps = _pick_naver_row(rows, _NAVER_DPS_NAMES, curr_key, prev_key, scale=1.0)
+
+        if rev is None and op is None and net is None:
+            return None, "네이버 금융 손익 항목 없음"
+
+        return (
+            FundamentalSnapshot(
+                symbol=symbol,
+                fiscal_year=curr_year,
+                revenue=rev,
+                prev_revenue=prev_rev,
+                op_income=op,
+                prev_op_income=prev_op,
+                net_income=net,
+                prev_net_income=prev_net,
+                dps=dps,
+                prev_dps=prev_dps,
+                source="NAVER",
+                fetched_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+            "",
+        )
+
+    def get_snapshot(self, symbol: str, as_of: Optional[date] = None) -> Optional[FundamentalSnapshot]:
+        """Return the latest actual annual snapshot before `as_of` from Naver Finance, or None (fail-closed)."""
+        sym = str(symbol).strip()
+        if sym.isdigit() and len(sym) < 6:
+            sym = sym.zfill(6)
+        target = as_of or date.today()
+        memo_key = f"{sym}@{target.year}"
+        if memo_key in self._memo:
+            return self._memo[memo_key]
+
+        hit, cached, cached_reason = self._load_cached_snapshot(sym, target)
+        if hit:
+            if cached is None and cached_reason:
+                self._last_errors[sym] = cached_reason
+            else:
+                self._last_errors.pop(sym, None)
+            self._memo[memo_key] = cached
+            return cached
+
+        try:
+            payload = self._get(sym).json()
+        except Exception as exc:
+            if isinstance(exc, requests.exceptions.Timeout):
+                reason = "네이버 금융 응답 시간 초과"
+            elif isinstance(exc, requests.exceptions.ConnectionError):
+                reason = "네이버 금융 서버 연결 실패"
+            else:
+                reason = f"네이버 금융 조회 오류: {type(exc).__name__}"
+            self._last_errors[sym] = reason
+            logger.warning("Naver fundamentals fetch failed for %s: %s", sym, exc)
+            return None
+
+        snap, missing_reason = self._parse_payload(sym, payload, target)
+        if snap is None:
+            self._last_errors[sym] = missing_reason
+        else:
+            self._last_errors.pop(sym, None)
+        self._save_snapshot(sym, snap, reason=missing_reason)
+        self._memo[memo_key] = snap
+        return snap
