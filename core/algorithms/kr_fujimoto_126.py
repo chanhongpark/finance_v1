@@ -104,7 +104,15 @@ class KRFujimoto126Algorithm(Algorithm):
                 snap = fn()
             except Exception:
                 snap = None
-        res = evaluate_three_up(snap)
+        missing_reason = ""
+        if snap is None:
+            reason_fn = extra.get("fundamentals_reason_fn")
+            if callable(reason_fn):
+                try:
+                    missing_reason = str(reason_fn() or "")
+                except Exception:
+                    missing_reason = ""
+        res = evaluate_three_up(snap, missing_reason=missing_reason)
         cond = Condition("3증(증수·증익·증배)", res.summary, "모두 충족", "==", res.passed, "DART 사업보고서 기준 펀더멘털 필터")
         return res.passed, cond
 

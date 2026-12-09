@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -28,11 +29,13 @@ logger = logging.getLogger(__name__)
 DART_BASE = "https://opendart.fss.or.kr/api"
 ANNUAL_REPORT_CODE = "11011"
 SNAPSHOT_TTL_SECONDS = 7 * 86400.0
+MISSING_SNAPSHOT_TTL_SECONDS = 3600.0
 CORP_CODE_TTL_SECONDS = 30 * 86400.0
+_CACHE_SCHEMA_VERSION = 2
 
-_REVENUE_NAMES = ("매출액", "수익(매출액)", "영업수익", "매출")
+_REVENUE_NAMES = ("매출액", "수익(매출액)", "영업수익", "매출", "수익")
 _OP_INCOME_NAMES = ("영업이익", "영업이익(손실)")
-_NET_INCOME_NAMES = ("당기순이익", "당기순이익(손실)")
+_NET_INCOME_NAMES = ("당기순이익", "당기순이익(손실)", "당기순이익(손실)의 귀속", "연결당기순이익")
 _DPS_LABEL = "주당 현금배당금"
 
 
@@ -74,13 +77,18 @@ def _gt(curr: Optional[float], prev: Optional[float]) -> bool:
     return curr is not None and prev is not None and float(curr) > float(prev)
 
 
-def evaluate_three_up(snapshot: Optional[FundamentalSnapshot]) -> ThreeUpResult:
+def evaluate_three_up(
+    snapshot: Optional[FundamentalSnapshot],
+    missing_reason: str = "",
+) -> ThreeUpResult:
     """
     증수: 매출액 증가 / 증익: 영업이익 증가 & 흑자 (영업이익 미제공 시 당기순이익) / 증배: 현금 DPS 증가 & > 0.
     Missing data always fails (fail-closed).
     """
     if snapshot is None:
-        return ThreeUpResult(False, False, False, False, "재무 데이터 없음(3증 확인 불가)")
+        detail = str(missing_reason or "").strip()
+        msg = f"재무 데이터 없음({detail})" if detail else "재무 데이터 없음(3증 확인 불가)"
+        return ThreeUpResult(False, False, False, False, msg)
 
     revenue_up = _gt(snapshot.revenue, snapshot.prev_revenue)
     if snapshot.op_income is not None and snapshot.prev_op_income is not None:
@@ -111,16 +119,28 @@ def _parse_amount(raw: Any) -> Optional[float]:
         return None
 
 
+def _normalize_account_name(raw: Any) -> str:
+    """Strip whitespace and leading Roman-numeral/index prefixes (e.g. 'Ⅰ. 매출액' -> '매출액')."""
+    s = str(raw or "").strip()
+    if "." in s[:5]:
+        prefix, rest = s.split(".", 1)
+        if prefix.strip() in {"I", "II", "III", "IV", "V", "VI", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "1", "2", "3", "4", "5"}:
+            s = rest.strip()
+    return "".join(s.split())
+
+
 def _pick_account(items: List[Dict[str, Any]], names: Tuple[str, ...]) -> Tuple[Optional[float], Optional[float]]:
     """Return (thstrm, frmtrm) for the first matching account, preferring consolidated (CFS) statements."""
+    normalized_targets = tuple(_normalize_account_name(n) for n in names)
     for fs_div in ("CFS", "OFS"):
-        for name in names:
+        for raw_name, norm_name in zip(names, normalized_targets):
             for it in items:
                 if str(it.get("fs_div", "")).upper() != fs_div:
                     continue
                 if str(it.get("sj_div", "IS")).upper() not in {"IS", "CIS"}:
                     continue
-                if str(it.get("account_nm", "")).strip() == name:
+                acct = str(it.get("account_nm", "")).strip()
+                if acct == raw_name or _normalize_account_name(acct) == norm_name:
                     return _parse_amount(it.get("thstrm_amount")), _parse_amount(it.get("frmtrm_amount"))
     return None, None
 
@@ -136,6 +156,24 @@ def _pick_dps(items: List[Dict[str, Any]]) -> Tuple[Optional[float], Optional[fl
 
 HttpGet = Callable[[str, Dict[str, Any]], requests.Response]
 
+_API_KEY_RE = re.compile(r"(crtfc_key=)[^&\s\"')]+", re.IGNORECASE)
+
+
+def _redact_api_key(text: Any) -> str:
+    return _API_KEY_RE.sub(r"\1***", str(text or ""))
+
+
+def _summarize_exception(exc: Exception) -> str:
+    """Short, key-safe Korean diagnostic message for UI display."""
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "DART 서버 연결 시간 초과(해외 IP 차단 또는 지연)"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "DART 서버 응답 시간 초과"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "DART 서버 연결 실패"
+    msg = _redact_api_key(exc)
+    return msg[:120] if len(msg) > 120 else msg
+
 
 class DartFundamentalProvider:
     """DART OpenAPI-backed 3-up fundamentals with local JSON cache under data/shared/fundamentals."""
@@ -145,30 +183,57 @@ class DartFundamentalProvider:
         api_key: str,
         cache_dir: Path | str = Path("data") / "shared" / "fundamentals",
         http_get: Optional[HttpGet] = None,
-        timeout: float = 10.0,
+        timeout: float = 15.0,
         min_interval_seconds: float = 0.1,
+        max_retries: int = 2,
     ) -> None:
         if not api_key:
             raise ValueError("DART API key is required")
         self.api_key = api_key
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.timeout = timeout
+        self.timeout = float(timeout)
+        self._custom_http_get = http_get
         self._http_get = http_get or (lambda url, params: requests.get(url, params=params, timeout=self.timeout))
         self._min_interval = float(min_interval_seconds)
+        self._max_retries = max(0, int(max_retries))
         self._last_call = 0.0
         self._corp_codes: Optional[Dict[str, str]] = None
         self._memo: Dict[str, Optional[FundamentalSnapshot]] = {}
+        self._last_errors: Dict[str, str] = {}
+
+    def get_last_error(self, symbol: str) -> str:
+        sym = str(symbol).strip()
+        if sym.isdigit() and len(sym) < 6:
+            sym = sym.zfill(6)
+        return self._last_errors.get(sym, "")
 
     # ---------------- HTTP ----------------
-    def _get(self, endpoint: str, params: Dict[str, Any]) -> requests.Response:
-        wait = self._min_interval - (time.monotonic() - self._last_call)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_call = time.monotonic()
-        resp = self._http_get(f"{DART_BASE}/{endpoint}", {"crtfc_key": self.api_key, **params})
-        resp.raise_for_status()
-        return resp
+    def _get(self, endpoint: str, params: Dict[str, Any], *, read_timeout: Optional[float] = None) -> requests.Response:
+        full_url = f"{DART_BASE}/{endpoint}"
+        full_params = {"crtfc_key": self.api_key, **params}
+        last_exc: Optional[Exception] = None
+        for attempt in range(self._max_retries + 1):
+            wait = self._min_interval - (time.monotonic() - self._last_call)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_call = time.monotonic()
+            try:
+                if self._custom_http_get is not None:
+                    resp = self._custom_http_get(full_url, full_params)
+                else:
+                    t_read = float(read_timeout) if read_timeout is not None else max(self.timeout, 20.0)
+                    resp = requests.get(full_url, params=full_params, timeout=(self.timeout, t_read))
+                resp.raise_for_status()
+                return resp
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                last_exc = exc
+                if attempt < self._max_retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _get_json(self, endpoint: str, params: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
         body = self._get(endpoint, params).json()
@@ -193,9 +258,21 @@ class DartFundamentalProvider:
                 return self._corp_codes
             except (OSError, json.JSONDecodeError):
                 pass
-        resp = self._get("corpCode.xml", {})
-        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-            xml_bytes = zf.read(zf.namelist()[0])
+        resp = self._get("corpCode.xml", {}, read_timeout=max(self.timeout, 45.0))
+        try:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                xml_bytes = zf.read(zf.namelist()[0])
+        except zipfile.BadZipFile:
+            # OpenDART returns an XML error document (HTTP 200) instead of a ZIP on invalid key / rate limit
+            try:
+                root = ET.fromstring(resp.content)
+                status = (root.findtext("status") or "").strip()
+                message = (root.findtext("message") or "").strip()
+                if status:
+                    raise RuntimeError(f"DART corpCode.xml error ({status}): {message}")
+            except ET.ParseError:
+                pass
+            raise RuntimeError("DART corpCode.xml 응답이 올바른 ZIP 형식이 아닙니다")
         mapping: Dict[str, str] = {}
         for node in ET.fromstring(xml_bytes).iter("list"):
             stock_code = (node.findtext("stock_code") or "").strip()
@@ -210,39 +287,74 @@ class DartFundamentalProvider:
     def _snapshot_path(self, symbol: str) -> Path:
         return self.cache_dir / f"KR_{symbol}.json"
 
-    def _load_cached_snapshot(self, symbol: str, as_of: date) -> Tuple[bool, Optional[FundamentalSnapshot]]:
+    def _load_cached_snapshot(self, symbol: str, as_of: date) -> Tuple[bool, Optional[FundamentalSnapshot], str]:
         path = self._snapshot_path(symbol)
-        if not path.exists() or (time.time() - path.stat().st_mtime) >= SNAPSHOT_TTL_SECONDS:
-            return False, None
+        if not path.exists():
+            return False, None, ""
+        age = time.time() - path.stat().st_mtime
+        if age >= SNAPSHOT_TTL_SECONDS:
+            return False, None, ""
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return False, None
+            return False, None, ""
         if data.get("missing"):
-            return True, None
+            if age >= MISSING_SNAPSHOT_TTL_SECONDS or int(data.get("schema", 1)) < _CACHE_SCHEMA_VERSION:
+                return False, None, ""
+            return True, None, str(data.get("reason", "") or "DART 사업보고서 미조회")
         snap = FundamentalSnapshot.from_dict(data)
         if int(snap.fiscal_year or 0) >= as_of.year:
-            return False, None
-        return True, snap
+            return False, None, ""
+        return True, snap, ""
 
-    def _save_snapshot(self, symbol: str, snap: Optional[FundamentalSnapshot]) -> None:
-        payload = snap.to_dict() if snap is not None else {"symbol": symbol, "missing": True}
+    def _save_snapshot(self, symbol: str, snap: Optional[FundamentalSnapshot], reason: str = "") -> None:
+        if snap is not None:
+            payload: Dict[str, Any] = snap.to_dict()
+        else:
+            payload = {"symbol": symbol, "missing": True, "schema": _CACHE_SCHEMA_VERSION, "reason": reason}
         self._snapshot_path(symbol).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    def _fetch_full_accounts(self, corp_code: str, year: int) -> List[Dict[str, Any]]:
+        """Fallback to fnlttSinglAcntAll.json (full XBRL statement) when fnlttSinglAcnt.json has no IS rows."""
+        combined: List[Dict[str, Any]] = []
+        for fs_div in ("CFS", "OFS"):
+            rows = self._get_json(
+                "fnlttSinglAcntAll.json",
+                {"corp_code": corp_code, "bsns_year": str(year), "reprt_code": ANNUAL_REPORT_CODE, "fs_div": fs_div},
+            )
+            if not rows:
+                continue
+            for it in rows:
+                if not it.get("fs_div"):
+                    it = {**it, "fs_div": fs_div}
+                combined.append(it)
+            if combined:
+                break
+        return combined
 
     def _fetch_year(self, corp_code: str, symbol: str, year: int) -> Optional[FundamentalSnapshot]:
         accounts = self._get_json(
             "fnlttSinglAcnt.json",
             {"corp_code": corp_code, "bsns_year": str(year), "reprt_code": ANNUAL_REPORT_CODE},
         )
+        rev, prev_rev = _pick_account(accounts or [], _REVENUE_NAMES)
+        op, prev_op = _pick_account(accounts or [], _OP_INCOME_NAMES)
+        net, prev_net = _pick_account(accounts or [], _NET_INCOME_NAMES)
+
+        if not accounts or (rev is None and op is None and net is None):
+            full_accounts = self._fetch_full_accounts(corp_code, year)
+            if full_accounts:
+                accounts = full_accounts
+                rev, prev_rev = _pick_account(accounts, _REVENUE_NAMES)
+                op, prev_op = _pick_account(accounts, _OP_INCOME_NAMES)
+                net, prev_net = _pick_account(accounts, _NET_INCOME_NAMES)
+
         if not accounts:
             return None
         dividends = self._get_json(
             "alotMatter.json",
             {"corp_code": corp_code, "bsns_year": str(year), "reprt_code": ANNUAL_REPORT_CODE},
         ) or []
-        rev, prev_rev = _pick_account(accounts, _REVENUE_NAMES)
-        op, prev_op = _pick_account(accounts, _OP_INCOME_NAMES)
-        net, prev_net = _pick_account(accounts, _NET_INCOME_NAMES)
         dps, prev_dps = _pick_dps(dividends)
         return FundamentalSnapshot(
             symbol=symbol,
@@ -268,24 +380,40 @@ class DartFundamentalProvider:
         if memo_key in self._memo:
             return self._memo[memo_key]
 
-        hit, cached = self._load_cached_snapshot(sym, target)
+        hit, cached, cached_reason = self._load_cached_snapshot(sym, target)
         if hit:
+            if cached is None and cached_reason:
+                self._last_errors[sym] = cached_reason
+            else:
+                self._last_errors.pop(sym, None)
             self._memo[memo_key] = cached
             return cached
 
+        missing_reason = ""
         try:
             corp_code = self._load_corp_codes().get(sym)
             snap: Optional[FundamentalSnapshot] = None
-            if corp_code:
-                for year in (target.year - 1, target.year - 2):
+            if not corp_code:
+                missing_reason = f"DART 고유번호 없음({sym})"
+            else:
+                years = (target.year - 1, target.year - 2)
+                for year in years:
                     snap = self._fetch_year(corp_code, sym, year)
                     if snap is not None:
                         break
+                if snap is None:
+                    missing_reason = f"DART 사업보고서 미조회(FY{years[0]}·FY{years[1]})"
         except Exception as exc:
-            # Transient failure: do not cache, do not pass the filter
-            logger.warning("DART fundamentals fetch failed for %s: %s", sym, exc)
+            # Transient failure: do not cache, do not pass the filter, redact API key in logs
+            reason = _summarize_exception(exc)
+            self._last_errors[sym] = reason
+            logger.warning("DART fundamentals fetch failed for %s: %s", sym, _redact_api_key(exc))
             return None
 
-        self._save_snapshot(sym, snap)
+        if snap is None:
+            self._last_errors[sym] = missing_reason
+        else:
+            self._last_errors.pop(sym, None)
+        self._save_snapshot(sym, snap, reason=missing_reason)
         self._memo[memo_key] = snap
         return snap

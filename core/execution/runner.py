@@ -75,23 +75,37 @@ def _run_market_screening(
 
     # 3증 fundamentals (KR only): fetched lazily per symbol only when a technical entry condition passes
     fund_provider = getattr(data_provider, "fundamental_provider", None) if market == Market.KR else None
+    fund_status = str(getattr(data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
     fund_memo: Dict[str, Any] = {}
+    fund_reason_memo: Dict[str, str] = {}
 
     def _fundamentals_fn(sym: str):
         def _fetch():
             if fund_provider is None:
+                fund_reason_memo[sym] = fund_status
                 return None
             if sym not in fund_memo:
                 try:
-                    fund_memo[sym] = fund_provider.get_snapshot(sym)
+                    snap = fund_provider.get_snapshot(sym)
+                    fund_memo[sym] = snap
+                    if snap is None and hasattr(fund_provider, "get_last_error"):
+                        fund_reason_memo[sym] = str(fund_provider.get_last_error(sym) or "")
                 except Exception as exc:
                     logger.warning("Fundamentals lookup failed for %s: %s", sym, exc)
                     fund_memo[sym] = None
+                    fund_reason_memo[sym] = f"{type(exc).__name__}"
             return fund_memo[sym]
         return _fetch
 
+    def _fundamentals_reason_fn(sym: str):
+        return lambda: fund_reason_memo.get(sym, "")
+
     def _entry_extra(sym: str, algo_id: str) -> Dict[str, Any]:
-        return {"existing_lot": _find_open_lot(sym, algo_id), "fundamentals_fn": _fundamentals_fn(sym)}
+        return {
+            "existing_lot": _find_open_lot(sym, algo_id),
+            "fundamentals_fn": _fundamentals_fn(sym),
+            "fundamentals_reason_fn": _fundamentals_reason_fn(sym),
+        }
 
     def _find_open_lot(sym: str, algo_id: str):
         return next(

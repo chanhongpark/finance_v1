@@ -170,6 +170,81 @@ def test_dart_provider_parses_annual_report_and_falls_back_to_previous_year(tmp_
     assert calls2 == []
 
 
+def test_dart_provider_retries_connect_timeout_redacts_key_and_exposes_reason(tmp_path: Path, caplog) -> None:
+    import logging
+    import requests
+
+    attempts = {"n": 0}
+
+    def failing_http(url: str, params: dict):
+        attempts["n"] += 1
+        raise requests.exceptions.ConnectTimeout(
+            f"HTTPSConnectionPool(host='opendart.fss.or.kr', port=443): url={url}?crtfc_key={params.get('crtfc_key')} timed out"
+        )
+
+    provider = DartFundamentalProvider(
+        "SECRET_DART_KEY_12345",
+        cache_dir=tmp_path / "f_timeout",
+        http_get=failing_http,
+        min_interval_seconds=0,
+        max_retries=1,
+    )
+    with caplog.at_level(logging.WARNING):
+        snap = provider.get_snapshot("071320", as_of=date(2026, 6, 1))
+
+    assert snap is None
+    assert attempts["n"] == 2  # initial + 1 retry
+    assert "연결 시간 초과" in provider.get_last_error("071320")
+    assert "SECRET_DART_KEY_12345" not in caplog.text
+    assert "crtfc_key=***" in caplog.text
+
+
+def test_dart_provider_falls_back_to_fnltt_singl_acnt_all(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("CORPCODE.xml", "<result><list><corp_code>00159698</corp_code><stock_code>071320</stock_code></list></result>")
+    zip_bytes = buf.getvalue()
+
+    class Resp:
+        def __init__(self, data=None, content=b""):
+            self._data = data
+            self.content = content
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    def http_get(url: str, params: dict):
+        if url.endswith("corpCode.xml"):
+            return Resp(content=zip_bytes)
+        if url.endswith("fnlttSinglAcnt.json"):
+            return Resp({"status": "013", "message": "조회된 데이타가 없습니다."})
+        if url.endswith("fnlttSinglAcntAll.json") and params.get("bsns_year") == "2025":
+            return Resp({
+                "status": "000",
+                "list": [
+                    {"sj_div": "IS", "account_nm": "Ⅰ. 매출액", "thstrm_amount": "3998200", "frmtrm_amount": "3570300"},
+                    {"sj_div": "IS", "account_nm": "영업이익", "thstrm_amount": "529600", "frmtrm_amount": "327900"},
+                ],
+            })
+        if url.endswith("alotMatter.json") and params.get("bsns_year") == "2025":
+            return Resp({
+                "status": "000",
+                "list": [{"se": "주당 현금배당금(원)", "stock_knd": "보통주", "thstrm": "6,157", "frmtrm": "3,879"}],
+            })
+        return Resp({"status": "013", "message": "no data"})
+
+    provider = DartFundamentalProvider("KEY", cache_dir=tmp_path / "f_all", http_get=http_get, min_interval_seconds=0)
+    snap = provider.get_snapshot("071320", as_of=date(2026, 6, 1))
+    assert snap is not None and snap.fiscal_year == 2025
+    assert evaluate_three_up(snap).passed
+
+
 def test_kr_screening_without_dart_key_reports_note_and_no_fujimoto_buy(tmp_path: Path) -> None:
     from core.data.cache_store import SharedMarketCache
     from core.data.market_data_provider import HybridMarketDataProvider
