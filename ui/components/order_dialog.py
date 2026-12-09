@@ -31,6 +31,7 @@ from core.algorithms.base import (
     get_supported_price_types,
     validate_price_type_for_phase,
 )
+from core.data.fundamentals import KrOrderInsight, NaverFundamentalProvider
 from core.execution.order_service import OrderService
 from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.kis.client import MockKISClient
@@ -476,6 +477,106 @@ def _build_price_chart(
     return fig
 
 
+def _format_streak_badge(streak: int) -> str:
+    if streak > 0:
+        return f"🟢 {streak}일 연속 순매수"
+    if streak < 0:
+        return f"🔴 {abs(streak)}일 연속 순매도"
+    return "⚪ 보합 (0주)"
+
+
+def _format_signed_qty(qty: int) -> str:
+    if qty > 0:
+        return f"+{qty:,}주"
+    if qty < 0:
+        return f"{qty:,}주"
+    return "0주"
+
+
+def _render_kr_fundamental_supply_expander(services: AppServices, symbol: str) -> None:
+    """Collapsible KR fundamental (ROE/부채비율/영업이익률/PBR/배당수익률/분기 YoY) & investor supply panel."""
+    with st.expander("📊 펀더멘털 · 수급 상세 (네이버 금융)", expanded=False):
+        provider = getattr(services.data_provider, "fundamental_provider", None)
+        if not hasattr(provider, "get_order_insight"):
+            provider = NaverFundamentalProvider()
+        try:
+            insight: Optional[KrOrderInsight] = provider.get_order_insight(symbol)
+        except Exception as exc:
+            st.caption(f"네이버 금융 상세 정보를 불러오지 못했습니다: {exc}")
+            return
+
+        if insight is None:
+            st.caption("네이버 금융 상세 정보를 조회할 수 없습니다.")
+            return
+
+        # 1. Fundamental ratios
+        has_any_ratio = any(
+            v is not None for v in (insight.roe, insight.debt_ratio, insight.op_margin, insight.pbr, insight.dividend_yield)
+        )
+        st.markdown("**1. 펀더멘털 지표**")
+        if has_any_ratio:
+            cols = st.columns(5)
+            cols[0].metric("ROE", f"{insight.roe:.2f}%" if insight.roe is not None else "-")
+            cols[1].metric("부채비율", f"{insight.debt_ratio:.1f}%" if insight.debt_ratio is not None else "-")
+            cols[2].metric("영업이익률", f"{insight.op_margin:.2f}%" if insight.op_margin is not None else "-")
+            cols[3].metric("PBR", f"{insight.pbr:.2f}배" if insight.pbr is not None else "-")
+            cols[4].metric("배당수익률", f"{insight.dividend_yield:.2f}%" if insight.dividend_yield is not None else "-")
+            meta_bits = []
+            if insight.ratio_period:
+                meta_bits.append(f"재무비율 기준: {insight.ratio_period} (확정)")
+            if insight.dps is not None:
+                meta_bits.append(f"주당배당금: {insight.dps:,.0f}원")
+            if meta_bits:
+                st.caption(" · ".join(meta_bits))
+        else:
+            st.caption("재무비율 데이터가 없습니다 (ETF 또는 미제공 종목).")
+
+        # 2. Quarterly YoY growth
+        if insight.quarter_yoy:
+            st.markdown(f"**2. 분기 실적 YoY 성장 ({insight.prev_quarter_period} → {insight.quarter_period}, 억원)**")
+            yoy_rows = [
+                {
+                    "항목": m.label,
+                    insight.prev_quarter_period: f"{m.prev:,.0f}" if m.prev is not None else "-",
+                    insight.quarter_period: f"{m.curr:,.0f}" if m.curr is not None else "-",
+                    "YoY": m.status_text,
+                }
+                for m in insight.quarter_yoy
+            ]
+            st.dataframe(pd.DataFrame(yoy_rows), hide_index=True, width="stretch")
+        elif has_any_ratio:
+            st.caption("전년 동기 확정 분기 실적이 없어 YoY 비교를 생략했습니다.")
+
+        # 3. Foreigner & institution supply/demand
+        st.markdown("**3. 외국인 · 기관 수급 (최근 거래일 기준)**")
+        if insight.recent_trends:
+            c_for, c_org = st.columns(2)
+            c_for.markdown(
+                f"**외국인:** {_format_streak_badge(insight.foreigner_streak)}  \n"
+                f"5일 누적: `{_format_signed_qty(insight.foreigner_5d_net)}` · 보유율: `{insight.foreigner_hold_ratio}`"
+            )
+            c_org.markdown(
+                f"**기관:** {_format_streak_badge(insight.organ_streak)}  \n"
+                f"5일 누적: `{_format_signed_qty(insight.organ_5d_net)}`"
+            )
+            trend_df = pd.DataFrame(
+                [
+                    {
+                        "일자": r.bizdate,
+                        "종가": r.close_price,
+                        "외국인": _format_signed_qty(r.foreigner_net),
+                        "기관": _format_signed_qty(r.organ_net),
+                        "개인": _format_signed_qty(r.individual_net),
+                        "외인보유율": r.foreigner_hold_ratio,
+                    }
+                    for r in insight.recent_trends
+                ]
+            )
+            st.dataframe(trend_df, hide_index=True, width="stretch")
+        else:
+            st.caption("투자자별 매매동향 데이터가 없습니다.")
+
+
 def _render_evidence_chart(services: AppServices, signal: Signal, order_price: Optional[float]) -> None:
     lot: Optional[Lot] = None
     all_lots = services.sheet.load_lots()
@@ -828,6 +929,8 @@ def open_order_confirmation_dialog(
         with st.expander("판단 조건 상세 ⓘ", expanded=False):
             for c in active_signal.conditions:
                 st.write(f"- {c.format_badge()} — {c.desc}")
+    if is_kr:
+        _render_kr_fundamental_supply_expander(services, signal.symbol)
 
     st.divider()
     live_kis_without_sheet = services.sheet.is_in_memory and not isinstance(services.kis, MockKISClient)

@@ -420,6 +420,9 @@ class DartFundamentalProvider:
 
 
 NAVER_FINANCE_ANNUAL_URL = "https://m.stock.naver.com/api/stock/{symbol}/finance/annual"
+NAVER_FINANCE_QUARTER_URL = "https://m.stock.naver.com/api/stock/{symbol}/finance/quarter"
+NAVER_INTEGRATION_URL = "https://m.stock.naver.com/api/stock/{symbol}/integration"
+INSIGHT_CACHE_TTL_SECONDS = 300.0
 _NAVER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -429,6 +432,110 @@ _NAVER_HEADERS = {
 }
 _NAVER_DPS_NAMES = ("주당배당금", "주당현금배당금", "주당배당금(원)")
 _EOK_WON = 1e8
+
+
+@dataclass(frozen=True)
+class QuarterYoYMetric:
+    """Single quarterly financial metric (억원) with YoY comparison."""
+    label: str
+    curr: Optional[float]
+    prev: Optional[float]
+    yoy_pct: Optional[float]
+    status_text: str
+
+
+@dataclass(frozen=True)
+class SupplyTrendRow:
+    """One trading day of investor supply/demand from Naver Finance dealTrendInfos."""
+    bizdate: str
+    close_price: str
+    foreigner_net: int
+    organ_net: int
+    individual_net: int
+    foreigner_hold_ratio: str
+
+
+@dataclass(frozen=True)
+class KrOrderInsight:
+    """Detailed KR fundamental & supply/demand snapshot for the order confirmation dialog."""
+    symbol: str
+    # Valuation & profitability ratios
+    roe: Optional[float]
+    debt_ratio: Optional[float]
+    op_margin: Optional[float]
+    pbr: Optional[float]
+    dividend_yield: Optional[float]
+    dps: Optional[float]
+    ratio_period: str
+    # Quarterly YoY growth (latest actual quarter vs same quarter 1 year ago)
+    quarter_period: str
+    prev_quarter_period: str
+    quarter_yoy: Tuple[QuarterYoYMetric, ...]
+    # Investor supply/demand (외국인 / 기관)
+    foreigner_streak: int  # >0: consecutive net buy days, <0: consecutive net sell days
+    organ_streak: int
+    foreigner_5d_net: int
+    organ_5d_net: int
+    foreigner_hold_ratio: str
+    recent_trends: Tuple[SupplyTrendRow, ...]
+    fetched_at: str = ""
+
+
+def _parse_int_qty(raw: Any) -> int:
+    s = str(raw if raw is not None else "").replace(",", "").replace("+", "").strip()
+    if not s or s in {"-", "—"}:
+        return 0
+    try:
+        return int(float(s))
+    except ValueError:
+        return 0
+
+
+def _parse_ratio_text(raw: Any) -> Optional[float]:
+    s = str(raw if raw is not None else "").replace(",", "").replace("%", "").replace("배", "").replace("원", "").strip()
+    if not s or s in {"-", "—", "N/A"}:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _format_quarter_label(key: str) -> str:
+    s = str(key or "").strip()
+    if len(s) >= 6 and s[:6].isdigit():
+        yr = s[:4]
+        mo = int(s[4:6])
+        q = max(1, min(4, (mo - 1) // 3 + 1))
+        return f"{yr}.{q}Q"
+    return s
+
+
+def _build_yoy_metric(label: str, curr: Optional[float], prev: Optional[float]) -> QuarterYoYMetric:
+    if curr is None or prev is None:
+        return QuarterYoYMetric(label, curr, prev, None, "—")
+    if prev > 0 and curr > 0:
+        pct = ((curr - prev) / prev) * 100.0
+        return QuarterYoYMetric(label, curr, prev, pct, f"{pct:+.1f}%")
+    if prev <= 0 and curr > 0:
+        return QuarterYoYMetric(label, curr, prev, None, "흑자전환")
+    if prev > 0 and curr <= 0:
+        return QuarterYoYMetric(label, curr, prev, None, "적자전환")
+    return QuarterYoYMetric(label, curr, prev, None, "적자축소" if curr > prev else "적자확대")
+
+
+def _compute_streak(values: List[int]) -> int:
+    """Count consecutive net-buy (>0) or net-sell (<0) trading days starting from the most recent day."""
+    if not values or values[0] == 0:
+        return 0
+    sign = 1 if values[0] > 0 else -1
+    count = 0
+    for v in values:
+        if (sign > 0 and v > 0) or (sign < 0 and v < 0):
+            count += 1
+        else:
+            break
+    return sign * count
 
 
 def _parse_naver_period_year(col: Dict[str, Any]) -> Optional[int]:
@@ -489,6 +596,7 @@ class NaverFundamentalProvider:
         self._last_call = 0.0
         self._memo: Dict[str, Optional[FundamentalSnapshot]] = {}
         self._last_errors: Dict[str, str] = {}
+        self._insight_memo: Dict[str, Tuple[float, Optional[KrOrderInsight]]] = {}
 
     def get_last_error(self, symbol: str) -> str:
         sym = str(symbol).strip()
@@ -496,8 +604,7 @@ class NaverFundamentalProvider:
             sym = sym.zfill(6)
         return self._last_errors.get(sym, "")
 
-    def _get(self, symbol: str) -> requests.Response:
-        url = NAVER_FINANCE_ANNUAL_URL.format(symbol=symbol)
+    def _get_url(self, url: str, symbol: str) -> requests.Response:
         last_exc: Optional[Exception] = None
         for attempt in range(self._max_retries + 1):
             wait = self._min_interval - (time.monotonic() - self._last_call)
@@ -523,6 +630,9 @@ class NaverFundamentalProvider:
                 raise
         assert last_exc is not None
         raise last_exc
+
+    def _get(self, symbol: str) -> requests.Response:
+        return self._get_url(NAVER_FINANCE_ANNUAL_URL.format(symbol=symbol), symbol)
 
     def _snapshot_path(self, symbol: str) -> Path:
         return self.cache_dir / f"KR_{symbol}_NAVER.json"
@@ -645,3 +755,132 @@ class NaverFundamentalProvider:
         self._save_snapshot(sym, snap, reason=missing_reason)
         self._memo[memo_key] = snap
         return snap
+
+    def get_order_insight(self, symbol: str) -> Optional[KrOrderInsight]:
+        """Fetch quarterly fundamentals (ROE, 부채비율, 영업이익률, PBR, 배당수익률, YoY) & investor supply trends."""
+        sym = str(symbol).strip()
+        if sym.isdigit() and len(sym) < 6:
+            sym = sym.zfill(6)
+
+        now = time.monotonic()
+        cached = self._insight_memo.get(sym)
+        if cached is not None and (now - cached[0]) < INSIGHT_CACHE_TTL_SECONDS:
+            return cached[1]
+
+        quarter_payload: Dict[str, Any] = {}
+        integ_payload: Dict[str, Any] = {}
+        try:
+            quarter_payload = self._get_url(NAVER_FINANCE_QUARTER_URL.format(symbol=sym), sym).json() or {}
+        except Exception as exc:
+            logger.warning("Naver quarter finance fetch failed for %s: %s", sym, exc)
+        try:
+            integ_payload = self._get_url(NAVER_INTEGRATION_URL.format(symbol=sym), sym).json() or {}
+        except Exception as exc:
+            logger.warning("Naver integration fetch failed for %s: %s", sym, exc)
+
+        if not quarter_payload and not integ_payload:
+            return None
+
+        # 1. Quarterly ratios & YoY growth
+        fi = quarter_payload.get("financeInfo") if isinstance(quarter_payload, dict) else None
+        q_cols = (fi.get("trTitleList") or []) if isinstance(fi, dict) else []
+        q_rows = (fi.get("rowList") or []) if isinstance(fi, dict) else []
+
+        actual_q_keys = sorted(
+            str(c.get("key") or "").strip()
+            for c in q_cols
+            if isinstance(c, dict)
+            and str(c.get("isConsensus", "N")).strip().upper() != "Y"
+            and len(str(c.get("key") or "").strip()) >= 6
+            and str(c.get("key") or "").strip()[:6].isdigit()
+        )
+
+        def _pick_single(rows: List[Dict[str, Any]], names: Tuple[str, ...], key: str) -> Optional[float]:
+            if not key:
+                return None
+            val, _ = _pick_naver_row(rows, names, key, "")
+            return val
+
+        latest_q = actual_q_keys[-1] if actual_q_keys else ""
+        prev_yoy_q = f"{int(latest_q[:4]) - 1}{latest_q[4:]}" if latest_q else ""
+        has_yoy_prev = bool(prev_yoy_q and prev_yoy_q in actual_q_keys)
+
+        roe = _pick_single(q_rows, ("ROE",), latest_q)
+        debt_ratio = _pick_single(q_rows, ("부채비율",), latest_q)
+        op_margin = _pick_single(q_rows, ("영업이익률",), latest_q)
+        q_pbr = _pick_single(q_rows, ("PBR",), latest_q)
+        ratio_period = _format_quarter_label(latest_q) if latest_q else ""
+
+        yoy_metrics: List[QuarterYoYMetric] = []
+        if latest_q and has_yoy_prev:
+            for lbl, names in (
+                ("매출액", _REVENUE_NAMES),
+                ("영업이익", _OP_INCOME_NAMES),
+                ("당기순이익", _NET_INCOME_NAMES),
+            ):
+                curr_v, prev_v = _pick_naver_row(q_rows, names, latest_q, prev_yoy_q, scale=1.0)
+                yoy_metrics.append(_build_yoy_metric(lbl, curr_v, prev_v))
+
+        # 2. Valuation & dividend yield from integration.totalInfos
+        total_map: Dict[str, Any] = {}
+        for item in (integ_payload.get("totalInfos") or []) if isinstance(integ_payload, dict) else []:
+            if isinstance(item, dict) and item.get("key"):
+                total_map[str(item["key"]).strip()] = item.get("value")
+
+        pbr = _parse_ratio_text(total_map.get("PBR"))
+        if pbr is None:
+            pbr = q_pbr
+        div_yield = _parse_ratio_text(total_map.get("배당수익률"))
+        dps = _parse_ratio_text(total_map.get("주당배당금"))
+        foreigner_hold = str(total_map.get("외인소진율") or "").strip()
+
+        # 3. Supply/demand trends from integration.dealTrendInfos (newest-first)
+        raw_trends = (integ_payload.get("dealTrendInfos") or []) if isinstance(integ_payload, dict) else []
+        parsed_rows: List[SupplyTrendRow] = []
+        for it in raw_trends[:20]:
+            if not isinstance(it, dict):
+                continue
+            bdate = str(it.get("bizdate") or "").strip()
+            if len(bdate) == 8 and bdate.isdigit():
+                bdate = f"{bdate[:4]}-{bdate[4:6]}-{bdate[6:]}"
+            parsed_rows.append(
+                SupplyTrendRow(
+                    bizdate=bdate,
+                    close_price=str(it.get("closePrice") or "-").strip(),
+                    foreigner_net=_parse_int_qty(it.get("foreignerPureBuyQuant")),
+                    organ_net=_parse_int_qty(it.get("organPureBuyQuant")),
+                    individual_net=_parse_int_qty(it.get("individualPureBuyQuant")),
+                    foreigner_hold_ratio=str(it.get("foreignerHoldRatio") or "-").strip(),
+                )
+            )
+
+        if not foreigner_hold and parsed_rows:
+            foreigner_hold = parsed_rows[0].foreigner_hold_ratio
+
+        f_streak = _compute_streak([r.foreigner_net for r in parsed_rows])
+        o_streak = _compute_streak([r.organ_net for r in parsed_rows])
+        f_5d = sum(r.foreigner_net for r in parsed_rows[:5])
+        o_5d = sum(r.organ_net for r in parsed_rows[:5])
+
+        insight = KrOrderInsight(
+            symbol=sym,
+            roe=roe,
+            debt_ratio=debt_ratio,
+            op_margin=op_margin,
+            pbr=pbr,
+            dividend_yield=div_yield,
+            dps=dps,
+            ratio_period=ratio_period,
+            quarter_period=_format_quarter_label(latest_q) if latest_q else "",
+            prev_quarter_period=_format_quarter_label(prev_yoy_q) if has_yoy_prev else "",
+            quarter_yoy=tuple(yoy_metrics),
+            foreigner_streak=f_streak,
+            organ_streak=o_streak,
+            foreigner_5d_net=f_5d,
+            organ_5d_net=o_5d,
+            foreigner_hold_ratio=foreigner_hold or "-",
+            recent_trends=tuple(parsed_rows[:5]),
+            fetched_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+        self._insight_memo[sym] = (now, insight)
+        return insight

@@ -311,6 +311,82 @@ def test_naver_provider_parses_annual_actuals_excludes_consensus_and_caches(tmp_
     assert "확정 연간 실적 부족" in etf_provider.get_last_error("069500")
 
 
+def test_naver_order_insight_parses_ratios_yoy_and_supply_streaks(tmp_path: Path) -> None:
+    from core.data.fundamentals import NaverFundamentalProvider
+
+    quarter_payload = {
+        "financeInfo": {
+            "trTitleList": [
+                {"isConsensus": "N", "title": "2025.09.", "key": "202509"},
+                {"isConsensus": "N", "title": "2026.06.", "key": "202606"},
+                {"isConsensus": "N", "title": "2026.09.", "key": "202609"},
+                {"isConsensus": "Y", "title": "2026.12.", "key": "202612"},
+            ],
+            "rowList": [
+                {"title": "매출액", "columns": {"202509": {"value": "1,000"}, "202609": {"value": "1,250"}}},
+                {"title": "영업이익", "columns": {"202509": {"value": "-50"}, "202609": {"value": "120"}}},
+                {"title": "당기순이익", "columns": {"202509": {"value": "100"}, "202609": {"value": "-20"}}},
+                {"title": "영업이익률", "columns": {"202609": {"value": "9.60"}}},
+                {"title": "ROE", "columns": {"202609": {"value": "14.20"}}},
+                {"title": "부채비율", "columns": {"202609": {"value": "85.50"}}},
+                {"title": "PBR", "columns": {"202609": {"value": "0.80"}}},
+            ],
+        }
+    }
+    integ_payload = {
+        "totalInfos": [
+            {"key": "PBR", "value": "0.75배"},
+            {"key": "배당수익률", "value": "4.50%"},
+            {"key": "주당배당금", "value": "2,500원"},
+            {"key": "외인소진율", "value": "12.34%"},
+        ],
+        "dealTrendInfos": [
+            {"bizdate": "20261208", "closePrice": "50,000", "foreignerPureBuyQuant": "+1,000", "organPureBuyQuant": "-200", "individualPureBuyQuant": "-800", "foreignerHoldRatio": "12.34%"},
+            {"bizdate": "20261207", "closePrice": "49,500", "foreignerPureBuyQuant": "+500", "organPureBuyQuant": "-300", "individualPureBuyQuant": "-200", "foreignerHoldRatio": "12.30%"},
+            {"bizdate": "20261204", "closePrice": "49,000", "foreignerPureBuyQuant": "+300", "organPureBuyQuant": "+400", "individualPureBuyQuant": "-700", "foreignerHoldRatio": "12.28%"},
+            {"bizdate": "20261203", "closePrice": "48,500", "foreignerPureBuyQuant": "-100", "organPureBuyQuant": "+100", "individualPureBuyQuant": "0", "foreignerHoldRatio": "12.25%"},
+        ],
+    }
+
+    calls = []
+
+    class Resp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    def http_get(url: str, params: dict):
+        calls.append(url)
+        if url.endswith("/finance/quarter"):
+            return Resp(quarter_payload)
+        return Resp(integ_payload)
+
+    provider = NaverFundamentalProvider(cache_dir=tmp_path / "naver_ins", http_get=http_get, min_interval_seconds=0)
+    ins = provider.get_order_insight("071320")
+    assert ins is not None
+    assert (ins.roe, ins.debt_ratio, ins.op_margin, ins.pbr, ins.dividend_yield, ins.dps) == (14.2, 85.5, 9.6, 0.75, 4.5, 2500.0)
+    assert ins.quarter_period == "2026.3Q" and ins.prev_quarter_period == "2025.3Q"
+    yoy_by_label = {m.label: m for m in ins.quarter_yoy}
+    assert yoy_by_label["매출액"].status_text == "+25.0%"
+    assert yoy_by_label["영업이익"].status_text == "흑자전환"
+    assert yoy_by_label["당기순이익"].status_text == "적자전환"
+    assert ins.foreigner_streak == 3  # 3일 연속 순매수
+    assert ins.organ_streak == -2  # 2일 연속 순매도
+    assert ins.foreigner_5d_net == 1700
+    assert ins.organ_5d_net == 0
+    assert len(ins.recent_trends) == 4
+    assert len(calls) == 2
+
+    # In-memory TTL cache hit: no extra HTTP requests on dialog reruns
+    assert provider.get_order_insight("071320") == ins
+    assert len(calls) == 2
+
+
 def test_kr_screening_without_dart_key_reports_note_and_no_fujimoto_buy(tmp_path: Path) -> None:
     from core.data.cache_store import SharedMarketCache
     from core.data.market_data_provider import HybridMarketDataProvider
