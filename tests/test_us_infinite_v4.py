@@ -427,6 +427,51 @@ def test_order_dialog_infinite_avg_price_progression_chart() -> None:
     assert by_date_kis["2026-09-25"] == pytest.approx(58.0)
 
 
+def test_select_infinite_fills_preserves_sheet_history_on_reverse_sell() -> None:
+    from core.ledger.models import Fill, FillSide
+    from ui.components.order_dialog import _select_infinite_fills, build_infinite_avg_price_series
+
+    dates = pd.date_range("2026-09-15", periods=15, freq="B")
+    df = pd.DataFrame({"date": [d.strftime("%Y-%m-%d") for d in dates]})
+    lot = Lot(
+        lot_id="lot_rev_chart",
+        symbol="TQQQ",
+        market="US",
+        algo_id="us_infinite_buying",
+        algo_version="4.0.0",
+        buy_date="2026-09-22",
+        qty=15,
+        avg_price=58.0,
+    )
+    sheet_fills = [
+        Fill("f1", lot.lot_id, FillSide.BUY, "2026-09-22", 10, 60.0, 0.0, 0.0, "0001"),
+        Fill("f2", lot.lot_id, FillSide.BUY, "2026-09-25", 10, 56.0, 0.0, 0.0, "0002"),
+    ]
+    # Regression: CTOS4001R fails/empty and TTTS3035R inquire_ccnl returns ONLY today's reverse sell
+    ccnl_reverse_only = [
+        {"order_no": "0003", "ord_dt": "2026-09-29", "symbol": "TQQQ", "side": "SELL", "filled_qty": 5, "avg_price": 50.0},
+    ]
+    chosen = _select_infinite_fills(lot, period_rows=[], ccnl_rows=ccnl_reverse_only, sheet_fills=sheet_fills)
+    assert len(chosen) == 3  # both historical BUYs preserved + today's reverse SELL appended
+
+    series, _ = build_infinite_avg_price_series(pd.to_datetime(df["date"]), lot, chosen)
+    assert series is not None
+    by_date = dict(zip(df["date"], series))
+    assert by_date["2026-09-22"] == pytest.approx(60.0)
+    assert by_date["2026-09-25"] == pytest.approx(58.0)
+    assert by_date["2026-09-29"] == pytest.approx(58.0)
+
+    # Full CTOS4001R history (e.g. onboarded lot with 1 sheet snapshot) is still preferred when richer
+    onboarded_sheet = [Fill("f_onb", lot.lot_id, FillSide.BUY, "2026-09-25", 20, 58.0, 0.0, 0.0, "ONB")]
+    full_period = [
+        {"order_no": "1", "ord_dt": "2026-09-22", "symbol": "TQQQ", "side": "BUY", "filled_qty": 10, "avg_price": 60.0},
+        {"order_no": "2", "ord_dt": "2026-09-25", "symbol": "TQQQ", "side": "BUY", "filled_qty": 10, "avg_price": 56.0},
+        {"order_no": "3", "ord_dt": "2026-09-29", "symbol": "TQQQ", "side": "SELL", "filled_qty": 5, "avg_price": 50.0},
+    ]
+    chosen_period = _select_infinite_fills(lot, period_rows=full_period, ccnl_rows=[], sheet_fills=onboarded_sheet)
+    assert chosen_period == full_period
+
+
 def test_v4_per_symbol_configs_override_global_params() -> None:
     algo = USInfiniteBuyingAlgorithm()
     params = {

@@ -677,7 +677,7 @@ class KISClient:
 
         out: List[Dict[str, Any]] = []
         for r in rows:
-            item_sym = str(r.get("pdno", r.get("symb", "")) or "").strip().upper()
+            item_sym = str(r.get("pdno") or r.get("ovrs_pdno") or r.get("symb") or "").strip().upper()
             if sym_u and item_sym and item_sym != sym_u:
                 continue
             code = str(r.get("sll_buy_dvsn_cd", "") or "").strip()
@@ -688,12 +688,13 @@ class KISClient:
                 side = "SELL"
             else:
                 continue
-            raw_dt = str(r.get("trad_dt", r.get("ord_dt", "")) or "").strip()
+            raw_dt = str(r.get("trad_dt") or r.get("ord_dt") or "").strip()
             fmt_dt = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) == 8 and raw_dt.isdigit() else raw_dt
             filled_qty = int(float(r.get("ccld_qty") or r.get("ft_ccld_qty") or 0))
             avg_price = float(
                 r.get("ft_ccld_unpr2")
                 or r.get("ft_ccld_unpr")
+                or r.get("ft_ccld_unpr3")
                 or r.get("ovrs_stck_ccld_unpr")
                 or 0.0
             )

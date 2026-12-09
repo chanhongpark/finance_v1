@@ -94,6 +94,115 @@ def _mark_signal_consumed(signal: Signal) -> None:
     st.session_state[ORDERED_SIGNAL_KEYS] = keys
 
 
+def _select_infinite_fills(
+    lot: Lot,
+    period_rows: Sequence[Dict[str, Any]] = (),
+    ccnl_rows: Sequence[Dict[str, Any]] = (),
+    sheet_fills: Sequence[Fill] = (),
+) -> list[Any]:
+    """
+    Choose the most complete fill history for the US Infinite Buying average-cost chart.
+    - Prefer KIS period history (CTOS4001R) only when it contains BUY fills and covers
+      at least as early/complete a history as the Sheet ledger (e.g. onboarded lots).
+    - Never let a recent-only KIS window (e.g. TTTS3035R `inquire_ccnl`, which only covers
+      ~1 week and may contain only today's reverse sell) overwrite older Sheet `Fills`.
+    - When using Sheet `Fills` as the base, supplement with any newer KIS fills not yet
+      recorded in the Sheet (deduplicated by normalized `order_no` or `(date, side, qty)`).
+    """
+    lot_sym = str(lot.symbol or "").strip().upper()
+    start_dt = pd.to_datetime(str(lot.buy_date or "")[:10], errors="coerce")
+
+    lot_sheet_fills = [
+        f for f in (sheet_fills or ())
+        if isinstance(f, Fill) and f.lot_id == lot.lot_id and int(f.qty or 0) > 0 and float(f.price or 0.0) > 0.0
+    ]
+
+    def _filter_kis(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+        out: list[Dict[str, Any]] = []
+        for r in (rows or ()):
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol", "") or "").strip().upper()
+            if sym and sym != lot_sym:
+                continue
+            qty = int(r.get("filled_qty", r.get("qty", 0)) or 0)
+            price = float(r.get("avg_price", r.get("price", 0.0)) or 0.0)
+            side = str(r.get("side", "") or "").strip().upper()
+            f_dt = pd.to_datetime(str(r.get("ord_dt", r.get("date", "")) or "")[:10], errors="coerce")
+            if qty <= 0 or price <= 0.0 or side not in ("BUY", "SELL") or pd.isna(f_dt):
+                continue
+            if pd.notna(start_dt) and f_dt < start_dt:
+                continue
+            out.append(r)
+        return out
+
+    valid_period = _filter_kis(period_rows)
+    valid_ccnl = _filter_kis(ccnl_rows)
+
+    def _has_buy(rows: Sequence[Dict[str, Any]]) -> bool:
+        return any(str(r.get("side", "") or "").strip().upper() == "BUY" for r in rows)
+
+    def _earliest_kis_dt(rows: Sequence[Dict[str, Any]]) -> Optional[pd.Timestamp]:
+        dts = [
+            pd.to_datetime(str(r.get("ord_dt", r.get("date", "")) or "")[:10], errors="coerce")
+            for r in rows
+        ]
+        dts = [d for d in dts if pd.notna(d)]
+        return min(dts) if dts else None
+
+    if not lot_sheet_fills:
+        if valid_period and _has_buy(valid_period):
+            return list(valid_period)
+        if valid_ccnl and _has_buy(valid_ccnl):
+            return list(valid_ccnl)
+        return list(valid_period or valid_ccnl)
+
+    sheet_dts = [
+        pd.to_datetime(str(f.date or "")[:10], errors="coerce")
+        for f in lot_sheet_fills
+    ]
+    sheet_dts = [d for d in sheet_dts if pd.notna(d)]
+    earliest_sheet_dt = min(sheet_dts) if sheet_dts else None
+    latest_sheet_dt = max(sheet_dts) if sheet_dts else None
+
+    if valid_period and _has_buy(valid_period):
+        earliest_period_dt = _earliest_kis_dt(valid_period)
+        covers_earlier_or_equal = (
+            earliest_sheet_dt is None
+            or (earliest_period_dt is not None and earliest_period_dt <= earliest_sheet_dt)
+        )
+        if covers_earlier_or_equal and len(valid_period) >= len(lot_sheet_fills):
+            return list(valid_period)
+
+    merged: list[Any] = list(lot_sheet_fills)
+    seen_order_nos = {
+        str(f.order_no or "").strip().lstrip("0")
+        for f in lot_sheet_fills
+        if str(f.order_no or "").strip().lstrip("0")
+    }
+    seen_sigs = {
+        (str(f.date or "")[:10], f.side.value, int(f.qty or 0))
+        for f in lot_sheet_fills
+    }
+    for r in list(valid_period) + list(valid_ccnl):
+        f_dt = pd.to_datetime(str(r.get("ord_dt", r.get("date", "")) or "")[:10], errors="coerce")
+        if latest_sheet_dt is not None and pd.notna(f_dt) and f_dt < latest_sheet_dt:
+            continue
+        ono = str(r.get("order_no", "") or "").strip().lstrip("0")
+        sig = (
+            f_dt.strftime("%Y-%m-%d") if pd.notna(f_dt) else "",
+            str(r.get("side", "") or "").strip().upper(),
+            int(r.get("filled_qty", r.get("qty", 0)) or 0),
+        )
+        if (ono and ono in seen_order_nos) or sig in seen_sigs:
+            continue
+        if ono:
+            seen_order_nos.add(ono)
+        seen_sigs.add(sig)
+        merged.append(r)
+    return merged
+
+
 def build_infinite_avg_price_series(
     dates: pd.Series,
     lot: Optional[Lot],
@@ -623,11 +732,15 @@ def _render_evidence_chart(services: AppServices, signal: Signal, order_price: O
 
     infinite_fills: Sequence[Any] = ()
     if signal.algo_id == "us_infinite_buying" and lot is not None:
-        # Prefer KIS CTOS4001R period transaction history (covers full range since lot.buy_date;
-        # TTTS3035R inquire-ccnl only returns the current week), then fall back to inquire_ccnl / Sheet Fills.
-        kis_rows: list[Dict[str, Any]] = []
+        period_rows: list[Dict[str, Any]] = []
+        ccnl_rows: list[Dict[str, Any]] = []
+        sheet_fills: Sequence[Fill] = ()
         kis_client = getattr(services, "kis", None)
         sym_u = signal.symbol.strip().upper()
+        try:
+            sheet_fills = services.sheet.load_fills()
+        except Exception:
+            sheet_fills = ()
         if kis_client is not None and hasattr(kis_client, "inquire_us_period_transactions"):
             try:
                 start_ymd = str(lot.buy_date or "")[:10].replace("-", "")
@@ -635,30 +748,29 @@ def _render_evidence_chart(services: AppServices, signal: Signal, order_price: O
                 raw_period = kis_client.inquire_us_period_transactions(
                     symbol=sym_u, start_date=start_ymd, end_date=end_ymd
                 )
-                kis_rows = [
+                period_rows = [
                     r for r in (raw_period or [])
                     if int(r.get("filled_qty", 0) or 0) > 0 and float(r.get("avg_price", 0.0) or 0.0) > 0.0
                 ]
             except Exception:
-                kis_rows = []
-        if not kis_rows and kis_client is not None and hasattr(kis_client, "inquire_ccnl"):
+                period_rows = []
+        if not period_rows and kis_client is not None and hasattr(kis_client, "inquire_ccnl"):
             try:
                 raw_ccnl = kis_client.inquire_ccnl(market=signal.market.value, lookback_days=max(30, lookback))
-                kis_rows = [
+                ccnl_rows = [
                     r for r in (raw_ccnl or [])
                     if str(r.get("symbol", "") or "").strip().upper() == sym_u
                     and int(r.get("filled_qty", 0) or 0) > 0
                     and float(r.get("avg_price", 0.0) or 0.0) > 0.0
                 ]
             except Exception:
-                kis_rows = []
-        if kis_rows:
-            infinite_fills = kis_rows
-        else:
-            try:
-                infinite_fills = services.sheet.load_fills()
-            except Exception:
-                infinite_fills = ()
+                ccnl_rows = []
+        infinite_fills = _select_infinite_fills(
+            lot=lot,
+            period_rows=period_rows,
+            ccnl_rows=ccnl_rows,
+            sheet_fills=sheet_fills,
+        )
 
     st.plotly_chart(
         _build_price_chart(
