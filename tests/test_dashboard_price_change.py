@@ -184,3 +184,16 @@ def test_dashboard_extract_quote_info():
     assert price2 == 110.0
     assert chg2 == pytest.approx(10.0)
     assert pct2 == pytest.approx(10.0)
+
+
+def test_streamlit_markdown_dollar_escape_and_negative_usd():
+    from ui.components.responsive_cards import _escape_streamlit_md, _fmt_usd
+
+    assert _fmt_usd(61.65) == "$61.65"
+    assert _fmt_usd(-171.08) == "-$171.08"
+
+    raw = "📈 일반모드 복귀: **>$61.65** (평단 -10%, T≤39) · 잔금 **-$171.08**"
+    escaped = _escape_streamlit_md(raw)
+    assert escaped == r"📈 일반모드 복귀: **>\$61.65** (평단 -10%, T≤39) · 잔금 **-\$171.08**"
+    # Idempotent: already-escaped dollar signs are not double-escaped
+    assert _escape_streamlit_md(escaped) == escaped

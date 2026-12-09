@@ -3,6 +3,7 @@ Mobile-friendly card view renderer for Lots and Signals (R3.5).
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -13,9 +14,20 @@ from core.algorithms.base import Signal
 from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.ledger.models import Lot, LotMetrics
 
+_UNESCAPED_DOLLAR_RE = re.compile(r"(?<!\\)\$")
+
+
+def _escape_streamlit_md(text: str) -> str:
+    """Escape literal '$' so Streamlit Markdown does not parse currency pairs as LaTeX math."""
+    return _UNESCAPED_DOLLAR_RE.sub(r"\\$", text)
+
+
+def _fmt_usd(amount: float) -> str:
+    return f"-${abs(amount):,.2f}" if amount < 0 else f"${amount:,.2f}"
+
 
 def _fmt_mkt_price(price: float, is_kr: bool) -> str:
-    return f"{price:,.0f}원" if is_kr else f"${price:,.2f}"
+    return f"{price:,.0f}원" if is_kr else _fmt_usd(price)
 
 
 def compute_lot_guidance(
@@ -153,7 +165,9 @@ def compute_lot_guidance(
             recovery_px = round(avg_price * (1.0 - target_roi), 2)
             stage_txt = "2일차~ (5일평균 LOC 매도 + 잔금/4 쿼터매수)" if first_done else f"1일차 무조건 매도 ({sell_qty}주)"
             items.append(f"🔁 리버스모드 (T={curr_round:g}/{division}) · {stage_txt}")
-            items.append(f"📈 일반모드 복귀: **>${recovery_px:,.2f}** (평단 -{target_roi*100:.0f}%, T≤{division-1}) · 잔금 **${cash:,.2f}**")
+            items.append(
+                f"📈 일반모드 복귀: **>{_fmt_usd(recovery_px)}** (평단 -{target_roi*100:.0f}%, T≤{division-1}) · 잔금 **{_fmt_usd(cash)}**"
+            )
         else:
             star_pct = USInfiniteBuyingAlgorithm.star_percent(curr_round, division, target_roi)
             star_point = round(max(0.01, avg_price * (1.0 + star_pct / 100.0)), 2)
@@ -326,7 +340,7 @@ def render_lot_card(
         )
 
         if guidance_items:
-            st.caption("  |  ".join(guidance_items))
+            st.caption(_escape_streamlit_md("  |  ".join(guidance_items)))
 
 
 def render_signal_card(
@@ -346,7 +360,9 @@ def render_signal_card(
             on_order_click(signal)
 
         st.caption(
-            f"가격: **{signal.price:,.2f}** ({signal.price_type.value}) | 수량: **{signal.qty or 0:,}주** | {signal.reason_text}"
+            _escape_streamlit_md(
+                f"가격: **{signal.price:,.2f}** ({signal.price_type.value}) | 수량: **{signal.qty or 0:,}주** | {signal.reason_text}"
+            )
         )
         if signal.conditions:
             st.markdown(
