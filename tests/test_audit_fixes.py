@@ -221,6 +221,25 @@ def test_stage2_requires_ma_reclaim_and_drawdown_guard() -> None:
     ) is None
 
 
+def test_stage2_delayed_ma_reclaim_and_fading_macd_guard() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+    lot = Lot("l2_delay", "071320", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=1, avg_price=12200.0, algo_state={"entry_stage": 1})
+    extra = {"existing_lot": lot, "fundamentals": THREE_UP_OK}
+
+    # MACD turns positive while price is still below MA20, then 5 bars later price reclaims MA20 with rising MACD hist
+    delayed = _df([20000 - i * 100 for i in range(80)] + [12200, 12250, 12300, 12350, 12400, 13400])
+    ind = calculate_technical_indicators(delayed)
+    assert ind["macd_hist"].iloc[-2] > 0.0 and ind["macd_hist"].iloc[-1] > ind["macd_hist"].iloc[-2]
+    sig = algo.evaluate_entry("071320", delayed, extra=extra)
+    assert sig is not None and sig.metadata["next_entry_stage"] == 2
+
+    # Late/fading momentum: MACD hist is still positive (> 0) and close >= MA20, but hist is declining -> blocked
+    fading = _df([20000 - i * 100 for i in range(80)] + [12200, 12600, 13200, 13800, 14200, 14300, 14100, 13900])
+    ind_f = calculate_technical_indicators(fading)
+    assert ind_f["macd_hist"].iloc[-1] > 0.0 and ind_f["macd_hist"].iloc[-1] < ind_f["macd_hist"].iloc[-2]
+    assert algo.evaluate_entry("071320", fading, extra=extra) is None
+
+
 def test_stage3_requires_tenkan_above_kijun() -> None:
     algo = default_registry.require("kr_fujimoto_126")
     lot = Lot("l3", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=3, avg_price=11000.0, algo_state={"entry_stage": 2})

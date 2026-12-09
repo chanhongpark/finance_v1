@@ -5,7 +5,7 @@ Entry stages (1 : 2 : 6 = total 9 units):
 - Fundamental gate (all stages, KR default on): 3증 = 매출 증가 · 영업이익 증가(흑자) · 현금 DPS 증가
   from DART annual reports. Missing/unverifiable fundamentals block the entry (fail-closed).
 - Stage 1 (1/9): RSI(14) oversold rebound (prev <= 30 and curr > 30, or curr <= 32 turning up)
-- Stage 2 (2/9): MACD Golden Cross (macd_hist turns positive)
+- Stage 2 (2/9): MACD bullish momentum (macd_hist > 0 and macd_hist >= prev_macd_hist)
   + close >= SMA(stage2_ma_period, default 20) (이평선 회복 확인)
   + price >= lot avg * (1 + max_add_drawdown) (맹목적 물타기 방지)
 - Stage 3 (6/9): Ichimoku Cloud breakout (close > cloud_top) + Tenkan > Kijun
@@ -80,7 +80,7 @@ class KRFujimoto126Algorithm(Algorithm):
     version = "1.0.0"
     name = "후지모토 1:2:6 분할매매"
     description = (
-        "3증(증수·증익·증배) 종목에 한해 1단계(RSI 과매도 반등, 1/9) → 2단계(MACD 골든크로스+20일선 회복, 2/9) → "
+        "3증(증수·증익·증배) 종목에 한해 1단계(RSI 과매도 반등, 1/9) → 2단계(MACD 양수·상승+20일선 회복, 2/9) → "
         "3단계(구름대 돌파+전환선>기준선, 6/9)로 분할 매수하고, 역방향 1:2:6(RSI 과열이탈 → MACD 데드크로스 → "
         "구름대 하단이탈)으로 분할 청산합니다."
     )
@@ -189,11 +189,15 @@ class KRFujimoto126Algorithm(Algorithm):
                     near_bounce, f"RSI {rsi_th:.0f} 부근({rsi_th + 2.0:.0f} 이하) 상승 전환",
                 ))
         elif curr_entry_stage == 1:
-            # Stage 2 (2/9): MACD Golden Cross + MA reclaim + drawdown guard
-            macd_golden = (prev_macd_hist <= 0.0) and (macd_hist > 0.0)
+            # Stage 2 (2/9): MACD bullish momentum (hist > 0 and non-declining) + MA reclaim + drawdown guard
             tech.append(Condition(
-                "MACD Hist 골든크로스", f"{prev_macd_hist:.2f}→{macd_hist:.2f}", 0.0, "↗", macd_golden,
-                "MACD 히스토그램이 0 이하에서 0 초과로 전환 (시그널 상향 돌파)",
+                "MACD Hist 양수", round(macd_hist, 2), 0.0, ">", macd_hist > 0.0,
+                "MACD 히스토그램 양수 유지 (시그널선 상회)",
+            ))
+            tech.append(Condition(
+                "MACD Hist 상승/유지", f"{prev_macd_hist:.2f}→{macd_hist:.2f}", round(prev_macd_hist, 2), ">=",
+                macd_hist >= prev_macd_hist,
+                "MACD 히스토그램이 전일 대비 상승 또는 유지 (모멘텀 둔화 구간 진입 방지)",
             ))
             ma_period = int(float(p.get("stage2_ma_period", 20) or 0))
             if ma_period > 0:
@@ -234,7 +238,7 @@ class KRFujimoto126Algorithm(Algorithm):
 
         stage_spec = {
             0: (1, 1.0, 70.0, f"후지모토 1단계 탐색 매수(1/9) - RSI={curr_rsi:.1f}"),
-            1: (2, 2.0, 80.0, f"후지모토 2단계 추가 매수(2/9) - MACD 골든크로스(Hist={macd_hist:.2f})"),
+            1: (2, 2.0, 80.0, f"후지모토 2단계 추가 매수(2/9) - MACD 양수·상승(Hist={macd_hist:.2f})"),
             2: (3, 6.0, 90.0, f"후지모토 3단계 본격 매수(6/9) - 구름대 상단({self._fmt_price(cloud_top)}) 돌파"),
         }
         next_stage, units, score, reason = stage_spec[curr_entry_stage]
@@ -362,7 +366,7 @@ class USFujimoto126Algorithm(KRFujimoto126Algorithm):
     version = "1.0.0"
     name = "후지모토 1:2:6 분할매매"
     description = (
-        "미국 주식/ETF 대상 1단계(RSI 과매도 반등, 1/9) → 2단계(MACD 골든크로스, 2/9) → "
+        "미국 주식/ETF 대상 1단계(RSI 과매도 반등, 1/9) → 2단계(MACD 양수·상승+20일선 회복, 2/9) → "
         "3단계(일목 구름대 돌파, 6/9)로 분할 매수하고, 역방향 1:2:6으로 분할 청산합니다."
     )
     market = Market.US
