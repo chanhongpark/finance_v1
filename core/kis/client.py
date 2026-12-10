@@ -765,7 +765,8 @@ class KISClient:
         Unlike TTTS3035R (`inquire-ccnl`, which only returns the current week),
         CTOS4001R returns the complete history across `start_date`..`end_date` (YYYYMMDD or YYYY-MM-DD).
         """
-        now_dt = datetime.now()
+        # Default window uses the KIS business date (KST), like inquire_ccnl, not the host clock.
+        now_dt = market_now("KR")
         s_dt = (start_date or (now_dt - timedelta(days=90)).strftime("%Y%m%d")).replace("-", "")[:8]
         e_dt = (end_date or now_dt.strftime("%Y%m%d")).replace("-", "")[:8]
         sym_u = str(symbol or "").strip().upper()
@@ -958,7 +959,8 @@ class MockKISClient:
         self.placed_orders.append(record)
         self.confirmed_fills[order_no] = {
             "order_no": order_no,
-            "ord_dt": market_now(market).strftime("%Y-%m-%d"),
+            # Real KIS stamps ord_dt with the Korean business date for both KR and overseas orders.
+            "ord_dt": market_now("KR").strftime("%Y-%m-%d"),
             "symbol": symbol,
             "side": side.upper(),
             "ord_qty": int(qty),

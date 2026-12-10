@@ -13,10 +13,16 @@ from core.execution.runner import run_daily_reconciliation
 from core.kis.client import MockKISClient
 from core.ledger.calculator import _parse_date, recalculate_lot_from_fills
 from core.ledger.models import Fill, FillSide, Lot, LotStatus, PendingOrder, PendingOrderStatus
+from core.market_calendar import market_now
 from core.notifier.telegram import TelegramNotifier
 from core.sheets.schema import SCHEMA_VERSION, SHEET_SCHEMAS
 from core.sheets.user_sheet_manager import GSpreadBackend, InMemorySheetBackend, UserSheetManager
 from ui.auth import find_duplicate_sheet_ids
+
+
+def _kst_today() -> date:
+    """KIS business date (KST): the basis OrderService uses, independent of the runner's timezone."""
+    return market_now("KR").date()
 
 
 def _make_ctx(tmp_path: Path, user_id: str = "tester") -> UserContext:
@@ -485,7 +491,7 @@ def test_reconcile_skips_on_sync_error_and_excludes_active_pending_symbols(tmp_p
     sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
     sheet.save_user_settings(ctx.settings)
 
-    po = PendingOrder("00099", "TQQQ", "US", "us_infinite_buying", "1.0.0", "BUY", req_qty=4, limit_price=50.0, order_date=date.today().strftime("%Y-%m-%d"))
+    po = PendingOrder("00099", "TQQQ", "US", "us_infinite_buying", "1.0.0", "BUY", req_qty=4, limit_price=50.0, order_date=_kst_today().strftime("%Y-%m-%d"))
     sheet.upsert_pending_orders([po])
 
     class ErrorCcnlKIS(MockKISClient):
@@ -612,7 +618,7 @@ def test_day_order_expires_after_session_close_even_if_kis_reports_unfilled_qty(
     sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
     sheet.save_user_settings(ctx.settings)
 
-    today = date.today()
+    today = _kst_today()
     us_old_date = (today - timedelta(days=2)).strftime("%Y-%m-%d")
     kr_old_date = (today - timedelta(days=1)).strftime("%Y-%m-%d")
     po_us = PendingOrder("U1", "TQQQ", "US", "us_infinite_buying", "1.0.0", "BUY", req_qty=4, limit_price=50.0, order_date=us_old_date)
@@ -812,9 +818,7 @@ def test_sell_resettlement_does_not_double_sell_second_lot(tmp_path: Path) -> No
     assert svc.execute_signal(b1, user_confirmed=True).executed
     assert svc.execute_signal(b2, user_confirmed=True).executed
 
-    from core.market_calendar import market_now
-
-    today_str = market_now("KR").date().strftime("%Y-%m-%d")
+    today_str = _kst_today().strftime("%Y-%m-%d")
     sell_sig = Signal(SignalAction.SELL, "kr_monthly_trend", "1.0.0", "005930", Market.KR, PriceType.LIMIT, 75_000, qty=5)
     out1 = svc._apply_confirmed_fill(sell_sig, "S1", 5, 75_000, None, True, today_str, True, None, 5)
     assert out1.executed
@@ -869,7 +873,7 @@ def test_unmatched_order_waits_5_days_before_expiring_and_backfill_error_does_no
     sheet.save_user_settings(ctx.settings)
 
     # Order from 2 days ago not returned by inquire_ccnl -> must NOT expire prematurely (waits 5 days)
-    two_days_ago = (date.today() - timedelta(days=2)).strftime("%Y-%m-%d")
+    two_days_ago = (_kst_today() - timedelta(days=2)).strftime("%Y-%m-%d")
     po = PendingOrder("M1", "TQQQ", "US", "us_infinite_buying", "1.0.0", "BUY", req_qty=4, limit_price=50.0, order_date=two_days_ago)
     sheet.upsert_pending_orders([po])
 
@@ -987,3 +991,79 @@ def test_mock_kis_kr_order_matches_ccnl_when_utc_date_lags_kst(tmp_path: Path, m
     assert outcome.executed
     assert outcome.decision == "EXECUTED"
     assert kis.confirmed_fills[outcome.order_no]["ord_dt"] == "2026-12-10"
+
+
+def test_order_dates_use_kst_for_both_markets_regardless_of_host_tz(monkeypatch) -> None:
+    """US order_date, fill_id fallback and unconfirmed-session expiry follow the KIS (KST) date, never the host clock."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import core.execution.order_service as order_service_mod
+
+    # 2026-12-09 23:45 UTC == 2026-12-10 08:45 KST == 2026-12-09 18:45 EST
+    utc_now = datetime(2026, 12, 9, 23, 45, tzinfo=ZoneInfo("UTC"))
+
+    def fake_market_now(market: str, dt: Any = None) -> datetime:
+        tz = ZoneInfo("America/New_York") if market.upper() == "US" else ZoneInfo("Asia/Seoul")
+        return (dt or utc_now).astimezone(tz)
+
+    class FakeUTCDate(date):
+        @classmethod
+        def today(cls):
+            return utc_now.date()
+
+    monkeypatch.setattr(order_service_mod, "market_now", fake_market_now)
+    monkeypatch.setattr(order_service_mod, "date", FakeUTCDate)
+
+    assert order_service_mod._market_today_str(Market.KR) == "2026-12-10"
+    assert order_service_mod._market_today_str(Market.US) == "2026-12-10"
+    assert order_service_mod._build_fill_id("", "0001", 3) == "fill_20261210_0001_3"
+
+    today_kst = date(2026, 12, 10)
+    po_recent = PendingOrder("U1", "TQQQ", "US", "us_infinite_buying", "1.0.0", "BUY", req_qty=1, limit_price=50.0, order_date="2026-12-09")
+    po_old = PendingOrder("U2", "TQQQ", "US", "us_infinite_buying", "1.0.0", "BUY", req_qty=1, limit_price=50.0, order_date="2026-12-08")
+    assert not OrderService._is_session_closed(po_recent, today_kst)
+    assert OrderService._is_session_closed(po_old, today_kst)
+
+
+def test_us_period_transactions_default_window_uses_kst(tmp_path: Path, monkeypatch) -> None:
+    """CTOS4001R default ERLM window follows the KST business date like inquire_ccnl, not the host clock."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from core.kis.client import KISClient
+
+    ctx = UserContext(
+        "u_us_period",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_us_period",
+        base_data_dir=tmp_path / "data",
+    )
+    client = KISClient(ctx, calls_per_second=1000.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+    # 2026-12-10 08:45 KST (UTC date is still 2026-12-09)
+    monkeypatch.setattr(
+        "core.kis.client.market_now",
+        lambda m, dt=None: datetime(2026, 12, 10, 8, 45, tzinfo=ZoneInfo("Asia/Seoul")),
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    class DummyResp:
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"rt_cd": "0", "output1": [], "output": []}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        captured.append(dict(params or {}))
+        return DummyResp()
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    client.inquire_us_period_transactions()
+
+    assert captured
+    assert captured[0]["ERLM_END_DT"] == "20261210"
+    assert captured[0]["ERLM_STRT_DT"] == "20260911"

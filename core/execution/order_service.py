@@ -94,7 +94,8 @@ def _build_fill_id(order_date: str, order_no: str, cumulative_filled_qty: int, l
     clean_no = str(order_no or "").strip()
     if not clean_no:
         return generate_id("fill")
-    clean_dt = (order_date or date.today().strftime("%Y-%m-%d")).replace("-", "")
+    # Fall back to the KIS business date (KST), not host-local, so the id is identical on any runner timezone.
+    clean_dt = (order_date or market_now("KR").date().strftime("%Y-%m-%d")).replace("-", "")
     base = f"fill_{clean_dt}_{clean_no}_{int(cumulative_filled_qty)}"
     return f"{base}_{lot_suffix}" if lot_suffix else base
 
@@ -128,9 +129,12 @@ def _estimate_fee_and_tax(
 
 
 def _market_today_str(market: Market) -> str:
-    if market == Market.KR:
-        return market_now("KR").date().strftime("%Y-%m-%d")
-    return date.today().strftime("%Y-%m-%d")
+    """KIS business date (KST) for both markets, independent of the host timezone.
+
+    KIS stamps overseas orders with the Korean date too, so US order_date stays KST-based
+    (the US Eastern session date is derived separately from created_at in _us_order_session_date).
+    """
+    return market_now("KR").date().strftime("%Y-%m-%d")
 
 
 def _us_order_session_date(po: PendingOrder) -> Optional[date]:
@@ -976,7 +980,8 @@ class OrderService:
         if order_dt is None:
             return False
         if po.market.upper() == "US":
-            return (order_dt + timedelta(days=1)) < date.today()
+            # US order_date is a KST date; +1 day covers the US session that spans the KST date change.
+            return (order_dt + timedelta(days=1)) < today_kst
         return order_dt < today_kst
 
     def _resolve_unconfirmed_order(
