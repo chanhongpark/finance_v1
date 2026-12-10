@@ -952,6 +952,8 @@ def open_order_confirmation_dialog(
         st.session_state[amt_key] = float(st.session_state[qty_key] * _ref_price())
 
     def _on_amt_change() -> None:
+        if amt_key not in st.session_state:
+            return
         p = _ref_price()
         st.session_state[qty_key] = int(st.session_state[amt_key] // p) if p > 0 else 0
 
@@ -989,8 +991,12 @@ def open_order_confirmation_dialog(
     # --- Quantity / amount ---
     ref_price = sent_price if sent_price > 0 else base_price
     if is_buy:
-        if qty_key not in st.session_state:
-            default_buy_qty = 1 if (allow_action_switch and signal.action == SignalAction.SELL) else int(signal.qty or 0)
+        if qty_key not in st.session_state or amt_key not in st.session_state:
+            default_buy_qty = (
+                int(st.session_state[qty_key])
+                if qty_key in st.session_state
+                else (1 if (allow_action_switch and signal.action == SignalAction.SELL) else int(signal.qty or 0))
+            )
             st.session_state[qty_key] = default_buy_qty
             st.session_state[amt_key] = float(default_buy_qty * ref_price)
         elif phase_switched:

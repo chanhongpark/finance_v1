@@ -61,38 +61,30 @@ def _extract_quote_info(quote: dict | None) -> tuple[float, float | None, float 
 
     return price, day_change, day_change_pct
 
-_DASHBOARD_COMPACT_CSS = """
-<style>
-[data-testid="stMetric"] {
-    padding: 0.1rem 0 !important;
-}
-[data-testid="stMetricLabel"] p {
-    font-size: 0.76rem !important;
-    margin-bottom: 0.05rem !important;
-}
-[data-testid="stMetricValue"] {
-    font-size: 1.15rem !important;
-    line-height: 1.25 !important;
-}
-[data-testid="stMetricDelta"] {
-    font-size: 0.74rem !important;
-}
-</style>
-"""
-
-
 def render_dashboard(services: AppServices) -> None:
-    st.markdown(_DASHBOARD_COMPACT_CSS, unsafe_allow_html=True)
-    st.title("📊 대시보드")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.title("대시보드", icon=":material/dashboard:", anchor=False)
+        with st.container(horizontal=True, horizontal_alignment="right", width="content"):
+            sync_clicked = st.button(
+                "KIS 잔고 동기화",
+                icon=":material/sync:",
+                help="KIS 실제 잔고와 Sheet 원장을 대조하여 미등록 보유종목을 자동 감지합니다.",
+            )
+            add_clicked = st.button(
+                "보유종목 수동 등록",
+                icon=":material/add:",
+                help="매수 히스토리가 없는 기존 보유 종목을 원장에 직접 등록합니다.",
+            )
+
     halt_settings = services.sheet.load_user_settings()
     if halt_settings.trading_halted:
         st.error(
-            f"⛔ 킬스위치 발동 중 — 신규 매수 및 자동 주문 차단 "
-            f"(사유: {halt_settings.trading_halted_reason or '잔고 대사 불일치'}). 설정 화면에서 확인 후 해제하세요."
+            f"킬스위치 발동 중 — 신규 매수 및 자동 주문 차단 "
+            f"(사유: {halt_settings.trading_halted_reason or '잔고 대사 불일치'}). 설정 화면에서 확인 후 해제하세요.",
+            icon=":material/block:",
         )
-    # Action bar: Reconcile KIS holdings + Manual holding registration
-    b1, b2, _ = st.columns([2, 2, 3])
-    if b1.button("🔄 KIS 보유잔고 동기화 (일치 확인)", width="stretch", help="KIS 실제 잔고와 Sheet 원장을 대조하여 미등록 보유종목을 자동 감지합니다."):
+
+    if sync_clicked:
         report = run_daily_reconciliation(
             services.ctx,
             services.sheet,
@@ -101,19 +93,20 @@ def render_dashboard(services: AppServices) -> None:
             notifier=services.notifier,
         )
         if report.skipped_reason:
-            st.warning(f"⚠️ {report.skipped_reason}")
+            st.warning(report.skipped_reason, icon=":material/warning:")
         elif report.is_matched:
-            st.success("✅ KIS 잔고와 Google Sheet 보유 원장이 100% 일치합니다.")
+            st.success("KIS 잔고와 Google Sheet 보유 원장이 100% 일치합니다.", icon=":material/check_circle:")
         else:
             st.warning(
-                f"⚠️ {len(report.discrepancies)}건의 불일치가 감지되어 킬스위치가 발동되었습니다 "
-                "(신규 매수·자동 주문 차단). 원장 확인 후 설정 화면에서 해제하세요."
+                f"{len(report.discrepancies)}건의 불일치가 감지되어 킬스위치가 발동되었습니다 "
+                "(신규 매수·자동 주문 차단). 원장 확인 후 설정 화면에서 해제하세요.",
+                icon=":material/warning:",
             )
             for d in report.discrepancies:
                 sym_disp = services.data_provider.format_symbol_display(d.symbol, d.market)
                 st.write(f"- **{sym_disp}** ({d.market}): KIS {d.kis_qty}주 vs Sheet {d.sheet_qty}주 → {d.action_taken}")
 
-    if b2.button("➕ 기존 보유종목 수동 등록", width="stretch", help="매수 히스토리가 없는 기존 보유 종목을 원장에 직접 등록합니다."):
+    if add_clicked:
         open_lot_editor_dialog(services, manual_lot=None)
 
     pending_orders = [
@@ -163,10 +156,10 @@ def render_dashboard(services: AppServices) -> None:
     # Overall summary (counts only — KRW/USD amounts are never summed together)
     kr_open = [l for l in open_lots if l.market.upper() == "KR"]
     us_open = [l for l in open_lots if l.market.upper() == "US"]
-    s1, s2, s3 = st.columns(3)
-    s1.metric("전체 보유 건수", f"{len(open_lots)}건")
-    s2.metric("🇰🇷 한국 주식", f"{len(kr_open)}건")
-    s3.metric("🇺🇸 미국 주식", f"{len(us_open)}건")
+    with st.container(horizontal=True):
+        st.metric("전체 보유 건수", f"{len(open_lots)}건", border=True)
+        st.metric("한국 주식", f"{len(kr_open)}건", border=True)
+        st.metric("미국 주식", f"{len(us_open)}건", border=True)
 
     _render_live_price_section(
         services,
@@ -303,10 +296,26 @@ def _render_market_section(
     total_realized = sum(p.total_realized_pnl for p in perf_map.values())
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("보유 건수", f"{len(open_lots)}건")
-    k2.metric(f"총 매입원금 ({unit})", amt_fmt.format(total_invested))
-    k3.metric(f"총 평가손익 ({unit})", pnl_fmt.format(total_unrealized), f"{unrealized_pct:+.2f}%")
-    k4.metric(f"누적 실현손익 ({unit})", pnl_fmt.format(total_realized))
+    k1.metric("보유 건수", f"{len(open_lots)}건", border=True, height="stretch")
+    k2.metric(f"총 매입원금 ({unit})", amt_fmt.format(total_invested), border=True, height="stretch")
+    if abs(unrealized_pct) < 1e-9:
+        k3.metric(
+            f"총 평가손익 ({unit})",
+            pnl_fmt.format(total_unrealized),
+            delta=0,
+            delta_description="0.00%",
+            border=True,
+            height="stretch",
+        )
+    else:
+        k3.metric(
+            f"총 평가손익 ({unit})",
+            pnl_fmt.format(total_unrealized),
+            delta=f"{unrealized_pct:+.2f}%",
+            border=True,
+            height="stretch",
+        )
+    k4.metric(f"누적 실현손익 ({unit})", pnl_fmt.format(total_realized), border=True, height="stretch")
 
     st.subheader("보유 건 현황")
     if not lot_metrics_list:
@@ -361,22 +370,27 @@ def _render_market_section(
                 guidance_items=guidance,
             )
 
-    st.subheader("알고리즘별 성과 비교")
-    if perf_map:
-        perf_rows = [
-            {
-                "알고리즘": p.algo_id,
-                "전체 운영 건": p.total_lots,
-                "보유 중": p.open_lots,
-                "청산 완료": p.closed_lots,
-                "승률(%)": p.win_rate_pct,
-                "평균 수익률(%)": p.avg_return_pct,
-                f"실현손익({unit})": p.total_realized_pnl,
-                "평균 보유일": p.avg_holding_days,
-                "MDD(%)": p.max_drawdown_pct,
-            }
-            for p in perf_map.values()
-        ]
-        st.dataframe(pd.DataFrame(perf_rows), hide_index=True)
-    else:
-        st.caption("아직 집계된 알고리즘 거래 이력이 없습니다.")
+    with st.container(border=True):
+        st.subheader("알고리즘별 성과 비교", anchor=False)
+        if perf_map:
+            perf_rows = [
+                {
+                    "알고리즘": p.algo_id,
+                    "전체 운영 건": p.total_lots,
+                    "보유 중": p.open_lots,
+                    "청산 완료": p.closed_lots,
+                    "승률(%)": p.win_rate_pct,
+                    "평균 수익률(%)": p.avg_return_pct,
+                    f"실현손익({unit})": p.total_realized_pnl,
+                    "평균 보유일": p.avg_holding_days,
+                    "MDD(%)": p.max_drawdown_pct,
+                }
+                for p in perf_map.values()
+            ]
+            st.dataframe(
+                pd.DataFrame(perf_rows),
+                hide_index=True,
+                alt=f"{'한국' if is_kr else '미국'} 시장 알고리즘별 성과 비교표",
+            )
+        else:
+            st.caption("아직 집계된 알고리즘 거래 이력이 없습니다.")

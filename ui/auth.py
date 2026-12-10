@@ -117,7 +117,7 @@ def _authenticate_multi_user(raw_secrets: Dict[str, Any], users: Dict[str, Dict[
                 expected_pw = str(user_cfg.get("password", user_cfg.get("APP_PASSWORD", ""))).strip()
                 if _verify_password(password, expected_pw):
                     st.session_state["authenticated_user"] = matched_key
-                    st.session_state.pop("app_services", None)
+                    _clear_user_session_state()
                     st.rerun()
             st.error("아이디 또는 비밀번호가 올바르지 않습니다.")
         st.stop()
@@ -165,19 +165,36 @@ def _authenticate_single_user(raw_secrets: Dict[str, Any]) -> None:
 
         if id_ok and pw_ok:
             st.session_state["authenticated_user"] = user_id
-            st.session_state.pop("app_services", None)
+            _clear_user_session_state()
             st.rerun()
         st.error("로그인 정보가 올바르지 않습니다.")
     st.stop()
+
+
+_USER_SCOPED_SESSION_KEYS = (
+    "app_services",
+    "kr_screening_result",
+    "us_screening_result",
+    "us_preview_signals",
+    "_dashboard_live_price_cache",
+    "_dashboard_pending_dialog",
+    "_ordered_signal_keys",
+)
+
+
+def _clear_user_session_state() -> None:
+    """Clear per-user cached UI state when switching accounts or logging out."""
+    for key in _USER_SCOPED_SESSION_KEYS:
+        st.session_state.pop(key, None)
 
 
 def render_logout_button() -> None:
     """Render a sidebar logout button when session authentication is active."""
     if st.session_state.get("authenticated_user"):
         st.sidebar.divider()
-        if st.sidebar.button("🚪 로그아웃", width="stretch"):
+        if st.sidebar.button("로그아웃", icon=":material/logout:", width="stretch"):
             st.session_state.pop("authenticated_user", None)
-            st.session_state.pop("app_services", None)
+            _clear_user_session_state()
             st.rerun()
 
 
