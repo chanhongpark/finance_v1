@@ -1,4 +1,4 @@
-"""Page 5: Cash / Deposit — KR & US Buyable Cash Overview and Per-Symbol Buying Power."""
+"""Page 5: Cash / Deposit — KR & US Buyable Cash Overview."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -156,61 +156,6 @@ def _render_us_section(us: Optional[Dict[str, Any]], err: Optional[str]) -> None
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
-def _render_symbol_buying_power_checker(services: AppServices) -> None:
-    st.subheader("🧮 종목별 매수가능 수량 조회")
-    st.caption("특정 종목과 주문 단가를 입력하면 KIS 기준으로 실제 매수 가능한 수량과 금액을 바로 확인할 수 있습니다.")
-
-    col_m, col_s, col_p, col_b = st.columns([1, 2, 2, 1.5])
-    market = col_m.selectbox("시장", options=["KR", "US"], key="cash_chk_market")
-    default_sym = "005930" if market == "KR" else "TQQQ"
-    symbol = col_s.text_input("종목코드", value=default_sym, key=f"cash_chk_sym_{market}").strip().upper()
-    price = col_p.number_input(
-        "주문 단가 (0이면 현재가 자동 조회)",
-        min_value=0.0,
-        value=0.0,
-        step=100.0 if market == "KR" else 1.0,
-        format="%.0f" if market == "KR" else "%.2f",
-        key=f"cash_chk_price_{market}",
-    )
-    col_b.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
-    if not col_b.button("조회", key="cash_chk_btn", type="primary", width="stretch"):
-        return
-
-    if not symbol:
-        st.warning("종목코드를 입력하세요.")
-        return
-
-    eff_price = float(price)
-    if eff_price <= 0:
-        try:
-            q = services.kis.get_current_price(symbol, market=market)
-            eff_price = float((q or {}).get("price", 0.0) or 0.0)
-        except Exception:
-            eff_price = 0.0
-
-    if eff_price <= 0:
-        st.warning("현재가를 조회할 수 없습니다. 주문 단가를 직접 입력해 주세요.")
-        return
-
-    try:
-        if market == "KR":
-            res = services.kis.inquire_kr_buyable_cash(symbol=symbol, price=eff_price)
-            r1, r2, r3, r4 = st.columns(4)
-            r1.metric("기준 단가", _fmt_krw(eff_price))
-            r2.metric("주문가능현금", _fmt_krw(res["ord_psbl_cash"]))
-            r3.metric("미수없는 매수가능수량", f"{res['nrcvb_buy_qty']:,}주")
-            r4.metric("최대 매수가능수량", f"{res['max_buy_qty']:,}주")
-        else:
-            res = services.kis.inquire_us_buyable_cash_detail(symbol=symbol, price=eff_price)
-            r1, r2, r3, r4 = st.columns(4)
-            r1.metric("기준 단가", _fmt_usd(eff_price))
-            r2.metric("매수가능금액", _fmt_usd(res["buyable_usd"]))
-            r3.metric("매수가능수량 (외화)", f"{res['ord_psbl_qty']:,}주")
-            r4.metric("최대 매수가능수량", f"{res['max_ord_psbl_qty']:,}주")
-    except Exception as exc:
-        st.error(f"종목별 매수가능 조회 실패: {exc}")
-
-
 def render_cash(services: AppServices) -> None:
     st.title("💰 예수금 / 매수가능금액")
     if services.is_offline_demo:
@@ -229,5 +174,3 @@ def render_cash(services: AppServices) -> None:
     _render_kr_section(overview.get("kr"), overview.get("kr_error"))
     st.divider()
     _render_us_section(overview.get("us"), overview.get("us_error"))
-    st.divider()
-    _render_symbol_buying_power_checker(services)
