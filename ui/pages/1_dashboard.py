@@ -26,6 +26,17 @@ _PENDING_DIALOG_KEY = "_dashboard_pending_dialog"
 _PRICE_CACHE_KEY = "_dashboard_live_price_cache"
 
 
+@st.cache_data(ttl="10m", max_entries=200)
+def _load_cached_ohlcv(_cache, market: str, symbol: str) -> pd.DataFrame:
+    """Cache local OHLCV disk reads so 60s fragment reruns avoid repeated disk I/O."""
+    return _cache.load_ohlcv(market, symbol)
+
+
+@st.cache_data(ttl="1h", max_entries=500)
+def _get_symbol_name_cached(_data_provider, symbol: str, market: str) -> str:
+    return _data_provider.get_symbol_name(symbol, market)
+
+
 def _extract_quote_info(quote: dict | None) -> tuple[float, float | None, float | None]:
     """Extract `(price, day_change, day_change_pct)` from a KIS/provider live quote dict."""
     if not quote:
@@ -251,11 +262,16 @@ def _render_live_price_section(
         f"{_market_status('KR', '🇰🇷', kr_open)} · {_market_status('US', '🇺🇸', us_open)}{fail_note}"
     )
 
-    tab_kr, tab_us = st.tabs([f"🇰🇷 한국 주식 ({len(kr_open)})", f"🇺🇸 미국 주식 ({len(us_open)})"])
-    with tab_kr:
-        _render_market_section(services, "KR", lots, fills, kr_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
-    with tab_us:
-        _render_market_section(services, "US", lots, fills, us_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
+    tab_kr, tab_us = st.tabs(
+        [f"🇰🇷 한국 주식 ({len(kr_open)})", f"🇺🇸 미국 주식 ({len(us_open)})"],
+        on_change="rerun",
+    )
+    if tab_kr.open:
+        with tab_kr:
+            _render_market_section(services, "KR", lots, fills, kr_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
+    if tab_us.open:
+        with tab_us:
+            _render_market_section(services, "US", lots, fills, us_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
 
 
 def _render_market_section(
@@ -304,7 +320,7 @@ def _render_market_section(
             curr_price = float(q_info.get("price", 0.0) or 0.0)
             day_change = q_info.get("day_change")
             day_change_pct = q_info.get("day_change_pct")
-            cached_df = services.data_provider.cache.load_ohlcv(lot.market, lot.symbol)
+            cached_df = _load_cached_ohlcv(services.data_provider.cache, lot.market, lot.symbol)
             guidance = compute_lot_guidance(
                 lot=lot,
                 avg_price=metrics.avg_price,
@@ -341,7 +357,7 @@ def _render_market_section(
                     lambda: open_lot_editor_dialog(services, manual_lot=target_lot)
                 ),
                 on_order_click=_open_lot_order,
-                symbol_name=services.data_provider.get_symbol_name(lot.symbol, lot.market),
+                symbol_name=_get_symbol_name_cached(services.data_provider, lot.symbol, lot.market),
                 guidance_items=guidance,
             )
 

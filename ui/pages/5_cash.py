@@ -11,7 +11,6 @@ import streamlit as st
 from ui.auth import AppServices
 
 _KST = ZoneInfo("Asia/Seoul")
-_CASH_CACHE_KEY = "_cash_overview_cache"
 
 
 def _fmt_krw(val: float) -> str:
@@ -22,17 +21,14 @@ def _fmt_usd(val: float) -> str:
     return f"-${abs(val):,.2f}" if val < 0 else f"${val:,.2f}"
 
 
-def _fetch_overview(services: AppServices, force: bool = False) -> Dict[str, Any]:
-    cache: Optional[Dict[str, Any]] = st.session_state.get(_CASH_CACHE_KEY)
-    if cache is not None and not force:
-        return cache
-    data = services.kis.inquire_buyable_cash_overview()
-    payload = {
-        "data": data,
+@st.cache_data(ttl="1m", max_entries=16, show_spinner=False)
+def _load_cash_overview(_kis: Any, user_id: str, is_mock: bool) -> Dict[str, Any]:
+    """Cache KIS KR/US deposit & buying-power overview for 1 minute per account."""
+    del user_id, is_mock  # Cache-key discriminators
+    return {
+        "data": _kis.inquire_buyable_cash_overview(),
         "fetched_at": datetime.now(_KST),
     }
-    st.session_state[_CASH_CACHE_KEY] = payload
-    return payload
 
 
 def _render_kr_section(kr: Optional[Dict[str, Any]], err: Optional[str]) -> None:
@@ -156,21 +152,26 @@ def _render_us_section(us: Optional[Dict[str, Any]], err: Optional[str]) -> None
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
-def render_cash(services: AppServices) -> None:
-    st.title("💰 예수금 / 매수가능금액")
-    if services.is_offline_demo:
-        st.info("⚙️ 로컬/데모 모드입니다. 모의 예수금(MockKISClient) 기준으로 표시됩니다.")
-
+@st.fragment
+def _render_cash_overview_fragment(services: AppServices) -> None:
     b1, b2 = st.columns([1.5, 4.5])
-    force_refresh = b1.button("🔄 예수금 새로고침", type="primary", width="stretch")
+    if b1.button("🔄 예수금 새로고침", type="primary", width="stretch"):
+        _load_cash_overview.clear(services.kis, services.ctx.user_id, services.ctx.is_mock)
 
     with st.spinner("KIS 계좌 예수금 및 매수가능금액을 조회 중입니다..."):
-        payload = _fetch_overview(services, force=force_refresh)
+        payload = _load_cash_overview(services.kis, services.ctx.user_id, services.ctx.is_mock)
 
     fetched_at: datetime = payload["fetched_at"]
-    b2.caption(f"마지막 조회: {fetched_at.strftime('%Y-%m-%d %H:%M:%S KST')}")
+    b2.caption(f"마지막 조회: {fetched_at.strftime('%Y-%m-%d %H:%M:%S KST')} (1분 캐시)")
 
     overview: Dict[str, Any] = payload["data"]
     _render_kr_section(overview.get("kr"), overview.get("kr_error"))
     st.divider()
     _render_us_section(overview.get("us"), overview.get("us_error"))
+
+
+def render_cash(services: AppServices) -> None:
+    st.title("💰 예수금 / 매수가능금액")
+    if services.is_offline_demo:
+        st.info("⚙️ 로컬/데모 모드입니다. 모의 예수금(MockKISClient) 기준으로 표시됩니다.")
+    _render_cash_overview_fragment(services)

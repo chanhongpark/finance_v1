@@ -17,6 +17,11 @@ DEFAULT_US_WATCHLIST = "AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,QQQ,SPY,SCHD"
 DEFAULT_US_SYMBOLS = "TQQQ,SOXL"
 
 
+@st.cache_data(ttl="1h", max_entries=500)
+def _get_symbol_name_cached(_data_provider, symbol: str, market: str) -> str:
+    return _data_provider.get_symbol_name(symbol, market)
+
+
 def _parse_symbols(raw: str, *, upper: bool = False) -> list[str]:
     seen: set[str] = set()
     symbols: list[str] = []
@@ -40,248 +45,267 @@ def _visible_result(result):
     return visible
 
 
+@st.fragment
+def _render_kr_screening_tab(services: AppServices) -> None:
+    st.caption(
+        "1단계에서 FinanceDataReader + 로컬 증분 캐시로 고속 스크리닝(KIS API 0회) 후, "
+        "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
+        "여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시되며 독립 매수가 가능합니다."
+    )
+
+    # Show registered KR algorithms with auto-generated tooltips (R3.2)
+    kr_algos = default_registry.list_all(market=Market.KR)
+    cols = st.columns(len(kr_algos))
+    for col, algo in zip(cols, kr_algos):
+        col.markdown(f"**{algo.name}** ⓘ", help=build_algorithm_tooltip(algo))
+
+    raw_settings = services.sheet.load_raw_settings()
+    saved_kr_syms = raw_settings.get("kr_watchlist", DEFAULT_KR_WATCHLIST)
+    watchlist_input = st.text_input(
+        "스크리닝 대상 국내 종목코드 (쉼표 구분)",
+        value=saved_kr_syms,
+        help="KOSPI/KOSDAQ 6자리 종목코드를 쉼표로 구분하여 입력합니다. 저장하거나 스크리닝 실행 시 개인 Sheet에 저장됩니다.",
+    )
+
+    btn_kr_run, btn_kr_save = st.columns([2, 1])
+    run_kr_clicked = btn_kr_run.button("🔍 국내 추천 스크리닝 실행", type="primary", width="stretch")
+    save_kr_clicked = btn_kr_save.button("💾 종목 목록 저장", width="stretch")
+
+    if save_kr_clicked:
+        symbols = _parse_symbols(watchlist_input)
+        if not symbols:
+            st.warning("종목코드를 1개 이상 입력해 주세요.")
+        else:
+            services.sheet.save_setting("kr_watchlist", ",".join(symbols))
+            st.success(f"✅ 국내 스크리닝 종목({len(symbols)}개)이 개인 Sheet에 저장되었습니다.")
+
+    if run_kr_clicked:
+        symbols = _parse_symbols(watchlist_input)
+        if not symbols:
+            st.warning("종목코드를 1개 이상 입력해 주세요.")
+        else:
+            normalized_kr = ",".join(symbols)
+            if normalized_kr != saved_kr_syms:
+                services.sheet.save_setting("kr_watchlist", normalized_kr)
+            with st.spinner(f"{len(symbols)}개 종목 1단계(FDR 캐시) → 2단계(KIS 실시간) 평가 중..."):
+                result = run_kr_screening(
+                    ctx=services.ctx,
+                    sheet_manager=services.sheet,
+                    data_provider=services.data_provider,
+                    universe_symbols=symbols,
+                    include_live_quotes_for_candidates=True,
+                )
+            st.session_state["kr_screening_result"] = result
+
+    result = _visible_result(st.session_state.get("kr_screening_result"))
+    if result:
+        if getattr(services.data_provider, "fundamental_provider", None) is not None and result.get("notes"):
+            # Stored result predates the DART connection -> stale warning, ask for a fresh run
+            st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
+        else:
+            for note in result.get("notes", []):
+                st.warning(f"⚠️ {note}")
+        st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")
+        if not result["sell"]:
+            st.caption("현재 청산 조건에 도달한 보유 건이 없습니다.")
+        for idx, sig in enumerate(result["sell"]):
+            render_signal_card(
+                sig,
+                idx,
+                on_order_click=lambda s: open_order_confirmation_dialog(services, s),
+                symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+            )
+
+        st.subheader(f"🟢 신규 / 추가 매수 제안 ({len(result['buy'])}건)")
+        if not result["buy"]:
+            st.caption("현재 진입 조건을 충족한 종목이 없습니다.")
+        for idx, sig in enumerate(result["buy"]):
+            render_signal_card(
+                sig,
+                idx + 1000,
+                on_order_click=lambda s: open_order_confirmation_dialog(services, s),
+                symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+            )
+
+        st.divider()
+        render_screening_report(
+            result.get("diagnostics", []), "KR", services.data_provider.format_symbol_display, key_prefix="kr"
+        )
+
+
+@st.fragment
+def _render_us_screening_tab(services: AppServices) -> None:
+    st.caption(
+        "1단계에서 FinanceDataReader + 로컬 증분 캐시로 미국 주식/ETF를 고속 스크리닝(KIS API 0회) 후, "
+        "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
+        "여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시되며 독립 매수가 가능합니다."
+    )
+
+    us_screen_algos = [
+        a for a in default_registry.list_all(market=Market.US)
+        if a.id != "us_infinite_buying"
+    ]
+    if us_screen_algos:
+        cols_us = st.columns(len(us_screen_algos))
+        for col, algo in zip(cols_us, us_screen_algos):
+            col.markdown(f"**{algo.name}** ⓘ", help=build_algorithm_tooltip(algo))
+
+    raw_settings = services.sheet.load_raw_settings()
+    saved_us_watchlist = raw_settings.get("us_watchlist", DEFAULT_US_WATCHLIST)
+    us_watchlist_input = st.text_input(
+        "스크리닝 대상 미국 티커 (쉼표 구분)",
+        value=saved_us_watchlist,
+        help="미국 주식/ETF 티커를 쉼표로 구분하여 입력합니다. 저장하거나 스크리닝 실행 시 개인 Sheet에 저장됩니다.",
+    )
+
+    btn_us_scr_run, btn_us_scr_save = st.columns([2, 1])
+    run_us_scr_clicked = btn_us_scr_run.button("🔍 미국 추천 스크리닝 실행", type="primary", width="stretch")
+    save_us_scr_clicked = btn_us_scr_save.button("💾 미국 종목 목록 저장", width="stretch")
+
+    if save_us_scr_clicked:
+        us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
+        if not us_watch_syms:
+            st.warning("미국 티커를 1개 이상 입력해 주세요.")
+        else:
+            services.sheet.save_setting("us_watchlist", ",".join(us_watch_syms))
+            st.success(f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개)이 개인 Sheet에 저장되었습니다.")
+
+    if run_us_scr_clicked:
+        us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
+        if not us_watch_syms:
+            st.warning("미국 티커를 1개 이상 입력해 주세요.")
+        else:
+            normalized_us_watch = ",".join(us_watch_syms)
+            if normalized_us_watch != saved_us_watchlist:
+                services.sheet.save_setting("us_watchlist", normalized_us_watch)
+            with st.spinner(f"{len(us_watch_syms)}개 미국 종목 1단계(FDR 캐시) → 2단계(KIS 실시간) 평가 중..."):
+                us_result = run_us_screening(
+                    ctx=services.ctx,
+                    sheet_manager=services.sheet,
+                    data_provider=services.data_provider,
+                    universe_symbols=us_watch_syms,
+                    include_live_quotes_for_candidates=True,
+                )
+            st.session_state["us_screening_result"] = us_result
+
+    us_result = _visible_result(st.session_state.get("us_screening_result"))
+    if us_result:
+        st.subheader(f"🔴 미국 매도 / 청산 제안 ({len(us_result['sell'])}건)")
+        if not us_result["sell"]:
+            st.caption("현재 청산 조건에 도달한 미국 보유 건이 없습니다.")
+        for idx, sig in enumerate(us_result["sell"]):
+            render_signal_card(
+                sig,
+                idx + 3000,
+                on_order_click=lambda s: open_order_confirmation_dialog(services, s),
+                symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+            )
+
+        st.subheader(f"🟢 미국 신규 / 추가 매수 제안 ({len(us_result['buy'])}건)")
+        if not us_result["buy"]:
+            st.caption("현재 진입 조건을 충족한 미국 종목이 없습니다.")
+        for idx, sig in enumerate(us_result["buy"]):
+            render_signal_card(
+                sig,
+                idx + 4000,
+                on_order_click=lambda s: open_order_confirmation_dialog(services, s),
+                symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+            )
+
+        st.divider()
+        render_screening_report(
+            us_result.get("diagnostics", []), "US", services.data_provider.format_symbol_display, key_prefix="us"
+        )
+
+
+@st.fragment
+def _render_us_infinite_tab(services: AppServices) -> None:
+    us_algo = default_registry.require("us_infinite_buying")
+    assert isinstance(us_algo, USInfiniteBuyingAlgorithm)
+    st.markdown(f"**{us_algo.name}** ⓘ", help=build_algorithm_tooltip(us_algo))
+    st.caption("미국 무한매수 자동매매는 GitHub Actions에서 스케줄 실행되며, 아래에서 당일 예상 LOC/지정가 주문을 미리 확인하거나 수동 실행할 수 있습니다.")
+
+    raw_settings = services.sheet.load_raw_settings()
+    saved_us_syms = raw_settings.get("us_infinite_symbols", DEFAULT_US_SYMBOLS)
+    us_syms_str = st.text_input(
+        "미국 무한매수 대상 티커 (쉼표 구분)",
+        value=saved_us_syms,
+        help="미국 티커를 쉼표로 구분하여 입력합니다. 저장하거나 미리보기 실행 시 개인 Sheet에 저장됩니다.",
+    )
+
+    btn_us_run, btn_us_save = st.columns([2, 1])
+    run_us_clicked = btn_us_run.button("🔎 미국 당일 LOC/익절 주문 미리보기", type="primary", width="stretch")
+    save_us_clicked = btn_us_save.button("💾 티커 목록 저장", width="stretch")
+
+    if save_us_clicked:
+        us_syms = _parse_symbols(us_syms_str, upper=True)
+        if not us_syms:
+            st.warning("티커를 1개 이상 입력해 주세요.")
+        else:
+            services.sheet.save_setting("us_infinite_symbols", ",".join(us_syms))
+            st.success(f"✅ 미국 무한매수 티커({len(us_syms)}개)가 개인 Sheet에 저장되었습니다.")
+
+    if run_us_clicked:
+        us_syms = _parse_symbols(us_syms_str, upper=True)
+        if not us_syms:
+            st.warning("티커를 1개 이상 입력해 주세요.")
+        else:
+            normalized_us = ",".join(us_syms)
+            if normalized_us != saved_us_syms:
+                services.sheet.save_setting("us_infinite_symbols", normalized_us)
+            open_us_lots = {
+                l.symbol.upper(): l
+                for l in services.sheet.load_lots()
+                if l.status == LotStatus.OPEN and l.qty > 0 and l.market == "US" and l.algo_id == us_algo.id
+            }
+            algo_cfgs = services.sheet.load_algorithm_configs()
+            params = algo_cfgs.get(us_algo.id, {}).get("params", {})
+
+            us_signals = []
+            from core.market_calendar import market_now
+
+            us_session_date = market_now("US").strftime("%Y-%m-%d")
+            for sym in us_syms:
+                df = services.data_provider.get_daily_ohlcv(sym, market="US", lookback_days=60, include_live_quote=True)
+                if not df.empty:
+                    us_signals.extend(
+                        us_algo.generate_daily_signals(
+                            sym,
+                            df,
+                            lot=open_us_lots.get(sym),
+                            params=params,
+                            extra={"session_date": us_session_date},
+                        )
+                    )
+            st.session_state["us_preview_signals"] = us_signals
+
+    for idx, sig in enumerate(st.session_state.get("us_preview_signals", [])):
+        render_signal_card(
+            sig,
+            idx + 2000,
+            on_order_click=lambda s: open_order_confirmation_dialog(services, s),
+            symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+        )
+
+
 def render_recommendations(services: AppServices) -> None:
     st.title("🎯 오늘의 추천 (매수 / 매도)")
 
-    tab_kr, tab_us_screen, tab_us_inf = st.tabs([
-        "🇰🇷 국내 주식 추천 (월간추세 · 컵앤핸들 · 후지모토 1:2:6)",
-        "🇺🇸 미국 주식 추천 (월간추세 · 컵앤핸들 · 후지모토 1:2:6)",
-        "🇺🇸 미국 무한매수 현황",
-    ])
+    tab_kr, tab_us_screen, tab_us_inf = st.tabs(
+        [
+            "🇰🇷 국내 주식 추천 (월간추세 · 컵앤핸들 · 후지모토 1:2:6)",
+            "🇺🇸 미국 주식 추천 (월간추세 · 컵앤핸들 · 후지모토 1:2:6)",
+            "🇺🇸 미국 무한매수 현황",
+        ],
+        on_change="rerun",
+    )
 
-    with tab_kr:
-        st.caption(
-            "1단계에서 FinanceDataReader + 로컬 증분 캐시로 고속 스크리닝(KIS API 0회) 후, "
-            "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
-            "여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시되며 독립 매수가 가능합니다."
-        )
-
-        # Show registered KR algorithms with auto-generated tooltips (R3.2)
-        kr_algos = default_registry.list_all(market=Market.KR)
-        cols = st.columns(len(kr_algos))
-        for col, algo in zip(cols, kr_algos):
-            col.markdown(f"**{algo.name}** ⓘ", help=build_algorithm_tooltip(algo))
-
-        raw_settings = services.sheet.load_raw_settings()
-        saved_kr_syms = raw_settings.get("kr_watchlist", DEFAULT_KR_WATCHLIST)
-        watchlist_input = st.text_input(
-            "스크리닝 대상 국내 종목코드 (쉼표 구분)",
-            value=saved_kr_syms,
-            help="KOSPI/KOSDAQ 6자리 종목코드를 쉼표로 구분하여 입력합니다. 저장하거나 스크리닝 실행 시 개인 Sheet에 저장됩니다.",
-        )
-
-        btn_kr_run, btn_kr_save = st.columns([2, 1])
-        run_kr_clicked = btn_kr_run.button("🔍 국내 추천 스크리닝 실행", type="primary", width="stretch")
-        save_kr_clicked = btn_kr_save.button("💾 종목 목록 저장", width="stretch")
-
-        if save_kr_clicked:
-            symbols = _parse_symbols(watchlist_input)
-            if not symbols:
-                st.warning("종목코드를 1개 이상 입력해 주세요.")
-            else:
-                services.sheet.save_setting("kr_watchlist", ",".join(symbols))
-                st.success(f"✅ 국내 스크리닝 종목({len(symbols)}개)이 개인 Sheet에 저장되었습니다.")
-
-        if run_kr_clicked:
-            symbols = _parse_symbols(watchlist_input)
-            if not symbols:
-                st.warning("종목코드를 1개 이상 입력해 주세요.")
-            else:
-                normalized_kr = ",".join(symbols)
-                if normalized_kr != saved_kr_syms:
-                    services.sheet.save_setting("kr_watchlist", normalized_kr)
-                with st.spinner(f"{len(symbols)}개 종목 1단계(FDR 캐시) → 2단계(KIS 실시간) 평가 중..."):
-                    result = run_kr_screening(
-                        ctx=services.ctx,
-                        sheet_manager=services.sheet,
-                        data_provider=services.data_provider,
-                        universe_symbols=symbols,
-                        include_live_quotes_for_candidates=True,
-                    )
-                st.session_state["kr_screening_result"] = result
-
-        result = _visible_result(st.session_state.get("kr_screening_result"))
-        if result:
-            if getattr(services.data_provider, "fundamental_provider", None) is not None and result.get("notes"):
-                # Stored result predates the DART connection -> stale warning, ask for a fresh run
-                st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
-            else:
-                for note in result.get("notes", []):
-                    st.warning(f"⚠️ {note}")
-            st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")
-            if not result["sell"]:
-                st.caption("현재 청산 조건에 도달한 보유 건이 없습니다.")
-            for idx, sig in enumerate(result["sell"]):
-                render_signal_card(
-                    sig,
-                    idx,
-                    on_order_click=lambda s: open_order_confirmation_dialog(services, s),
-                    symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
-                )
-
-            st.subheader(f"🟢 신규 / 추가 매수 제안 ({len(result['buy'])}건)")
-            if not result["buy"]:
-                st.caption("현재 진입 조건을 충족한 종목이 없습니다.")
-            for idx, sig in enumerate(result["buy"]):
-                render_signal_card(
-                    sig,
-                    idx + 1000,
-                    on_order_click=lambda s: open_order_confirmation_dialog(services, s),
-                    symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
-                )
-
-            st.divider()
-            render_screening_report(
-                result.get("diagnostics", []), "KR", services.data_provider.format_symbol_display, key_prefix="kr"
-            )
-
-    with tab_us_screen:
-        st.caption(
-            "1단계에서 FinanceDataReader + 로컬 증분 캐시로 미국 주식/ETF를 고속 스크리닝(KIS API 0회) 후, "
-            "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
-            "여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시되며 독립 매수가 가능합니다."
-        )
-
-        us_screen_algos = [
-            a for a in default_registry.list_all(market=Market.US)
-            if a.id != "us_infinite_buying"
-        ]
-        if us_screen_algos:
-            cols_us = st.columns(len(us_screen_algos))
-            for col, algo in zip(cols_us, us_screen_algos):
-                col.markdown(f"**{algo.name}** ⓘ", help=build_algorithm_tooltip(algo))
-
-        raw_settings = services.sheet.load_raw_settings()
-        saved_us_watchlist = raw_settings.get("us_watchlist", DEFAULT_US_WATCHLIST)
-        us_watchlist_input = st.text_input(
-            "스크리닝 대상 미국 티커 (쉼표 구분)",
-            value=saved_us_watchlist,
-            help="미국 주식/ETF 티커를 쉼표로 구분하여 입력합니다. 저장하거나 스크리닝 실행 시 개인 Sheet에 저장됩니다.",
-        )
-
-        btn_us_scr_run, btn_us_scr_save = st.columns([2, 1])
-        run_us_scr_clicked = btn_us_scr_run.button("🔍 미국 추천 스크리닝 실행", type="primary", width="stretch")
-        save_us_scr_clicked = btn_us_scr_save.button("💾 미국 종목 목록 저장", width="stretch")
-
-        if save_us_scr_clicked:
-            us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
-            if not us_watch_syms:
-                st.warning("미국 티커를 1개 이상 입력해 주세요.")
-            else:
-                services.sheet.save_setting("us_watchlist", ",".join(us_watch_syms))
-                st.success(f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개)이 개인 Sheet에 저장되었습니다.")
-
-        if run_us_scr_clicked:
-            us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
-            if not us_watch_syms:
-                st.warning("미국 티커를 1개 이상 입력해 주세요.")
-            else:
-                normalized_us_watch = ",".join(us_watch_syms)
-                if normalized_us_watch != saved_us_watchlist:
-                    services.sheet.save_setting("us_watchlist", normalized_us_watch)
-                with st.spinner(f"{len(us_watch_syms)}개 미국 종목 1단계(FDR 캐시) → 2단계(KIS 실시간) 평가 중..."):
-                    us_result = run_us_screening(
-                        ctx=services.ctx,
-                        sheet_manager=services.sheet,
-                        data_provider=services.data_provider,
-                        universe_symbols=us_watch_syms,
-                        include_live_quotes_for_candidates=True,
-                    )
-                st.session_state["us_screening_result"] = us_result
-
-        us_result = _visible_result(st.session_state.get("us_screening_result"))
-        if us_result:
-            st.subheader(f"🔴 미국 매도 / 청산 제안 ({len(us_result['sell'])}건)")
-            if not us_result["sell"]:
-                st.caption("현재 청산 조건에 도달한 미국 보유 건이 없습니다.")
-            for idx, sig in enumerate(us_result["sell"]):
-                render_signal_card(
-                    sig,
-                    idx + 3000,
-                    on_order_click=lambda s: open_order_confirmation_dialog(services, s),
-                    symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
-                )
-
-            st.subheader(f"🟢 미국 신규 / 추가 매수 제안 ({len(us_result['buy'])}건)")
-            if not us_result["buy"]:
-                st.caption("현재 진입 조건을 충족한 미국 종목이 없습니다.")
-            for idx, sig in enumerate(us_result["buy"]):
-                render_signal_card(
-                    sig,
-                    idx + 4000,
-                    on_order_click=lambda s: open_order_confirmation_dialog(services, s),
-                    symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
-                )
-
-            st.divider()
-            render_screening_report(
-                us_result.get("diagnostics", []), "US", services.data_provider.format_symbol_display, key_prefix="us"
-            )
-
-    with tab_us_inf:
-        us_algo = default_registry.require("us_infinite_buying")
-        assert isinstance(us_algo, USInfiniteBuyingAlgorithm)
-        st.markdown(f"**{us_algo.name}** ⓘ", help=build_algorithm_tooltip(us_algo))
-        st.caption("미국 무한매수 자동매매는 GitHub Actions에서 스케줄 실행되며, 아래에서 당일 예상 LOC/지정가 주문을 미리 확인하거나 수동 실행할 수 있습니다.")
-
-        raw_settings = services.sheet.load_raw_settings()
-        saved_us_syms = raw_settings.get("us_infinite_symbols", DEFAULT_US_SYMBOLS)
-        us_syms_str = st.text_input(
-            "미국 무한매수 대상 티커 (쉼표 구분)",
-            value=saved_us_syms,
-            help="미국 티커를 쉼표로 구분하여 입력합니다. 저장하거나 미리보기 실행 시 개인 Sheet에 저장됩니다.",
-        )
-
-        btn_us_run, btn_us_save = st.columns([2, 1])
-        run_us_clicked = btn_us_run.button("🔎 미국 당일 LOC/익절 주문 미리보기", type="primary", width="stretch")
-        save_us_clicked = btn_us_save.button("💾 티커 목록 저장", width="stretch")
-
-        if save_us_clicked:
-            us_syms = _parse_symbols(us_syms_str, upper=True)
-            if not us_syms:
-                st.warning("티커를 1개 이상 입력해 주세요.")
-            else:
-                services.sheet.save_setting("us_infinite_symbols", ",".join(us_syms))
-                st.success(f"✅ 미국 무한매수 티커({len(us_syms)}개)가 개인 Sheet에 저장되었습니다.")
-
-        if run_us_clicked:
-            us_syms = _parse_symbols(us_syms_str, upper=True)
-            if not us_syms:
-                st.warning("티커를 1개 이상 입력해 주세요.")
-            else:
-                normalized_us = ",".join(us_syms)
-                if normalized_us != saved_us_syms:
-                    services.sheet.save_setting("us_infinite_symbols", normalized_us)
-                open_us_lots = {
-                    l.symbol.upper(): l
-                    for l in services.sheet.load_lots()
-                    if l.status == LotStatus.OPEN and l.qty > 0 and l.market == "US" and l.algo_id == us_algo.id
-                }
-                algo_cfgs = services.sheet.load_algorithm_configs()
-                params = algo_cfgs.get(us_algo.id, {}).get("params", {})
-
-                us_signals = []
-                from core.market_calendar import market_now
-
-                us_session_date = market_now("US").strftime("%Y-%m-%d")
-                for sym in us_syms:
-                    df = services.data_provider.get_daily_ohlcv(sym, market="US", lookback_days=60, include_live_quote=True)
-                    if not df.empty:
-                        us_signals.extend(
-                            us_algo.generate_daily_signals(
-                                sym,
-                                df,
-                                lot=open_us_lots.get(sym),
-                                params=params,
-                                extra={"session_date": us_session_date},
-                            )
-                        )
-                st.session_state["us_preview_signals"] = us_signals
-
-        for idx, sig in enumerate(st.session_state.get("us_preview_signals", [])):
-            render_signal_card(
-                sig,
-                idx + 2000,
-                on_order_click=lambda s: open_order_confirmation_dialog(services, s),
-                symbol_name=services.data_provider.get_symbol_name(sig.symbol, sig.market.value),
-            )
+    if tab_kr.open:
+        with tab_kr:
+            _render_kr_screening_tab(services)
+    if tab_us_screen.open:
+        with tab_us_screen:
+            _render_us_screening_tab(services)
+    if tab_us_inf.open:
+        with tab_us_inf:
+            _render_us_infinite_tab(services)
