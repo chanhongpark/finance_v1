@@ -1,4 +1,6 @@
 [theme]
+headingFontSizes = ["1.55rem", "1.3rem", "1.1rem"]
+headingFontWeights = [700, 600, 600]
 metricValueFontSize = "1.2rem"
 metricValueFontWeight = 600
 paddingTop = "1.5rem"
