@@ -375,9 +375,46 @@ class KISClient:
         summary = (out2[0] if isinstance(out2, list) and out2 else out2) or {}
         return holdings, dict(summary)
 
-    def inquire_us_buyable_cash(self, exchange: str = "NASD", symbol: str = "", price: float = 0.0) -> float:
-        """USD buying power (KIS 해외주식 매수가능금액조회, includes 통합증거금 when available)."""
-        sym = symbol.upper()
+    def inquire_kr_buyable_cash(self, symbol: str = "005930", price: float = 0.0) -> Dict[str, Any]:
+        """KRW buying power (KIS 국내주식 매수가능조회, TTTC8908R / VTTC8908R)."""
+        sym = (symbol or "005930").strip()
+        ord_unpr = max(0, int(round(float(price or 0.0))))
+        tr_id = "VTTC8908R" if self.ctx.is_mock else "TTTC8908R"
+        url = f"{self.base_url}/uapi/domestic-stock/v1/trading/inquire-psbl-order"
+        params = {
+            "CANO": self.ctx.credentials.account_prefix,
+            "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
+            "PDNO": sym,
+            "ORD_UNPR": str(ord_unpr),
+            "ORD_DVSN": "00" if ord_unpr > 0 else "01",
+            "CMA_EVLU_AMT_ICLD_YN": "Y",
+            "OVRS_ICLD_YN": "Y",
+        }
+        self.rate_limiter.acquire()
+        resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("rt_cd") not in (None, "0"):
+            raise RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
+        out = body.get("output", {}) or {}
+        return {
+            "ord_psbl_cash": float(out.get("ord_psbl_cash", 0) or 0),
+            "ord_psbl_sbst": float(out.get("ord_psbl_sbst", 0) or 0),
+            "ruse_psbl_amt": float(out.get("ruse_psbl_amt", 0) or 0),
+            "nrcvb_buy_amt": float(out.get("nrcvb_buy_amt", 0) or 0),
+            "nrcvb_buy_qty": int(float(out.get("nrcvb_buy_qty", 0) or 0)),
+            "max_buy_amt": float(out.get("max_buy_amt", 0) or 0),
+            "max_buy_qty": int(float(out.get("max_buy_qty", 0) or 0)),
+            "cma_evlu_amt": float(out.get("cma_evlu_amt", 0) or 0),
+            "ovrs_re_use_amt_wcrc": float(out.get("ovrs_re_use_amt_wcrc", 0) or 0),
+            "ord_psbl_frcr_amt_wcrc": float(out.get("ord_psbl_frcr_amt_wcrc", 0) or 0),
+        }
+
+    def inquire_us_buyable_cash_detail(
+        self, exchange: str = "NASD", symbol: str = "", price: float = 0.0
+    ) -> Dict[str, Any]:
+        """Detailed USD buying power (KIS 해외주식 매수가능금액조회, TTTS3007R / VTTS3007R)."""
+        sym = symbol.strip().upper()
         resolved_exchange = exchange
         if sym and exchange == "NASD":
             cached_excd = self._us_exchange_cache.get(sym)
@@ -413,12 +450,86 @@ class KISClient:
             body = resp.json()
             if body.get("rt_cd") in (None, "0"):
                 out = body.get("output", {}) or {}
-                return max(
-                    float(out.get(k, 0) or 0)
-                    for k in ("frcr_ord_psbl_amt1", "ovrs_ord_psbl_amt", "ord_psbl_frcr_amt")
-                )
+                frcr1 = float(out.get("frcr_ord_psbl_amt1", 0) or 0)
+                ovrs = float(out.get("ovrs_ord_psbl_amt", 0) or 0)
+                pure_usd = float(out.get("ord_psbl_frcr_amt", 0) or 0)
+                return {
+                    "buyable_usd": max(frcr1, ovrs, pure_usd),
+                    "ord_psbl_frcr_amt": pure_usd,
+                    "frcr_ord_psbl_amt1": frcr1,
+                    "ovrs_ord_psbl_amt": ovrs,
+                    "ord_psbl_qty": int(float(out.get("ord_psbl_qty", 0) or 0)),
+                    "max_ord_psbl_qty": int(float(out.get("max_ord_psbl_qty", 0) or 0)),
+                    "exrt": float(out.get("exrt", 0) or 0),
+                    "exchange": excg,
+                }
             last_err = RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
         raise last_err or RuntimeError(f"KIS {tr_id} failed for {sym}")
+
+    def inquire_us_buyable_cash(self, exchange: str = "NASD", symbol: str = "", price: float = 0.0) -> float:
+        """USD buying power (KIS 해외주식 매수가능금액조회, includes 통합증거금 when available)."""
+        return float(
+            self.inquire_us_buyable_cash_detail(exchange=exchange, symbol=symbol, price=price)["buyable_usd"]
+        )
+
+    def inquire_buyable_cash_overview(self) -> Dict[str, Any]:
+        """Fetch KR and US deposit / buying-power breakdown with per-market error isolation."""
+        result: Dict[str, Any] = {"kr": None, "us": None, "kr_error": None, "us_error": None}
+
+        # KR
+        try:
+            _, summary = self._inquire_balance_with_summary(market="KR")
+            dnca = float(summary.get("dnca_tot_amt", 0) or 0)
+            nxdy = float(summary.get("nxdy_excc_amt", 0) or 0)
+            d2 = float(summary.get("prvs_rcdl_excc_amt", 0) or 0)
+            stock_eval = float(summary.get("scts_evlu_amt", 0) or 0)
+            tot_eval = float(summary.get("tot_evlu_amt", 0) or 0)
+            psbl: Dict[str, Any] = {}
+            psbl_error: Optional[str] = None
+            try:
+                psbl = self.inquire_kr_buyable_cash(symbol="005930", price=0.0)
+            except Exception as exc:
+                psbl_error = str(exc)
+            ord_psbl_cash = float(psbl.get("ord_psbl_cash", 0) or 0) if psbl else (d2 or dnca)
+            nrcvb_buy_amt = float(psbl.get("nrcvb_buy_amt", 0) or 0) if psbl else ord_psbl_cash
+            max_buy_amt = float(psbl.get("max_buy_amt", 0) or 0) if psbl else ord_psbl_cash
+            result["kr"] = {
+                "ord_psbl_cash": ord_psbl_cash,
+                "nrcvb_buy_amt": nrcvb_buy_amt,
+                "max_buy_amt": max_buy_amt,
+                "ruse_psbl_amt": float(psbl.get("ruse_psbl_amt", 0) or 0),
+                "cma_evlu_amt": float(psbl.get("cma_evlu_amt", 0) or 0),
+                "dnca_tot_amt": dnca,
+                "nxdy_excc_amt": nxdy,
+                "prvs_rcdl_excc_amt": d2,
+                "stock_eval_amt": stock_eval,
+                "tot_evlu_amt": tot_eval,
+                "psbl_error": psbl_error,
+            }
+        except Exception as exc:
+            result["kr_error"] = str(exc)
+
+        # US
+        try:
+            us_detail = self.inquire_us_buyable_cash_detail(exchange="NASD", symbol="AAPL", price=100.0)
+            stock_eval_usd = 0.0
+            try:
+                us_holdings, _ = self._inquire_balance_with_summary(market="US")
+                for h in us_holdings:
+                    qty = int(h.get("qty", 0) or 0)
+                    curr = float(h.get("current_price", 0) or 0)
+                    stock_eval_usd += float(h.get("eval_amount", 0) or 0) or (qty * curr)
+            except Exception:
+                stock_eval_usd = 0.0
+            result["us"] = {
+                **us_detail,
+                "stock_eval_usd": stock_eval_usd,
+                "tot_eval_usd": stock_eval_usd + float(us_detail["buyable_usd"]),
+            }
+        except Exception as exc:
+            result["us_error"] = str(exc)
+
+        return result
 
     def inquire_account_summary(self, market: str = "KR", symbol: str = "", price: float = 0.0) -> Dict[str, Any]:
         """
@@ -734,6 +845,82 @@ class MockKISClient:
 
     def inquire_balance(self, market: str = "KR", exchange: str = "NASD") -> List[Dict[str, Any]]:
         return [dict(h) for h in self.holdings if h.get("market", "KR").upper() == market.upper()]
+
+    def inquire_kr_buyable_cash(self, symbol: str = "005930", price: float = 0.0) -> Dict[str, Any]:
+        cash = float(self.cash.get("KR", 0.0))
+        qty = int(cash // price) if price and price > 0 else 0
+        return {
+            "ord_psbl_cash": cash,
+            "ord_psbl_sbst": 0.0,
+            "ruse_psbl_amt": 0.0,
+            "nrcvb_buy_amt": cash,
+            "nrcvb_buy_qty": qty,
+            "max_buy_amt": cash,
+            "max_buy_qty": qty,
+            "cma_evlu_amt": 0.0,
+            "ovrs_re_use_amt_wcrc": 0.0,
+            "ord_psbl_frcr_amt_wcrc": 0.0,
+        }
+
+    def inquire_us_buyable_cash_detail(
+        self, exchange: str = "NASD", symbol: str = "", price: float = 0.0
+    ) -> Dict[str, Any]:
+        cash = float(self.cash.get("US", 0.0))
+        qty = int(cash // price) if price and price > 0 else 0
+        return {
+            "buyable_usd": cash,
+            "ord_psbl_frcr_amt": cash,
+            "frcr_ord_psbl_amt1": cash,
+            "ovrs_ord_psbl_amt": cash,
+            "ord_psbl_qty": qty,
+            "max_ord_psbl_qty": qty,
+            "exrt": 1350.0,
+            "exchange": exchange,
+        }
+
+    def inquire_us_buyable_cash(self, exchange: str = "NASD", symbol: str = "", price: float = 0.0) -> float:
+        return float(self.cash.get("US", 0.0))
+
+    def inquire_buyable_cash_overview(self) -> Dict[str, Any]:
+        kr_stock = sum(
+            int(h.get("qty", 0) or 0) * float(h.get("current_price", 0) or h.get("avg_price", 0) or 0)
+            for h in self.inquire_balance(market="KR")
+        )
+        us_stock = sum(
+            int(h.get("qty", 0) or 0) * float(h.get("current_price", 0) or h.get("avg_price", 0) or 0)
+            for h in self.inquire_balance(market="US")
+        )
+        kr_cash = float(self.cash.get("KR", 0.0))
+        us_cash = float(self.cash.get("US", 0.0))
+        return {
+            "kr": {
+                "ord_psbl_cash": kr_cash,
+                "nrcvb_buy_amt": kr_cash,
+                "max_buy_amt": kr_cash,
+                "ruse_psbl_amt": 0.0,
+                "cma_evlu_amt": 0.0,
+                "dnca_tot_amt": kr_cash,
+                "nxdy_excc_amt": kr_cash,
+                "prvs_rcdl_excc_amt": kr_cash,
+                "stock_eval_amt": kr_stock,
+                "tot_evlu_amt": kr_stock + kr_cash,
+                "psbl_error": None,
+            },
+            "us": {
+                "buyable_usd": us_cash,
+                "ord_psbl_frcr_amt": us_cash,
+                "frcr_ord_psbl_amt1": us_cash,
+                "ovrs_ord_psbl_amt": us_cash,
+                "ord_psbl_qty": 0,
+                "max_ord_psbl_qty": 0,
+                "exrt": 1350.0,
+                "exchange": "NASD",
+                "stock_eval_usd": us_stock,
+                "tot_eval_usd": us_stock + us_cash,
+            },
+            "kr_error": None,
+            "us_error": None,
+        }
 
     def inquire_account_summary(self, market: str = "KR", symbol: str = "", price: float = 0.0) -> Dict[str, Any]:
         mkt = market.upper()

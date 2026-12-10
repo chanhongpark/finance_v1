@@ -1,6 +1,6 @@
 """
-finance_v1 — Streamlit 4-page entry point (R3.1).
-Pages: ① 대시보드, ② 추천, ③ 거래 기록, ④ 설정
+finance_v1 — Streamlit 5-page entry point (R3.1).
+Pages: ① 대시보드, ② 추천, ③ 거래 기록, ④ 예수금, ⑤ 설정
 """
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def main() -> None:
 
     page = st.sidebar.radio(
         "메뉴",
-        options=["① 대시보드", "② 추천", "③ 거래 기록", "④ 설정"],
+        options=["① 대시보드", "② 추천", "③ 거래 기록", "④ 예수금", "⑤ 설정"],
         label_visibility="collapsed",
     )
     render_logout_button()
@@ -79,7 +79,9 @@ def main() -> None:
         _load_page_fn("2_recommendations.py", "render_recommendations")(services)
     elif page == "③ 거래 기록":
         _load_page_fn("3_history.py", "render_history")(services)
-    elif page == "④ 설정":
+    elif page == "④ 예수금":
+        _load_page_fn("5_cash.py", "render_cash")(services)
+    elif page == "⑤ 설정":
         _load_page_fn("4_settings.py", "render_settings")(services)
 
 
