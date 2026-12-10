@@ -153,13 +153,13 @@ def render_dashboard(services: AppServices) -> None:
             "아래 카드의 **[알고리즘 연결]** 버튼을 눌러 담당 알고리즘과 초기 단계를 설정해 주세요."
         )
 
-    # Overall summary (counts only — KRW/USD amounts are never summed together)
+    # Overall summary (compact single-line badges — KRW/USD amounts are never summed together)
     kr_open = [l for l in open_lots if l.market.upper() == "KR"]
     us_open = [l for l in open_lots if l.market.upper() == "US"]
-    with st.container(horizontal=True):
-        st.metric("전체 보유 건수", f"{len(open_lots)}건", border=True)
-        st.metric("한국 주식", f"{len(kr_open)}건", border=True)
-        st.metric("미국 주식", f"{len(us_open)}건", border=True)
+    with st.container(horizontal=True, gap="small"):
+        st.badge(f"전체 보유 {len(open_lots)}건", icon=":material/inventory_2:", color="gray")
+        st.badge(f"한국 주식 {len(kr_open)}건", color="blue")
+        st.badge(f"미국 주식 {len(us_open)}건", color="violet")
 
     _render_live_price_section(
         services,
@@ -295,7 +295,7 @@ def _render_market_section(
     perf_map = calculate_algorithm_performance(market_lots, fills)
     total_realized = sum(p.total_realized_pnl for p in perf_map.values())
 
-    k1, k2, k3, k4 = st.columns(4)
+    k1, k2, k3, k4 = st.columns(4, gap="small")
     k1.metric("보유 건수", f"{len(open_lots)}건", border=True, height="stretch")
     k2.metric(f"총 매입원금 ({unit})", amt_fmt.format(total_invested), border=True, height="stretch")
     if abs(unrealized_pct) < 1e-9:

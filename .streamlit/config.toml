@@ -1,0 +1,9 @@
+[theme]
+metricValueFontSize = "1.2rem"
+metricValueFontWeight = 600
+paddingTop = "1.5rem"
+paddingBottom = "2rem"
+
+[theme.light]
+
+[theme.dark]
