@@ -812,7 +812,9 @@ def test_sell_resettlement_does_not_double_sell_second_lot(tmp_path: Path) -> No
     assert svc.execute_signal(b1, user_confirmed=True).executed
     assert svc.execute_signal(b2, user_confirmed=True).executed
 
-    today_str = date.today().strftime("%Y-%m-%d")
+    from core.market_calendar import market_now
+
+    today_str = market_now("KR").date().strftime("%Y-%m-%d")
     sell_sig = Signal(SignalAction.SELL, "kr_monthly_trend", "1.0.0", "005930", Market.KR, PriceType.LIMIT, 75_000, qty=5)
     out1 = svc._apply_confirmed_fill(sell_sig, "S1", 5, 75_000, None, True, today_str, True, None, 5)
     assert out1.executed
@@ -944,3 +946,44 @@ def test_fujimoto_buy_rejected_while_same_order_pending(tmp_path: Path) -> None:
     dup = svc.execute_signal(_fuj_buy(1, 4), user_confirmed=True)
     assert dup.decision == "REJECTED_STALE"
     assert "미체결" in dup.message
+
+
+def test_mock_kis_kr_order_matches_ccnl_when_utc_date_lags_kst(tmp_path: Path, monkeypatch) -> None:
+    """Regression: on UTC runners between 15:00-23:59 UTC (00:00-08:59 KST), MockKISClient ord_dt must use KST."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import core.execution.order_service as order_service_mod
+    import core.kis.client as kis_client_mod
+
+    # Simulate 2026-12-09 23:45 UTC == 2026-12-10 08:45 KST (where local UTC date != KST date)
+    utc_now = datetime(2026, 12, 9, 23, 45, tzinfo=ZoneInfo("UTC"))
+    kst_now = utc_now.astimezone(ZoneInfo("Asia/Seoul"))
+    us_now = utc_now.astimezone(ZoneInfo("America/New_York"))
+
+    def fake_market_now(market: str, dt: Any = None) -> datetime:
+        if dt is not None:
+            tz = ZoneInfo("America/New_York") if market.upper() == "US" else ZoneInfo("Asia/Seoul")
+            return dt.astimezone(tz)
+        return us_now if market.upper() == "US" else kst_now
+
+    class FakeUTCDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return utc_now.astimezone(tz) if tz is not None else utc_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(order_service_mod, "market_now", fake_market_now)
+    monkeypatch.setattr(kis_client_mod, "market_now", fake_market_now)
+    monkeypatch.setattr(kis_client_mod, "datetime", FakeUTCDateTime)
+
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis, notifier=TelegramNotifier(ctx, dry_run=True))
+
+    sig = Signal(SignalAction.BUY, "kr_monthly_trend", "1.0.0", "005930", Market.KR, PriceType.LIMIT, 70_000, qty=5)
+    outcome = svc.execute_signal(sig, user_confirmed=True)
+    assert outcome.executed
+    assert outcome.decision == "EXECUTED"
+    assert kis.confirmed_fills[outcome.order_no]["ord_dt"] == "2026-12-10"

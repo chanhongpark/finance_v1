@@ -958,7 +958,7 @@ class MockKISClient:
         self.placed_orders.append(record)
         self.confirmed_fills[order_no] = {
             "order_no": order_no,
-            "ord_dt": datetime.now().strftime("%Y-%m-%d"),
+            "ord_dt": market_now(market).strftime("%Y-%m-%d"),
             "symbol": symbol,
             "side": side.upper(),
             "ord_qty": int(qty),
