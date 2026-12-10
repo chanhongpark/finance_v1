@@ -1,89 +1,92 @@
 """
-finance_v1 — Streamlit 5-page entry point (R3.1).
-Pages: ① 대시보드, ② 추천, ③ 거래 기록, ④ 예수금, ⑤ 설정
+finance_v1 — Streamlit multipage entry point (st.navigation + st.Page).
+Pages: 대시보드, 추천, 거래 기록, 예수금, 설정
 """
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
+import importlib
 
 import streamlit as st
-
-_APP_ROOT = Path(__file__).resolve().parent
-
-
-def _evict_stale_app_modules_if_updated() -> None:
-    """
-    Streamlit Cloud hot-reloads `app.py` and dynamically loaded pages in the same
-    Python process without reloading transitive `core.*` / `ui.*` modules already
-    cached in `sys.modules`. Detect source mtime changes and clear stale modules
-    so newly added symbols (e.g. `run_us_screening`) never fail with ImportError.
-    """
-    sig = max(
-        (
-            p.stat().st_mtime_ns
-            for folder in ("core", "ui")
-            for p in (_APP_ROOT / folder).rglob("*.py")
-        ),
-        default=0,
-    )
-    prev_sig = getattr(sys, "_finance_v1_code_sig", None)
-    has_loaded = any(
-        name == "core" or name.startswith("core.") or name == "ui" or name.startswith("ui.")
-        for name in sys.modules
-    )
-    if (prev_sig is None and has_loaded) or (prev_sig is not None and prev_sig != sig):
-        for name in list(sys.modules):
-            if name == "core" or name.startswith("core.") or name == "ui" or name.startswith("ui."):
-                sys.modules.pop(name, None)
-    sys._finance_v1_code_sig = sig  # type: ignore[attr-defined]
-
-
-_evict_stale_app_modules_if_updated()
 
 from ui.auth import get_app_services, render_logout_button
 from ui.components.header import render_app_header
 
 st.set_page_config(
-    page_title="KIS Auto Trader v2 (finance_v1)",
-    page_icon="📈",
+    page_icon=":material/trending_up:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 
-def _load_page_fn(filename: str, fn_name: str):
-    path = Path(__file__).resolve().parent / "ui" / "pages" / filename
-    spec = importlib.util.spec_from_file_location(filename.replace(".py", ""), path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return getattr(mod, fn_name)
+def _render_page(module_name: str, fn_name: str) -> None:
+    mod = importlib.import_module(module_name)
+    getattr(mod, fn_name)(services)
 
 
-def main() -> None:
-    services = get_app_services()
-    render_app_header(services.ctx, is_offline_demo=services.is_offline_demo)
-
-    page = st.sidebar.radio(
-        "메뉴",
-        options=["① 대시보드", "② 추천", "③ 거래 기록", "④ 예수금", "⑤ 설정"],
-        label_visibility="collapsed",
-    )
-    render_logout_button()
-
-    if page == "① 대시보드":
-        _load_page_fn("1_dashboard.py", "render_dashboard")(services)
-    elif page == "② 추천":
-        _load_page_fn("2_recommendations.py", "render_recommendations")(services)
-    elif page == "③ 거래 기록":
-        _load_page_fn("3_history.py", "render_history")(services)
-    elif page == "④ 예수금":
-        _load_page_fn("5_cash.py", "render_cash")(services)
-    elif page == "⑤ 설정":
-        _load_page_fn("4_settings.py", "render_settings")(services)
+def _dashboard_page() -> None:
+    _render_page("ui.pages.1_dashboard", "render_dashboard")
 
 
-if __name__ == "__main__":
-    main()
+def _recommendations_page() -> None:
+    _render_page("ui.pages.2_recommendations", "render_recommendations")
+
+
+def _history_page() -> None:
+    _render_page("ui.pages.3_history", "render_history")
+
+
+def _cash_page() -> None:
+    _render_page("ui.pages.5_cash", "render_cash")
+
+
+def _settings_page() -> None:
+    _render_page("ui.pages.4_settings", "render_settings")
+
+
+services = get_app_services()
+render_app_header(services.ctx, is_offline_demo=services.is_offline_demo)
+
+page = st.navigation(
+    [
+        st.Page(
+            _dashboard_page,
+            title="대시보드",
+            icon=":material/dashboard:",
+            url_path="dashboard",
+            help="보유 종목 현황, KIS 잔고 동기화 및 알고리즘별 성과를 확인합니다.",
+            default=True,
+        ),
+        st.Page(
+            _recommendations_page,
+            title="추천",
+            icon=":material/recommend:",
+            url_path="recommendations",
+            help="알고리즘 스크리닝 결과와 매수·매도 추천 시그널을 확인합니다.",
+        ),
+        st.Page(
+            _history_page,
+            title="거래 기록",
+            icon=":material/receipt_long:",
+            url_path="history",
+            help="과거 체결 이력과 실현손익 내역을 조회합니다.",
+        ),
+        st.Page(
+            _cash_page,
+            title="예수금",
+            icon=":material/account_balance_wallet:",
+            url_path="cash",
+            help="국내·미국 주식 매수가능 예수금과 정산 금액을 확인합니다.",
+        ),
+        st.Page(
+            _settings_page,
+            title="설정",
+            icon=":material/settings:",
+            url_path="settings",
+            help="알고리즘 파라미터, 리스크 한도 및 킬스위치를 관리합니다.",
+        ),
+    ],
+    position="sidebar",
+)
+
+render_logout_button()
+page.run()
