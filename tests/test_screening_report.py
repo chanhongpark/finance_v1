@@ -144,17 +144,28 @@ def test_screening_report_component_renders(tmp_path: Path) -> None:
     at.selectbox(key="t_report_pick").set_value("AAPL").run()
     assert not at.exception
     assert not at.warning
-    assert len(at.dataframe) == 2  # summary table + condition table inside the detail popup
-    cond = at.dataframe[1].value
-    assert list(cond.columns) == ["판정", "조건", "실제값", "기준", "기준까지", "설명"]
-    assert cond.iloc[0]["기준까지"] == "-40.7%"  # 54.0 must fall to 32.0
+    # Popup renders conditions as a static Markdown table (no extra data-grid per algorithm)
+    assert len(at.dataframe) == 1
+    cond_md = next(m.value for m in at.markdown if "| 판정 | 조건 | 실제값 | 기준 | 기준까지 | 설명 |" in m.value)
+    assert "-40.7%" in cond_md  # 54.0 must fall to 32.0
     # The picker resets so the same symbol can be opened again
     assert at.selectbox(key="t_report_pick").value is None
 
     # Any later rerun outside the popup closes it (detail is not rendered inline below the table)
     at.radio(key="t_report_filter").set_value("신호 있음").run()
     assert not at.exception
-    assert len(at.dataframe) == 1
+    assert not any("| 판정 |" in m.value for m in at.markdown)
+
+
+def test_conditions_markdown_table_escapes_cells() -> None:
+    from ui.components.screening_report import conditions_markdown_table
+
+    md = conditions_markdown_table(
+        [{"name": "가격|조건", "value": "$1.00", "threshold": 2, "op": ">=", "passed": False, "desc": "a\nb"}]
+    )
+    row = md.splitlines()[2]
+    assert "가격\\|조건" in row and "\\$1.00" in row and "a b" in row
+    assert "+100.0%" in row
 
 
 def test_screening_report_sorting_and_gap_helpers() -> None:

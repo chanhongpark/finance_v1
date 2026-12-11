@@ -110,6 +110,32 @@ def condition_gap(cond: Dict[str, Any]) -> str:
     return f"{(thr - val) / abs(val) * 100:+.1f}%"
 
 
+CONDITION_COLUMNS = ("판정", "조건", "실제값", "기준", "기준까지", "설명")
+_GAP_HELP = "기준까지: 미충족 조건이 기준값에 도달하려면 실제값이 몇 % 변해야 하는지 (+ 상승 필요 / − 하락 필요)"
+
+
+def _cell(text: Any) -> str:
+    """Markdown-table-safe cell: escape '$' (LaTeX) and '|' (column separator), flatten newlines."""
+    return _md(text).replace("|", "\\|").replace("\n", " ")
+
+
+def conditions_markdown_table(conds: List[Dict[str, Any]]) -> str:
+    header = "| " + " | ".join(CONDITION_COLUMNS) + " |"
+    sep = "|:-:|---|---:|---|---:|---|"
+    lines = [header, sep]
+    for c in conds:
+        cells = (
+            "✅" if c.get("passed") else "❌",
+            str(c.get("name", "")),
+            f"`{c.get('value', '')}`",
+            f"{c.get('op', '')} {c.get('threshold', '')}".strip(),
+            condition_gap(c),
+            str(c.get("desc", "")),
+        )
+        lines.append("| " + " | ".join(_cell(x) for x in cells) + " |")
+    return "\n".join(lines)
+
+
 @st.dialog("📋 종목 스크리닝 상세", width="large")
 def _symbol_detail_dialog(item: Dict[str, Any], market: str, format_symbol: Callable[[str, str], str]) -> None:
     _render_symbol_detail(item, market, format_symbol)
@@ -125,7 +151,6 @@ def _render_symbol_detail(item: Dict[str, Any], market: str, format_symbol: Call
                 f"기준일 {item.get('last_date') or '-'}{live} · {item.get('bars', 0)}봉"
             )
         )
-        rows: List[Dict[str, Any]] = []
         for algo_row in item.get("algos", []):
             name = algo_row.get("algo_name", algo_row.get("algo_id", ""))
             phase = " · 실시간 시세 반영" if algo_row.get("phase") == "live" else ""
@@ -144,41 +169,22 @@ def _render_symbol_detail(item: Dict[str, Any], market: str, format_symbol: Call
                 st.caption(_md(f"추천: {_fmt_price(sig.get('price'), market)} × {sig.get('qty')}주 — {sig.get('reason', '')}"))
             conds = algo_row.get("conditions", []) or []
             if conds:
-                cond_df = pd.DataFrame(
-                    [
-                        {
-                            "판정": "✅" if c.get("passed") else "❌",
-                            "조건": str(c.get("name", "")),
-                            "실제값": str(c.get("value", "")),
-                            "기준": f"{c.get('op', '')} {c.get('threshold', '')}".strip(),
-                            "기준까지": condition_gap(c),
-                            "설명": str(c.get("desc", "")),
-                        }
-                        for c in conds
-                    ]
-                )
-                st.dataframe(
-                    cond_df,
-                    hide_index=True,
-                    width="stretch",
-                    column_config={
-                        "판정": st.column_config.TextColumn(width="small"),
-                        "기준까지": st.column_config.TextColumn(
-                            help="미충족 조건이 기준값에 도달하려면 실제값이 몇 % 변해야 하는지 (+ 상승 필요 / - 하락 필요)"
-                        ),
-                    },
-                )
+                # Static Markdown table: far cheaper to mount in the browser than one data-grid per algorithm
+                st.markdown(conditions_markdown_table(conds))
             notes = algo_row.get("notes", []) or []
             if notes:
                 st.caption(_md(" · ".join(notes)))
+        st.caption(_GAP_HELP)
 
 
+@st.fragment
 def render_screening_report(
     report: List[Dict[str, Any]],
     market: str,
     format_symbol: Callable[[str, str], str],
     key_prefix: str,
 ) -> None:
+    """Runs as its own fragment: filter changes / table clicks rerun only this report, not the whole tab."""
     if not report:
         return
 
@@ -224,8 +230,9 @@ def render_screening_report(
     open_key = f"{key_prefix}_report_open"
     pick_key = f"{key_prefix}_report_pick"
     ver_key = f"{key_prefix}_report_table_ver"
-    # The table key is versioned: bumping it after each click clears the row selection,
-    # so clicking the same row again re-opens the popup.
+    # The table key is versioned: bumping it after each click clears the cell selection so clicking the
+    # same cell again re-opens the popup. (Clearing the selection in place via session_state was measured
+    # in a real browser: re-clicking the same cell then reported the wrong row, so it is not used.)
     table_key = f"{key_prefix}_report_table_{int(st.session_state.get(ver_key, 0))}"
 
     def _on_table_select() -> None:
