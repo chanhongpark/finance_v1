@@ -10,6 +10,9 @@ from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 import streamlit as st
 
+DETAIL_COL = "상세"
+DETAIL_LABEL = "🔍 상세 ▸"
+
 # Progress notes that describe *what* was evaluated rather than *why* it failed
 _CONTEXT_NOTE_MARKERS = ("진입 조건 평가", "패턴 검출:")
 
@@ -183,7 +186,8 @@ def render_screening_report(
     st.subheader(f"📋 종목별 스크리닝 결과 ({len(report)}종목 · 신호 {n_signal}종목)")
     st.caption(
         "추천 여부와 관계없이 모든 대상 종목의 알고리즘별 판정을 보여줍니다 (신호 → 조건 충족률 높은 순). "
-        "표에서 행을 선택하거나 아래에서 종목을 고르면 조건별 실제값·기준값·기준까지 남은 차이를 확인할 수 있습니다."
+        "표의 **🔍 상세 ▸** (또는 행의 아무 칸)를 누르거나 아래에서 종목을 고르면 "
+        "조건별 실제값·기준값·기준까지 남은 차이가 팝업으로 열립니다."
     )
 
     view = st.radio(
@@ -207,6 +211,7 @@ def render_screening_report(
     rows: List[Dict[str, Any]] = []
     for item in items:
         row: Dict[str, Any] = {
+            DETAIL_COL: DETAIL_LABEL,
             "종목": format_symbol(item["symbol"], market),
             "기준일": (item.get("last_date") or "-") + (" (실시간)" if item.get("live") else ""),
             "현재가": _fmt_price(item.get("last_close"), market),
@@ -225,9 +230,10 @@ def render_screening_report(
 
     def _on_table_select() -> None:
         state = st.session_state.get(table_key)
-        sel_rows = list(((state or {}).get("selection") or {}).get("rows") or [])
-        if sel_rows and 0 <= sel_rows[0] < len(symbols):
-            st.session_state[open_key] = symbols[sel_rows[0]]
+        cells = list(((state or {}).get("selection") or {}).get("cells") or [])
+        row_idx = cells[0][0] if cells else None
+        if row_idx is not None and 0 <= int(row_idx) < len(symbols):
+            st.session_state[open_key] = symbols[int(row_idx)]
             st.session_state[ver_key] = int(st.session_state.get(ver_key, 0)) + 1
 
     def _on_pick() -> None:
@@ -241,15 +247,22 @@ def render_screening_report(
         hide_index=True,
         width="stretch",
         on_select=_on_table_select,
-        selection_mode="single-row",
+        # Cell selection (Streamlit >= 1.49) avoids the row-selection checkbox column, which reads like a
+        # form checkbox; clicking any cell (e.g. the "🔍 상세" button-like column) opens the popup.
+        selection_mode="single-cell",
         key=table_key,
+        column_config={
+            DETAIL_COL: st.column_config.TextColumn(
+                DETAIL_COL, width="small", help="행의 아무 칸이나 누르면 조건별 상세가 팝업으로 열립니다."
+            ),
+        },
     )
     st.selectbox(
         "종목 상세",
         options=symbols,
         index=None,
         format_func=lambda s: format_symbol(s, market),
-        placeholder="상세를 볼 종목을 선택하세요 (표의 행을 눌러도 팝업으로 열립니다)",
+        placeholder="상세를 볼 종목을 선택하세요 (표의 🔍 상세를 눌러도 팝업으로 열립니다)",
         key=pick_key,
         on_change=_on_pick,
         label_visibility="collapsed",

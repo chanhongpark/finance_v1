@@ -133,7 +133,8 @@ def test_screening_report_component_renders(tmp_path: Path) -> None:
     assert not at.exception
     assert any("종목별 스크리닝 결과 (1종목 · 신호 1종목)" in h.value for h in at.subheader)
     table = at.dataframe[0].value
-    assert list(table.columns)[:3] == ["종목", "기준일", "현재가"]
+    assert list(table.columns)[:4] == ["상세", "종목", "기준일", "현재가"]
+    assert table.iloc[0]["상세"] == "🔍 상세 ▸"
     assert table.iloc[0]["후지모토 1:2:6 분할매매"] == "❌ 0/1 · RSI(14) 과매도 반등"
     assert table.iloc[0]["월봉 10이평 추세추종 (GTAA)"] == "✅ 신호 (5주)"
     # No per-symbol expanders and no detail until a symbol is picked
