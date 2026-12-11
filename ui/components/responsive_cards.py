@@ -136,31 +136,24 @@ def compute_lot_guidance(
     elif algo_id == "us_infinite_buying":
         from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
 
-        v4_state = USInfiniteBuyingAlgorithm.clean_v4_state(state)
-        eff_p = USInfiniteBuyingAlgorithm.resolve_symbol_params(lot.symbol, state=state, params=raw_params)
-        division = int(eff_p["division_count"])
-        total_budget = float(eff_p["total_budget_usd"])
-        target_roi = float(eff_p["target_roi"])
-        max_loc_prem = float(eff_p["max_loc_premium_ratio"])
-        if "current_round" in state:
-            curr_round = float(state["current_round"] or 0.0)
-        else:
-            one_round_init = total_budget / max(1, division)
-            curr_round = round((avg_price * lot.qty) / one_round_init, 2) if one_round_init > 0 else 0.0
-        v4_state["current_round"] = curr_round
-        v4_state["total_budget_usd"] = total_budget
-        v4_state["division_count"] = division
+        import dataclasses as _dc
 
-        ref_curr = current_price if (current_price and current_price > 0) else avg_price
-        eff_state, _ = USInfiniteBuyingAlgorithm.evaluate_v4_mode_transition(
-            v4_state, total_qty=lot.qty, avg_price=avg_price,
-            current_price=ref_curr, division=division, target_roi=target_roi,
+        # Guidance uses the ledger avg_price passed in (may differ from lot.avg_price after KIS sync)
+        rt = USInfiniteBuyingAlgorithm.runtime_snapshot(
+            lot.symbol, lot=_dc.replace(lot, avg_price=avg_price), params=raw_params, current_price=current_price or 0.0,
         )
-        is_rev = USInfiniteBuyingAlgorithm.is_reverse_mode(eff_state, lot.qty, division)
-        cash = USInfiniteBuyingAlgorithm.available_cash(eff_state, lot.qty, avg_price, default_budget=total_budget)
+        division = rt["division_count"]
+        target_roi = rt["target_roi"]
+        max_loc_prem = rt["max_loc_premium_ratio"]
+        curr_round = rt["t_val"]
+        ref_curr = rt["current_price"]
+        is_rev = rt["reverse"]
+        cash = rt["cash"]
+        if not rt["has_pos"]:
+            return items
 
         if is_rev:
-            first_done = bool(eff_state.get("reverse_first_sell_done", False))
+            first_done = rt["reverse_first_sell_done"]
             sell_qty = USInfiniteBuyingAlgorithm.reverse_sell_qty(lot.qty, division)
             recovery_px = round(avg_price * (1.0 - target_roi), 2)
             stage_txt = "2일차~ (5일평균 LOC 매도 + 잔금/4 쿼터매수)" if first_done else f"1일차 무조건 매도 ({sell_qty}주)"
@@ -169,9 +162,9 @@ def compute_lot_guidance(
                 f"📈 일반모드 복귀: **>{_fmt_usd(recovery_px)}** (평단 -{target_roi*100:.0f}%, T≤{division-1}) · 잔금 **{_fmt_usd(cash)}**"
             )
         else:
-            star_pct = USInfiniteBuyingAlgorithm.star_percent(curr_round, division, target_roi)
-            star_point = round(max(0.01, avg_price * (1.0 + star_pct / 100.0)), 2)
-            target_price = round(avg_price * (1.0 + target_roi), 2)
+            star_pct = rt["star_pct"]
+            star_point = rt["star_point"]
+            target_price = rt["target_price"]
             quarter_qty = lot.qty // 4
             if quarter_qty > 0:
                 items.append(
@@ -180,8 +173,8 @@ def compute_lot_guidance(
             else:
                 items.append(f"🔴 익절(지정가): **${target_price:,.2f}** (+{target_roi*100:.1f}%)")
 
-            one_round = max(0.0, cash) / max(1.0, float(division) - curr_round)
-            cap = round(ref_curr * (1.0 + max_loc_prem), 2)
+            one_round = rt["one_round"]
+            cap = rt["cap_price"]
             star_buy = round(min(max(0.01, star_point - 0.01), cap), 2)
             if curr_round < division / 2.0:
                 avg_buy = round(min(round(avg_price, 2), cap), 2)

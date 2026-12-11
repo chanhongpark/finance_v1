@@ -316,6 +316,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         round_inc: float = 0.0,
         req_qty: Optional[int] = None,
         prev_filled_qty: int = 0,
+        manual_sell_t_mult: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         V4.0 체결 결과에 따른 T값 / 실현손익 / 리버스 상태 갱신.
@@ -323,6 +324,8 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         - 일반모드 매도: 쿼터매도(1/4) T x 0.75, 지정가매도(3/4) T x 0.25
         - 리버스모드 매도: T x (1 - 2/분할수), reverse_first_sell_done = True
         - 리버스모드 쿼터매수: T + (분할수 - T) x 0.25
+        - 수동 매수(MANUAL_BUY): T + round_inc (주문금액 / 1회매수금, manual_order_metadata 참조)
+        - 수동 매도(MANUAL_SELL): T x manual_sell_t_mult (= 1 - 매도수량/보유수량, 쿼터·지정가 매도와 동일한 비례 규칙)
         - 부분 체결 시: `req_qty` / `prev_filled_qty` 기준으로 체결 비율만큼만 T를 비례 축소하며,
           여러 번에 걸쳐 전량 체결되면 최종 T값은 일괄 체결 결과와 정확히 일치합니다.
         """
@@ -363,6 +366,8 @@ class USInfiniteBuyingAlgorithm(Algorithm):
             elif kind_u in ("REV_SELL_FIRST", "REV_SELL"):
                 t_val = t_before * _sell_step_mult(1.0 - 2.0 / float(div))
                 updated["reverse_first_sell_done"] = True
+            elif kind_u == "MANUAL_SELL" and manual_sell_t_mult is not None:
+                t_val = t_before * _sell_step_mult(min(1.0, max(0.0, float(manual_sell_t_mult))))
             else:
                 # Manual sell or SELL_PAUSED: keep T and reverse_first_sell_done untouched
                 t_val = t_before
@@ -377,6 +382,153 @@ class USInfiniteBuyingAlgorithm(Algorithm):
             updated["reverse_first_sell_done"] = False
 
         return updated
+
+    @classmethod
+    def runtime_snapshot(
+        cls,
+        symbol: str,
+        lot: Optional[Lot],
+        params: Optional[Dict[str, Any]],
+        current_price: float,
+    ) -> Dict[str, Any]:
+        """
+        현재가 기준 V4.0 진행 상태 스냅샷 (주문 생성·주문확인 창·대시보드 안내가 공유하는 단일 계산 경로).
+        반환 state는 리버스 진입/복귀 판정이 반영된 사본이며 원본 lot는 변경하지 않습니다.
+        """
+        raw_state = dict(lot.algo_state) if lot else {}
+        state = cls.clean_v4_state(raw_state)
+
+        eff_p = cls.resolve_symbol_params(symbol, state=raw_state, params=params)
+        division = int(eff_p["division_count"])
+        total_budget = float(eff_p["total_budget_usd"])
+        target_roi = float(eff_p["target_roi"])
+        max_prem = float(eff_p["max_loc_premium_ratio"])
+
+        avg_price = float(lot.avg_price) if (lot and lot.qty > 0) else 0.0
+        total_qty = int(lot.qty) if lot else 0
+        has_pos = total_qty > 0 and avg_price > 0
+
+        if "current_round" in raw_state:
+            t_val = float(raw_state["current_round"] or 0.0)
+        else:
+            one_round_init = total_budget / max(1, division)
+            t_val = round((avg_price * total_qty) / one_round_init, 2) if (one_round_init > 0 and has_pos) else 0.0
+        state["current_round"] = t_val
+        state["total_budget_usd"] = total_budget
+        state["division_count"] = division
+
+        ref_price = float(current_price) if current_price and current_price > 0 else avg_price
+        eff_state, _ = cls.evaluate_v4_mode_transition(
+            state, total_qty=total_qty, avg_price=avg_price,
+            current_price=ref_price, division=division, target_roi=target_roi,
+        )
+        reverse = has_pos and cls.is_reverse_mode(eff_state, total_qty, division)
+        cash = cls.available_cash(eff_state, total_qty, avg_price, default_budget=total_budget)
+        star_pct = cls.star_percent(t_val, division, target_roi)
+
+        return {
+            "state": eff_state,
+            "division_count": division,
+            "total_budget_usd": total_budget,
+            "target_roi": target_roi,
+            "max_loc_premium_ratio": max_prem,
+            "status": str(state.get("status", "RUNNING")).upper(),
+            "paused_sell_price": float(state.get("paused_sell_price", 0.0) or 0.0),
+            "current_price": ref_price,
+            "avg_price": avg_price,
+            "total_qty": total_qty,
+            "has_pos": has_pos,
+            "t_val": t_val,
+            "reverse": reverse,
+            "mode": "REVERSE" if reverse else "NORMAL",
+            "reverse_first_sell_done": bool(eff_state.get("reverse_first_sell_done", False)),
+            "first_half": t_val < division / 2.0,
+            "cash": cash,
+            "realized_pnl": float(eff_state.get("realized_pnl", 0.0) or 0.0),
+            "one_round": max(0.0, cash) / max(1.0, float(division) - t_val),
+            "cap_price": round(ref_price * (1.0 + max_prem), 2),
+            "star_pct": star_pct,
+            "star_point": round(max(0.01, avg_price * (1.0 + star_pct / 100.0)), 2) if has_pos else None,
+            "target_price": round(avg_price * (1.0 + target_roi), 2) if has_pos else None,
+            "recovery_price": round(avg_price * (1.0 - target_roi), 2) if has_pos else None,
+        }
+
+    @classmethod
+    def manual_order_metadata(
+        cls,
+        rt: Dict[str, Any],
+        action: str,
+        qty: int,
+        price: float,
+    ) -> Dict[str, Any]:
+        """
+        대시보드 직접 주문(추천 외)을 T값에 반영하기 위한 메타데이터.
+        - 매수: round_inc = 주문금액 / 1회매수금 (1회매수금 = 잔금 / (분할수 - T))
+        - 매도: T x (1 - 매도수량 / 보유수량) (쿼터매도 1/4 → x0.75, 지정가 3/4 → x0.25 와 동일한 비례 규칙)
+        """
+        base = {
+            "v4_mode": rt["mode"],
+            "division_count": rt["division_count"],
+            "total_budget_usd": rt["total_budget_usd"],
+            "target_roi": rt["target_roi"],
+        }
+        if str(action).upper() == "BUY":
+            one_round = float(rt.get("one_round", 0.0) or 0.0)
+            amount = max(0, int(qty)) * max(0.0, float(price))
+            inc = amount / one_round if one_round > 0 else 0.0
+            return {
+                **base,
+                "v4_kind": "MANUAL_BUY",
+                "order_role": "MANUAL_BUY",
+                "round_inc": round(inc, 6),
+                "one_round": round(one_round, 2),
+            }
+        held = int(rt.get("total_qty", 0) or 0)
+        sell_q = min(max(0, int(qty)), held)
+        mult = 1.0 - (sell_q / held) if held > 0 else 1.0
+        return {
+            **base,
+            "v4_kind": "MANUAL_SELL",
+            "order_role": "MANUAL_SELL",
+            "manual_sell_t_mult": round(mult, 6),
+            "partial_sell": 0 < sell_q < held,
+        }
+
+    @classmethod
+    def project_after_fill(
+        cls,
+        rt: Dict[str, Any],
+        action: str,
+        qty: int,
+        price: float,
+        metadata: Dict[str, Any],
+    ) -> Dict[str, float]:
+        """주문이 전량 체결된다고 가정한 T값 / 잔금 변화 예측 (주문확인 창 안내용)."""
+        side = str(action).upper()
+        q = max(0, int(qty))
+        p = max(0.0, float(price))
+        after = cls.apply_fill_to_state(
+            dict(rt["state"]),
+            side=side,
+            v4_kind=str(metadata.get("v4_kind", "") or ""),
+            fill_qty=q,
+            fill_price=p,
+            prev_avg_price=float(rt["avg_price"]),
+            division=int(rt["division_count"]),
+            round_inc=float(metadata.get("round_inc", 0.0) or 0.0),
+            req_qty=q or None,
+            prev_filled_qty=0,
+            manual_sell_t_mult=metadata.get("manual_sell_t_mult"),
+        )
+        amount = q * p
+        cash_before = float(rt["cash"])
+        return {
+            "t_before": float(rt["t_val"]),
+            "t_after": float(after.get("current_round", rt["t_val"]) or 0.0),
+            "cash_before": cash_before,
+            "cash_after": cash_before - amount if side == "BUY" else cash_before + amount,
+            "mode_after": str(after.get("v4_mode", rt["mode"])),
+        }
 
     @staticmethod
     def _latest_price(data: pd.DataFrame, extra: Optional[Dict[str, Any]] = None) -> float:
@@ -403,49 +555,31 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         - 일반모드: 쿼터매도(1/4 별지점 LOC) + 목표가 지정가(3/4) + (첫매수 / 전반전 2건 LOC / 후반전 1건 LOC)
         - 리버스모드: 1일차 무조건 매도(현재가 하단 LOC, 매수 없음) / 2일차~ 5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수
         """
-        p = self.merge_params(params)
         current_price = self._latest_price(data, extra)
         if current_price <= 0:
             return []
 
-        raw_state = dict(lot.algo_state) if lot else {}
-        state = self.clean_v4_state(raw_state)
-
-        eff_p = self.resolve_symbol_params(symbol, state=raw_state, params=params)
-        division = int(eff_p["division_count"])
-        total_budget = float(eff_p["total_budget_usd"])
-        target_roi = float(eff_p["target_roi"])
-        max_prem = float(eff_p["max_loc_premium_ratio"])
-        status = str(state.get("status", "RUNNING")).upper()
-        paused_sell_price = float(state.get("paused_sell_price", 0.0) or 0.0)
+        rt = self.runtime_snapshot(symbol, lot=lot, params=params, current_price=current_price)
+        eff_state = rt["state"]
+        division = rt["division_count"]
+        total_budget = rt["total_budget_usd"]
+        target_roi = rt["target_roi"]
+        max_prem = rt["max_loc_premium_ratio"]
+        status = rt["status"]
+        paused_sell_price = rt["paused_sell_price"]
+        avg_price = rt["avg_price"]
+        total_qty = rt["total_qty"]
+        has_pos = rt["has_pos"]
+        t_val = rt["t_val"]
+        reverse = rt["reverse"]
+        mode_str = rt["mode"]
+        cash = rt["cash"]
+        cap_price = rt["cap_price"]
         session_date = (extra or {}).get("session_date")
         if not session_date:
             from core.market_calendar import market_now
 
             session_date = market_now("US").strftime("%Y-%m-%d")
-
-        avg_price = float(lot.avg_price) if (lot and lot.qty > 0) else 0.0
-        total_qty = int(lot.qty) if lot else 0
-        has_pos = total_qty > 0 and avg_price > 0
-
-        if "current_round" in raw_state:
-            t_val = float(raw_state["current_round"] or 0.0)
-        else:
-            one_round_init = total_budget / max(1, division)
-            t_val = round((avg_price * total_qty) / one_round_init, 2) if (one_round_init > 0 and has_pos) else 0.0
-        state["current_round"] = t_val
-        state["total_budget_usd"] = total_budget
-        state["division_count"] = division
-
-        # 프리뷰/실행 일치를 위해 현재가 기준 리버스 진입/복귀 상태 반영 (원본 lot는 변경하지 않음)
-        eff_state, _ = self.evaluate_v4_mode_transition(
-            state, total_qty=total_qty, avg_price=avg_price,
-            current_price=current_price, division=division, target_roi=target_roi,
-        )
-        reverse = has_pos and self.is_reverse_mode(eff_state, total_qty, division)
-        mode_str = "REVERSE" if reverse else "NORMAL"
-        cash = self.available_cash(eff_state, total_qty, avg_price, default_budget=total_budget)
-        cap_price = round(current_price * (1.0 + max_prem), 2)
 
         signals: List[Signal] = []
 

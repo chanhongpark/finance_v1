@@ -793,6 +793,7 @@ class OrderService:
                         division=eff_division,
                         req_qty=order_req_qty,
                         prev_filled_qty=prev_filled_qty,
+                        manual_sell_t_mult=signal.metadata.get("manual_sell_t_mult"),
                     )
                 fee, tax = _estimate_fee_and_tax(
                     signal.market.value, FillSide.SELL, alloc_qty, filled_price, matched_row,

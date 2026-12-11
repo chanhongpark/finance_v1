@@ -20,6 +20,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from core.algorithms import default_registry
+from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
 from core.algorithms.base import (
     KR_AFTER_HOURS_PRICE_TYPES,
     PRICE_TYPE_HELP,
@@ -38,6 +39,15 @@ from core.kis.client import MockKISClient
 from core.ledger.models import Fill, FillSide, Lot, LotMetrics, LotStatus
 from core.market_calendar import kr_after_hours_phase
 from ui.auth import AppServices
+from ui.components.infinite_order_panel import (
+    INFINITE_ALGO_ID,
+    InfiniteOrderContext,
+    load_infinite_context,
+    render_recommendation_badge,
+    render_recommendation_table,
+    render_status_panel,
+    v4_kind_label,
+)
 
 CHART_LOOKBACK_DAYS = 200
 MONTHLY_CHART_LOOKBACK_DAYS = 750
@@ -566,12 +576,18 @@ def _build_price_chart(
             col=1,
         )
 
+    is_infinite = signal.algo_id == "us_infinite_buying"
     action_color = "#1a9e5c" if signal.action == SignalAction.BUY else "#d6334c"
     _hline(order_price, "주문가", action_color, "solid")
-    _hline(avg_price, "보유 평단가" if signal.algo_id == "us_infinite_buying" else "평단가", "#6b7280", "dot")
+    _hline(avg_price, "보유 평단가" if is_infinite else "평단가", "#6b7280", "dot")
     _hline(meta.get("pivot_price"), "피봇선", "#0ea5e9", "dashdot")
     _hline(meta.get("target_price"), "목표가", "#1a9e5c", "dash")
-    _hline(meta.get("stop_loss_price"), "손절가", "#d6334c", "dash")
+    if is_infinite:
+        _hline(meta.get("star_point"), "별지점", "#a855f7", "dashdot")
+        _hline(meta.get("base_price"), "리버스 기준가(5일평균)", "#0ea5e9", "dashdot")
+        _hline(meta.get("recovery_price"), "일반모드 복귀가", "#14b8a6", "dot")
+    # Infinite Buying has no stop-loss rule of its own: the line is the global hard stop
+    _hline(meta.get("stop_loss_price"), "전역손절(전략 외)" if is_infinite else "손절가", "#d6334c", "dash")
 
     fig.update_layout(
         height=560 if show_fujimoto else 420,
@@ -883,8 +899,58 @@ def open_order_confirmation_dialog(
 ) -> None:
     market = signal.market.value
     is_kr = market == "KR"
-    k = _signal_key(signal)
+    orig_signal = signal
+    orig_allow_switch = allow_action_switch
+    base_k = _signal_key(signal)
+    k = base_k
     price_fmt = "{:,.0f}" if is_kr else "{:,.2f}"
+
+    # --- US Infinite Buying: status panel + today's recommended order set (pick one or enter manually) ---
+    inf_ctx: Optional[InfiniteOrderContext] = load_infinite_context(services, signal) if signal.algo_id == INFINITE_ALGO_ID else None
+    selected_rec: Optional[Signal] = None
+    pick_key = f"inf_pick_{base_k}"
+    if inf_ctx is not None:
+        render_status_panel(inf_ctx.rt)
+        recs = inf_ctx.recommendations
+        options: list[int] = list(range(len(recs)))
+        if allow_action_switch:
+            options.append(-1)  # 직접 입력 (dashboard holdings only)
+        if not options:
+            # Recommendation card opened but today's set could not be regenerated: keep the card's own order
+            options = [-2]
+        if len(options) > 1:
+            default_idx = 0
+            if not allow_action_switch:
+                kind = str((signal.metadata or {}).get("v4_kind", "") or "")
+                same = [i for i, r in enumerate(recs) if r.action == signal.action and (r.metadata or {}).get("v4_kind") == kind]
+                default_idx = options.index(same[0]) if same else 0
+            choice = st.selectbox(
+                "주문 선택",
+                options=options,
+                index=default_idx,
+                format_func=lambda i: "✏️ 직접 입력 (추천 외 수동 주문)" if i < 0 else (
+                    f"{'🟢' if recs[i].action == SignalAction.BUY else '🔴'} 추천 {i + 1}. {v4_kind_label(recs[i])}"
+                    f" · {recs[i].price_type.value} ${float(recs[i].price or 0):,.2f} × {int(recs[i].qty or 0):,}주"
+                ),
+                key=pick_key,
+            )
+        else:
+            choice = options[0]
+        render_recommendation_table(inf_ctx, choice if choice >= 0 else None)
+        if choice == -2:
+            selected_rec = orig_signal
+        elif choice >= 0:
+            selected_rec = recs[choice]
+            signal = dataclasses.replace(selected_rec, lot_id=selected_rec.lot_id or signal.lot_id)
+            allow_action_switch = False
+            held_qty = int(inf_ctx.rt.get("total_qty", 0) or 0)
+            max_sell_qty = held_qty if (selected_rec.action == SignalAction.SELL and held_qty > 0) else None
+            k = f"{base_k}_r{choice}_{(selected_rec.metadata or {}).get('v4_kind', '')}"
+        else:
+            signal = orig_signal
+            allow_action_switch = orig_allow_switch
+            k = f"{base_k}_manual"
+        st.divider()
 
     action_key = f"action_{k}"
     if allow_action_switch:
@@ -1040,9 +1106,35 @@ def open_order_confirmation_dialog(
     est_amount = qty * ref_price
     st.markdown(f"**예상 주문 금액:** {price_fmt.format(est_amount)} {'원' if is_kr else 'USD'}")
 
+    # --- Infinite Buying: recommendation badge + expected T / cash after fill ---
+    inf_order_meta: Dict[str, Any] = dict(active_signal.metadata or {})
+    if inf_ctx is not None:
+        if selected_rec is None and inf_ctx.rt["has_pos"]:
+            # (b) Manual dashboard order: reflect into T (buy: amount / one-round, sell: proportional to held qty)
+            inf_order_meta = {
+                **inf_order_meta,
+                **USInfiniteBuyingAlgorithm.manual_order_metadata(inf_ctx.rt, action.value, qty, ref_price),
+            }
+        projection = (
+            USInfiniteBuyingAlgorithm.project_after_fill(inf_ctx.rt, action.value, qty, ref_price, inf_order_meta)
+            if inf_ctx.rt["has_pos"] or is_buy
+            else None
+        )
+        render_recommendation_badge(selected_rec, action, price_type, float(sent_price), qty, projection)
+
     # --- Evidence chart ---
     st.markdown("##### 📈 주문 근거 차트")
-    _render_evidence_chart(services, active_signal, sent_price if price_type.requires_price else None)
+    chart_signal = active_signal
+    if inf_ctx is not None:
+        rt = inf_ctx.rt
+        chart_meta = dict(active_signal.metadata or {})
+        for key_name in ("star_point", "target_price"):
+            if rt.get(key_name):
+                chart_meta[key_name] = rt[key_name]
+        if rt["reverse"] and rt.get("recovery_price"):
+            chart_meta["recovery_price"] = rt["recovery_price"]
+        chart_signal = dataclasses.replace(active_signal, metadata=chart_meta)
+    _render_evidence_chart(services, chart_signal, sent_price if price_type.requires_price else None)
     if active_signal.conditions:
         with st.expander("판단 조건 상세 ⓘ", expanded=False):
             for c in active_signal.conditions:
@@ -1065,9 +1157,13 @@ def open_order_confirmation_dialog(
             action_key,
             price_key,
             phase_key,
+            pick_key,
             f"ptype_{k}_BUY",
             f"ptype_{k}_SELL",
         ):
+            st.session_state.pop(key, None)
+        # Infinite Buying: widget keys of every recommendation choice visited in this dialog share base_k
+        for key in [s for s in st.session_state.keys() if isinstance(s, str) and f"{base_k}_" in s]:
             st.session_state.pop(key, None)
 
     c_cancel, c_ok = st.columns(2)
@@ -1097,11 +1193,12 @@ def open_order_confirmation_dialog(
             price=float(sent_price),
             price_type=price_type,
             reason_text=reason,
+            metadata=inf_order_meta if inf_ctx is not None else active_signal.metadata,
         )
         svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
         outcome = svc.execute_signal(final_signal, user_confirmed=True)
-        if not allow_action_switch and (outcome.executed or outcome.decision in _CONSUMED_DECISIONS):
-            _mark_signal_consumed(signal)
+        if not orig_allow_switch and (outcome.executed or outcome.decision in _CONSUMED_DECISIONS):
+            _mark_signal_consumed(orig_signal)
         if outcome.executed:
             st.toast(f"✅ {outcome.message} (주문번호: {outcome.order_no})")
         else:
