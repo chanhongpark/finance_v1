@@ -36,6 +36,32 @@ V4_KIND_LABELS: Dict[str, str] = {
 
 _STATUS_LABELS = {"RUNNING": "진행 중", "PAUSED": "일시중지", "STOPPED": "중단"}
 
+# Tooltips (avoid '$' so Streamlit Markdown does not parse it as LaTeX)
+_STAR_HELP = (
+    "**쿼터매도 · 별지점 매수의 기준가**\n\n"
+    "- 별% = 목표수익률 × (1 − 2T / 분할수)\n"
+    "- 별지점 = 평단가 × (1 + 별%)\n\n"
+    "**쓰이는 곳**\n"
+    "- 쿼터매도: 보유 1/4을 별지점에 LOC 매도\n"
+    "- 별지점 매수: 별지점 − 0.01 에 LOC 매수 (현재가 상한캡 적용)\n\n"
+    "T가 커질수록 별%가 낮아집니다. T = 분할수/2 이면 0% (= 평단), 그 이후는 평단 아래로 내려가 "
+    "매수는 하락 시에만 체결되고 쿼터매도로 현금을 회수합니다."
+)
+_TARGET_HELP = (
+    "**목표가 = 평단가 × (1 + 목표수익률)**\n\n"
+    "보유 3/4을 이 가격에 지정가 매도합니다 (보유 4주 미만이면 전량). "
+    "별%와 달리 T값과 무관하게 고정됩니다."
+)
+_ONE_ROUND_HELP = (
+    "**1회매수금 = 잔금 ÷ (분할수 − T)**\n\n"
+    "전반전(T < 분할수/2)에는 절반은 별지점, 절반은 평단에 LOC 매수하고(각 T +0.5), "
+    "후반전에는 전액을 별지점에 LOC 매수합니다(T +1). 직접 매수 시 T는 주문금액 ÷ 1회매수금만큼 증가합니다."
+)
+_CASH_HELP = (
+    "**잔금 = 예산 + 현 사이클 실현손익 − 보유 원가**\n\n"
+    "T가 분할수 − 1을 넘으면(원금 소진) 리버스모드로 전환됩니다."
+)
+
 
 @dataclass
 class InfiniteOrderContext:
@@ -130,13 +156,19 @@ def render_status_panel(rt: Dict[str, Any]) -> None:
         )
         c1, c2, c3, c4 = st.columns(4)
         if rt["has_pos"]:
-            c1.metric("별% · 별지점", f"{rt['star_pct']:+.2f}%", _usd(rt["star_point"]), delta_color="off")
-            c2.metric("목표가", _usd(rt["target_price"]), f"+{rt['target_roi'] * 100:.1f}%", delta_color="off")
+            c1.metric(
+                "별% · 별지점", f"{rt['star_pct']:+.2f}%", _usd(rt["star_point"]), delta_color="off", help=_STAR_HELP
+            )
+            c2.metric(
+                "목표가", _usd(rt["target_price"]), f"+{rt['target_roi'] * 100:.1f}%", delta_color="off", help=_TARGET_HELP
+            )
         else:
-            c1.metric("별%", "-")
-            c2.metric("목표 익절률", f"+{rt['target_roi'] * 100:.1f}%")
-        c3.metric("1회매수금", _usd(rt["one_round"]))
-        c4.metric("잔금 / 예산", _usd(rt["cash"]), f"예산 {_usd(rt['total_budget_usd'])}", delta_color="off")
+            c1.metric("별%", "-", help=_STAR_HELP)
+            c2.metric("목표 익절률", f"+{rt['target_roi'] * 100:.1f}%", help=_TARGET_HELP)
+        c3.metric("1회매수금", _usd(rt["one_round"]), help=_ONE_ROUND_HELP)
+        c4.metric(
+            "잔금 / 예산", _usd(rt["cash"]), f"예산 {_usd(rt['total_budget_usd'])}", delta_color="off", help=_CASH_HELP
+        )
         extra = [f"보유 {rt['total_qty']:,}주 · 평단 {_usd(rt['avg_price'])}", f"현 사이클 실현손익 {_usd(rt['realized_pnl'])}"]
         if rt["reverse"] and rt["recovery_price"]:
             extra.append(f"일반모드 복귀: 현재가 > {_usd(rt['recovery_price'])} (T ≤ {division - 1})")
