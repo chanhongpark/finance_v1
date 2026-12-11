@@ -142,10 +142,18 @@ def test_screening_report_component_renders(tmp_path: Path) -> None:
 
     at.selectbox(key="t_report_pick").set_value("AAPL").run()
     assert not at.exception
-    assert len(at.dataframe) == 2  # summary table + condition table of the picked symbol
+    assert not at.warning
+    assert len(at.dataframe) == 2  # summary table + condition table inside the detail popup
     cond = at.dataframe[1].value
     assert list(cond.columns) == ["판정", "조건", "실제값", "기준", "기준까지", "설명"]
     assert cond.iloc[0]["기준까지"] == "-40.7%"  # 54.0 must fall to 32.0
+    # The picker resets so the same symbol can be opened again
+    assert at.selectbox(key="t_report_pick").value is None
+
+    # Any later rerun outside the popup closes it (detail is not rendered inline below the table)
+    at.radio(key="t_report_filter").set_value("신호 있음").run()
+    assert not at.exception
+    assert len(at.dataframe) == 1
 
 
 def test_screening_report_sorting_and_gap_helpers() -> None:

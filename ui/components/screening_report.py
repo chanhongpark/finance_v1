@@ -107,10 +107,15 @@ def condition_gap(cond: Dict[str, Any]) -> str:
     return f"{(thr - val) / abs(val) * 100:+.1f}%"
 
 
+@st.dialog("📋 종목 스크리닝 상세", width="large")
+def _symbol_detail_dialog(item: Dict[str, Any], market: str, format_symbol: Callable[[str, str], str]) -> None:
+    _render_symbol_detail(item, market, format_symbol)
+
+
 def _render_symbol_detail(item: Dict[str, Any], market: str, format_symbol: Callable[[str, str], str]) -> None:
     display = format_symbol(item["symbol"], market)
     live = " (실시간)" if item.get("live") else ""
-    with st.container(border=True):
+    with st.container():
         st.markdown(
             _md(
                 f"**🔎 {display}** · {_fmt_price(item.get('last_close'), market)} · "
@@ -210,34 +215,47 @@ def render_screening_report(
             row[algo_row.get("algo_name", algo_row.get("algo_id", ""))] = table_cell(algo_row)
         rows.append(row)
 
-    event = st.dataframe(
+    symbols = [i["symbol"] for i in items]
+    open_key = f"{key_prefix}_report_open"
+    pick_key = f"{key_prefix}_report_pick"
+    ver_key = f"{key_prefix}_report_table_ver"
+    # The table key is versioned: bumping it after each click clears the row selection,
+    # so clicking the same row again re-opens the popup.
+    table_key = f"{key_prefix}_report_table_{int(st.session_state.get(ver_key, 0))}"
+
+    def _on_table_select() -> None:
+        state = st.session_state.get(table_key)
+        sel_rows = list(((state or {}).get("selection") or {}).get("rows") or [])
+        if sel_rows and 0 <= sel_rows[0] < len(symbols):
+            st.session_state[open_key] = symbols[sel_rows[0]]
+            st.session_state[ver_key] = int(st.session_state.get(ver_key, 0)) + 1
+
+    def _on_pick() -> None:
+        sym = st.session_state.get(pick_key)
+        if sym is not None:
+            st.session_state[open_key] = sym
+            st.session_state[pick_key] = None  # reset so the same symbol can be picked again
+
+    st.dataframe(
         pd.DataFrame(rows),
         hide_index=True,
         width="stretch",
-        on_select="rerun",
+        on_select=_on_table_select,
         selection_mode="single-row",
-        key=f"{key_prefix}_report_table",
+        key=table_key,
     )
-
-    symbols = [i["symbol"] for i in items]
-    pick_key = f"{key_prefix}_report_pick"
-    last_sel_key = f"{key_prefix}_report_last_table_sel"
-    sel_rows = list(getattr(getattr(event, "selection", None), "rows", []) or [])
-    table_sym = symbols[sel_rows[0]] if sel_rows and 0 <= sel_rows[0] < len(symbols) else None
-    # A new table selection drives the dropdown; otherwise the dropdown (mobile-friendly) keeps its own choice
-    if table_sym is not None and table_sym != st.session_state.get(last_sel_key):
-        st.session_state[pick_key] = table_sym
-    st.session_state[last_sel_key] = table_sym
-    if st.session_state.get(pick_key) not in symbols:
-        st.session_state[pick_key] = None
-
-    picked = st.selectbox(
+    st.selectbox(
         "종목 상세",
-        options=symbols,  # value comes from session_state (always initialised above), so no index here
+        options=symbols,
+        index=None,
         format_func=lambda s: format_symbol(s, market),
-        placeholder="상세를 볼 종목을 선택하세요 (표의 행을 선택해도 됩니다)",
+        placeholder="상세를 볼 종목을 선택하세요 (표의 행을 눌러도 팝업으로 열립니다)",
         key=pick_key,
+        on_change=_on_pick,
+        label_visibility="collapsed",
     )
-    if picked is None:
-        return
-    _render_symbol_detail(next(i for i in items if i["symbol"] == picked), market, format_symbol)
+
+    to_open = st.session_state.pop(open_key, None)
+    item = next((i for i in items if i["symbol"] == to_open), None)
+    if item is not None:
+        _symbol_detail_dialog(item, market, format_symbol)
