@@ -134,5 +134,39 @@ def test_screening_report_component_renders(tmp_path: Path) -> None:
     assert any("종목별 스크리닝 결과 (1종목 · 신호 1종목)" in h.value for h in at.subheader)
     table = at.dataframe[0].value
     assert list(table.columns)[:3] == ["종목", "기준일", "현재가"]
-    assert table.iloc[0]["후지모토 1:2:6 분할매매"] == "❌ RSI(14) 과매도 반등"
+    assert table.iloc[0]["후지모토 1:2:6 분할매매"] == "❌ 0/1 · RSI(14) 과매도 반등"
     assert table.iloc[0]["월봉 10이평 추세추종 (GTAA)"] == "✅ 신호 (5주)"
+    # No per-symbol expanders and no detail until a symbol is picked
+    assert len(at.expander) == 0
+    assert len(at.dataframe) == 1
+
+    at.selectbox(key="t_report_pick").set_value("AAPL").run()
+    assert not at.exception
+    assert len(at.dataframe) == 2  # summary table + condition table of the picked symbol
+    cond = at.dataframe[1].value
+    assert list(cond.columns) == ["판정", "조건", "실제값", "기준", "기준까지", "설명"]
+    assert cond.iloc[0]["기준까지"] == "-40.7%"  # 54.0 must fall to 32.0
+
+
+def test_screening_report_sorting_and_gap_helpers() -> None:
+    from ui.components.screening_report import _symbol_sort_key, condition_gap, table_cell
+
+    def _algo(verdict, passed_flags):
+        return {
+            "verdict": verdict,
+            "conditions": [{"name": f"c{i}", "value": 1, "threshold": 2, "op": ">", "passed": p} for i, p in enumerate(passed_flags)],
+            "notes": [],
+        }
+
+    no_data = {"symbol": "ND", "bars": 0, "algos": [{"verdict": "NO_DATA", "conditions": [], "notes": []}]}
+    far = {"symbol": "FAR", "bars": 50, "algos": [_algo("NO_SIGNAL", [False, False, True])]}
+    near = {"symbol": "NEAR", "bars": 50, "algos": [_algo("NO_SIGNAL", [True, True, False])]}
+    sig = {"symbol": "SIG", "bars": 50, "algos": [_algo("SIGNAL", [True])]}
+    ordered = [i["symbol"] for i in sorted([no_data, far, near, sig], key=_symbol_sort_key)]
+    assert ordered == ["SIG", "NEAR", "FAR", "ND"]
+
+    assert table_cell(near["algos"][0]) == "❌ 2/3 · c2"
+    assert table_cell(far["algos"][0]) == "❌ 1/3 · c0 외 1건"
+    assert condition_gap({"value": "70,000", "threshold": 77000, "op": ">=", "passed": False}) == "+10.0%"
+    assert condition_gap({"value": 5, "threshold": 3, "op": ">", "passed": True}) == ""
+    assert condition_gap({"value": "상승", "threshold": "하락", "op": "==", "passed": False}) == ""

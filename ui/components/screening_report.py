@@ -4,12 +4,11 @@ for each screened symbol, including symbols that produced no recommendation.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List
+import re
+from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
-
-_VERDICT_ICON = {"SIGNAL": "✅", "PENDING": "⏳", "NO_SIGNAL": "❌", "NO_DATA": "⚠️", "ERROR": "⚠️"}
 
 # Progress notes that describe *what* was evaluated rather than *why* it failed
 _CONTEXT_NOTE_MARKERS = ("진입 조건 평가", "패턴 검출:")
@@ -52,6 +51,120 @@ def _symbol_has_signal(item: Dict[str, Any]) -> bool:
     return any(r.get("verdict") == "SIGNAL" for r in item.get("algos", []))
 
 
+def pass_ratio(row: Dict[str, Any]) -> Optional[float]:
+    """Share of evaluated conditions that passed (None when nothing was evaluated)."""
+    conds = row.get("conditions", []) or []
+    if not conds:
+        return None
+    return sum(1 for c in conds if c.get("passed")) / len(conds)
+
+
+def table_cell(row: Dict[str, Any]) -> str:
+    """Summary-table verdict: like short_reason, plus 'passed/total' for evaluated-but-unmet conditions."""
+    conds = row.get("conditions", []) or []
+    if row.get("verdict", "NO_SIGNAL") == "NO_SIGNAL" and conds:
+        failed = [c for c in conds if not c.get("passed")]
+        if failed:
+            more = f" 외 {len(failed) - 1}건" if len(failed) > 1 else ""
+            return f"❌ {len(conds) - len(failed)}/{len(conds)} · {failed[0].get('name')}{more}"
+    return short_reason(row)
+
+
+def _symbol_sort_key(item: Dict[str, Any]) -> tuple:
+    """Signals first, then symbols closest to triggering (highest pass ratio), then no-data last."""
+    algos = item.get("algos", [])
+    ratios = [r for r in (pass_ratio(a) for a in algos) if r is not None]
+    has_data = int(item.get("bars", 0) or 0) > 0
+    return (not _symbol_has_signal(item), not has_data, -(max(ratios) if ratios else -1.0))
+
+
+_NUM_RE = re.compile(r"-?\d[\d,]*\.?\d*")
+
+
+def _last_number(v: Any) -> Optional[float]:
+    """Numeric value of a condition field ('55.0→54.0' -> 54.0, '70,000' -> 70000.0); None if not numeric."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    found = _NUM_RE.findall(str(v or ""))
+    if not found:
+        return None
+    try:
+        return float(found[-1].replace(",", ""))
+    except ValueError:
+        return None
+
+
+def condition_gap(cond: Dict[str, Any]) -> str:
+    """For an unmet numeric inequality, the % change in value still needed to reach the threshold."""
+    if cond.get("passed") or str(cond.get("op", "")).strip() not in ("<", "<=", ">", ">="):
+        return ""
+    val = _last_number(cond.get("value"))
+    thr = _last_number(cond.get("threshold"))
+    if val is None or thr is None or val == 0:
+        return ""
+    return f"{(thr - val) / abs(val) * 100:+.1f}%"
+
+
+def _render_symbol_detail(item: Dict[str, Any], market: str, format_symbol: Callable[[str, str], str]) -> None:
+    display = format_symbol(item["symbol"], market)
+    live = " (실시간)" if item.get("live") else ""
+    with st.container(border=True):
+        st.markdown(
+            _md(
+                f"**🔎 {display}** · {_fmt_price(item.get('last_close'), market)} · "
+                f"기준일 {item.get('last_date') or '-'}{live} · {item.get('bars', 0)}봉"
+            )
+        )
+        rows: List[Dict[str, Any]] = []
+        for algo_row in item.get("algos", []):
+            name = algo_row.get("algo_name", algo_row.get("algo_id", ""))
+            phase = " · 실시간 시세 반영" if algo_row.get("phase") == "live" else ""
+            st.markdown(f"**{_md(name)}** — {_md(table_cell(algo_row))}{phase}")
+            holding = algo_row.get("holding")
+            if holding:
+                state = holding.get("algo_state") or {}
+                stage_txt = (
+                    f" · 매수 {state.get('entry_stage')}/3단계 · 청산 {state.get('exit_stage', 0)}차"
+                    if "entry_stage" in state
+                    else ""
+                )
+                st.caption(f"보유 중: {holding.get('qty', 0)}주{stage_txt}")
+            sig = algo_row.get("signal")
+            if sig:
+                st.caption(_md(f"추천: {_fmt_price(sig.get('price'), market)} × {sig.get('qty')}주 — {sig.get('reason', '')}"))
+            conds = algo_row.get("conditions", []) or []
+            if conds:
+                cond_df = pd.DataFrame(
+                    [
+                        {
+                            "판정": "✅" if c.get("passed") else "❌",
+                            "조건": str(c.get("name", "")),
+                            "실제값": str(c.get("value", "")),
+                            "기준": f"{c.get('op', '')} {c.get('threshold', '')}".strip(),
+                            "기준까지": condition_gap(c),
+                            "설명": str(c.get("desc", "")),
+                        }
+                        for c in conds
+                    ]
+                )
+                st.dataframe(
+                    cond_df,
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "판정": st.column_config.TextColumn(width="small"),
+                        "기준까지": st.column_config.TextColumn(
+                            help="미충족 조건이 기준값에 도달하려면 실제값이 몇 % 변해야 하는지 (+ 상승 필요 / - 하락 필요)"
+                        ),
+                    },
+                )
+            notes = algo_row.get("notes", []) or []
+            if notes:
+                st.caption(_md(" · ".join(notes)))
+
+
 def render_screening_report(
     report: List[Dict[str, Any]],
     market: str,
@@ -64,8 +177,8 @@ def render_screening_report(
     n_signal = sum(1 for item in report if _symbol_has_signal(item))
     st.subheader(f"📋 종목별 스크리닝 결과 ({len(report)}종목 · 신호 {n_signal}종목)")
     st.caption(
-        "추천 여부와 관계없이 모든 대상 종목의 알고리즘별 판정과 미충족 사유를 보여줍니다. "
-        "아래 종목을 펼치면 각 조건의 실제 값과 기준값을 확인할 수 있습니다."
+        "추천 여부와 관계없이 모든 대상 종목의 알고리즘별 판정을 보여줍니다 (신호 → 조건 충족률 높은 순). "
+        "표에서 행을 선택하거나 아래에서 종목을 고르면 조건별 실제값·기준값·기준까지 남은 차이를 확인할 수 있습니다."
     )
 
     view = st.radio(
@@ -84,6 +197,7 @@ def render_screening_report(
     if not items:
         st.caption("해당하는 종목이 없습니다.")
         return
+    items = sorted(items, key=_symbol_sort_key)
 
     rows: List[Dict[str, Any]] = []
     for item in items:
@@ -93,37 +207,37 @@ def render_screening_report(
             "현재가": _fmt_price(item.get("last_close"), market),
         }
         for algo_row in item.get("algos", []):
-            row[algo_row.get("algo_name", algo_row.get("algo_id", ""))] = short_reason(algo_row)
+            row[algo_row.get("algo_name", algo_row.get("algo_id", ""))] = table_cell(algo_row)
         rows.append(row)
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
-    for item in items:
-        display = format_symbol(item["symbol"], market)
-        icons = "".join(_VERDICT_ICON.get(r.get("verdict", ""), "❌") for r in item.get("algos", []))
-        label = f"{icons} {display} · {_fmt_price(item.get('last_close'), market)} · {item.get('bars', 0)}봉"
-        with st.expander(_md(label), expanded=False):
-            for algo_row in item.get("algos", []):
-                phase = " · 실시간 시세 반영" if algo_row.get("phase") == "live" else ""
-                st.markdown(f"**{_md(algo_row.get('algo_name', ''))}** — {_md(short_reason(algo_row))}{phase}")
-                holding = algo_row.get("holding")
-                if holding:
-                    state = holding.get("algo_state") or {}
-                    stage_txt = (
-                        f" · 매수 {state.get('entry_stage')}/3단계 · 청산 {state.get('exit_stage', 0)}차"
-                        if "entry_stage" in state
-                        else ""
-                    )
-                    st.caption(f"보유 중: {holding.get('qty', 0)}주{stage_txt}")
-                sig = algo_row.get("signal")
-                if sig:
-                    st.caption(_md(f"추천: {_fmt_price(sig.get('price'), market)} × {sig.get('qty')}주 — {sig.get('reason', '')}"))
-                conds = algo_row.get("conditions", [])
-                if conds:
-                    lines = [
-                        f"- {'✅' if c.get('passed') else '❌'} {c.get('name')}: "
-                        f"`{c.get('value')}` {c.get('op')} `{c.get('threshold')}` — {c.get('desc', '')}"
-                        for c in conds
-                    ]
-                    st.markdown(_md("\n".join(lines)))
-                for note in algo_row.get("notes", []):
-                    st.caption(_md(f"• {note}"))
+    event = st.dataframe(
+        pd.DataFrame(rows),
+        hide_index=True,
+        width="stretch",
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"{key_prefix}_report_table",
+    )
+
+    symbols = [i["symbol"] for i in items]
+    pick_key = f"{key_prefix}_report_pick"
+    last_sel_key = f"{key_prefix}_report_last_table_sel"
+    sel_rows = list(getattr(getattr(event, "selection", None), "rows", []) or [])
+    table_sym = symbols[sel_rows[0]] if sel_rows and 0 <= sel_rows[0] < len(symbols) else None
+    # A new table selection drives the dropdown; otherwise the dropdown (mobile-friendly) keeps its own choice
+    if table_sym is not None and table_sym != st.session_state.get(last_sel_key):
+        st.session_state[pick_key] = table_sym
+    st.session_state[last_sel_key] = table_sym
+    if st.session_state.get(pick_key) not in symbols:
+        st.session_state[pick_key] = None
+
+    picked = st.selectbox(
+        "종목 상세",
+        options=symbols,  # value comes from session_state (always initialised above), so no index here
+        format_func=lambda s: format_symbol(s, market),
+        placeholder="상세를 볼 종목을 선택하세요 (표의 행을 선택해도 됩니다)",
+        key=pick_key,
+    )
+    if picked is None:
+        return
+    _render_symbol_detail(next(i for i in items if i["symbol"] == picked), market, format_symbol)
