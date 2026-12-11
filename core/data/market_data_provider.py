@@ -30,9 +30,53 @@ def _default_fdr_reader(symbol: str, start: str, end: str) -> pd.DataFrame:
     return fdr.DataReader(symbol, start, end)
 
 
+_FDR_KRX_CACHE_URL = (
+    "https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/refs/heads/master/data/listing/krx/{day}.csv"
+)
+_KRX_MARKET_IDS: Dict[str, Optional[str]] = {"KRX": None, "KOSPI": "STK", "KOSDAQ": "KSQ", "KONEX": "KNX"}
+
+
+def _fdr_krx_cache_listing(market: str, today: Optional[date] = None, max_back_days: int = 10) -> pd.DataFrame:
+    """
+    Read the most recent available KRX listing CSV from FinanceDataReader's GitHub cache.
+
+    `fdr.StockListing("KRX")` only requests the CSV for KRX's current business date; that file
+    is published some time after the session, so the call 404s until then. Walk back day by day.
+    """
+    mkt = market.upper()
+    if mkt not in _KRX_MARKET_IDS:
+        raise ValueError(f"Unsupported KRX market: {market}")
+    mkt_id = _KRX_MARKET_IDS[mkt]
+    start = today or market_now("KR").date()
+    last_exc: Optional[Exception] = None
+    for offset in range(max_back_days + 1):
+        day = start - timedelta(days=offset)
+        if day.weekday() >= 5:
+            continue
+        try:
+            df = pd.read_csv(
+                _FDR_KRX_CACHE_URL.format(day=day.strftime("%Y-%m-%d")),
+                dtype={"Code": str, "MarketId": str},
+            )
+        except Exception as exc:
+            last_exc = exc
+            continue
+        if mkt_id is not None and "MarketId" in df.columns:
+            df = df[df["MarketId"] == mkt_id].reset_index(drop=True)
+        logger.info("Loaded %s listing from FDR cache snapshot %s", mkt, day)
+        return df
+    raise RuntimeError(f"No FDR KRX listing snapshot in the last {max_back_days} days") from last_exc
+
+
 def _default_fdr_listing(market: str) -> pd.DataFrame:
     import FinanceDataReader as fdr
-    return fdr.StockListing(market)
+    try:
+        return fdr.StockListing(market)
+    except Exception as exc:
+        if market.upper() not in _KRX_MARKET_IDS:
+            raise
+        logger.info("fdr.StockListing(%s) failed (%s); falling back to previous FDR cache snapshot", market, exc)
+        return _fdr_krx_cache_listing(market)
 
 
 _COMMON_US_NAMES: Dict[str, str] = {
@@ -115,10 +159,11 @@ class HybridMarketDataProvider:
                     records.append({"symbol": code, "name": name, "market_group": mkt})
             if records:
                 self.cache.save_listing(records, "KRX")
-            return records
+                return records
         except Exception as exc:
             logger.warning("Failed to fetch KRX listing via FinanceDataReader: %s", exc)
-            return []
+        # Fall back to an expired local listing rather than losing all symbol names
+        return self.cache.load_listing("KRX", max_age_seconds=float("inf")) or []
 
     def get_krx_etf_listing(self) -> List[Dict[str, Any]]:
         """Return cached KRX ETF listing (0 KIS API calls)."""
@@ -135,10 +180,10 @@ class HybridMarketDataProvider:
                     records.append({"symbol": code, "name": name, "market_group": "ETF"})
             if records:
                 self.cache.save_listing(records, "KRX_ETF")
-            return records
+                return records
         except Exception as exc:
             logger.warning("Failed to fetch KRX ETF listing via FinanceDataReader: %s", exc)
-            return []
+        return self.cache.load_listing("KRX_ETF", max_age_seconds=float("inf")) or []
 
     @staticmethod
     def _normalize_symbol(symbol: str, market: str) -> str:
