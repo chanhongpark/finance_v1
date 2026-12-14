@@ -270,3 +270,60 @@ def test_screening_detail_charts_load_only_on_demand() -> None:
     assert not at.exception
     assert at.session_state["_loaded_syms"] == [("US", "AAPL")]
     assert any("RSI(14)" in c.value and "MACD Hist" in c.value and "월봉SMA10" in c.value for c in at.caption)
+
+
+def test_screening_progress_callback_and_throttling(tmp_path: Path) -> None:
+    import importlib
+
+    rec_mod = importlib.import_module("ui.pages.2_recommendations")
+
+    ctx, sheet = _setup(tmp_path, "prog")
+    flat = _df([10000.0] * 40)
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path / "c_prog"),
+        kis_client=None,
+        fdr_reader=lambda *a: flat,
+        fundamental_provider=_StubFund(),
+    )
+
+    events: list[tuple[float, str]] = []
+    run_kr_screening(
+        ctx, sheet, provider, ["005930", "000660", "035420"],
+        include_live_quotes_for_candidates=False,
+        progress_callback=lambda r, m: events.append((r, m)),
+    )
+    assert events
+    assert events[0][0] == 0.0 and "1/3 단계" in events[0][1]
+    assert any("2/3 단계" in m for _, m in events)
+    assert any("3/3 단계" in m for _, m in events)
+    assert events[-1] == (1.0, "스크리닝 완료")
+    ratios = [r for r, _ in events]
+    assert ratios == sorted(ratios)
+
+    # Verify throttling suppresses rapid intermediate updates within the same stage
+    fake_now = [10.0]
+    rendered: list[tuple[float, str]] = []
+
+    class _FakeBar:
+        def progress(self, val: float, text: str = ""):
+            rendered.append((val, text))
+
+    throttled = rec_mod._make_throttled_progress(_FakeBar(), min_interval_sec=0.2, clock=lambda: fake_now[0])
+    throttled(0.0, "1/3 단계 · 시작")
+    fake_now[0] = 10.05
+    throttled(0.10, "1/3 단계 · 무시됨")
+    fake_now[0] = 10.10
+    throttled(0.20, "1/3 단계 · 무시됨")
+    fake_now[0] = 10.25
+    throttled(0.30, "1/3 단계 · 0.2초 경과")
+    fake_now[0] = 10.26
+    throttled(0.55, "2/3 단계 · 단계 전환 즉시 반영")
+    fake_now[0] = 10.27
+    throttled(1.0, "스크리닝 완료")
+
+    assert [t for _, t in rendered] == [
+        "1/3 단계 · 시작",
+        "1/3 단계 · 0.2초 경과",
+        "2/3 단계 · 단계 전환 즉시 반영",
+        "스크리닝 완료",
+    ]

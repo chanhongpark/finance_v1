@@ -1,6 +1,9 @@
 """Page 2: Today's Buy/Sell Recommendations (KR 3 algos + US Infinite Buying preview) (R3.1, R4.3, R13, R15)."""
 from __future__ import annotations
 
+import time
+from typing import Callable
+
 import streamlit as st
 
 from core.algorithms import Market, USInfiniteBuyingAlgorithm, default_registry
@@ -33,6 +36,30 @@ def _parse_symbols(raw: str, *, upper: bool = False) -> list[str]:
             seen.add(sym)
             symbols.append(sym)
     return symbols
+
+
+def _make_throttled_progress(
+    progress_bar,
+    min_interval_sec: float = 0.2,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[float, str], None]:
+    """Throttle st.progress updates so high-count screening adds negligible UI overhead."""
+    state = {"last_ts": 0.0, "last_stage": ""}
+
+    def _cb(ratio: float, text: str) -> None:
+        now = clock()
+        stage = text[:3]
+        if (
+            ratio <= 0.0
+            or ratio >= 1.0
+            or stage != state["last_stage"]
+            or (now - state["last_ts"]) >= min_interval_sec
+        ):
+            progress_bar.progress(max(0.0, min(1.0, float(ratio))), text=text)
+            state["last_ts"] = now
+            state["last_stage"] = stage
+
+    return _cb
 
 
 def _visible_result(result):
@@ -87,14 +114,21 @@ def _render_kr_screening_tab(services: AppServices) -> None:
             normalized_kr = ",".join(symbols)
             if normalized_kr != saved_kr_syms:
                 services.sheet.save_setting("kr_watchlist", normalized_kr)
-            with st.spinner(f"{len(symbols)}개 종목 1단계(FDR 캐시) → 2단계(KIS 실시간) 평가 중..."):
+            progress_slot = st.empty()
+            progress_bar = progress_slot.progress(
+                0.0, text=f"1/3 단계 · 주가 데이터 로드 준비 중 (0/{len(symbols)}종목)"
+            )
+            try:
                 result = run_kr_screening(
                     ctx=services.ctx,
                     sheet_manager=services.sheet,
                     data_provider=services.data_provider,
                     universe_symbols=symbols,
                     include_live_quotes_for_candidates=True,
+                    progress_callback=_make_throttled_progress(progress_bar),
                 )
+            finally:
+                progress_slot.empty()
             st.session_state["kr_screening_result"] = result
 
     result = _visible_result(st.session_state.get("kr_screening_result"))
@@ -182,14 +216,21 @@ def _render_us_screening_tab(services: AppServices) -> None:
             normalized_us_watch = ",".join(us_watch_syms)
             if normalized_us_watch != saved_us_watchlist:
                 services.sheet.save_setting("us_watchlist", normalized_us_watch)
-            with st.spinner(f"{len(us_watch_syms)}개 미국 종목 1단계(FDR 캐시) → 2단계(KIS 실시간) 평가 중..."):
+            progress_slot = st.empty()
+            progress_bar = progress_slot.progress(
+                0.0, text=f"1/3 단계 · 주가 데이터 로드 준비 중 (0/{len(us_watch_syms)}종목)"
+            )
+            try:
                 us_result = run_us_screening(
                     ctx=services.ctx,
                     sheet_manager=services.sheet,
                     data_provider=services.data_provider,
                     universe_symbols=us_watch_syms,
                     include_live_quotes_for_candidates=True,
+                    progress_callback=_make_throttled_progress(progress_bar),
                 )
+            finally:
+                progress_slot.empty()
             st.session_state["us_screening_result"] = us_result
 
     us_result = _visible_result(st.session_state.get("us_screening_result"))

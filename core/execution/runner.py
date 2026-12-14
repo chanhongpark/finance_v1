@@ -7,7 +7,7 @@ Runners for:
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from core.algorithms import Market, Signal, USInfiniteBuyingAlgorithm, default_registry
 from core.context import UserContext
@@ -31,6 +31,7 @@ def _run_market_screening(
     universe_symbols: Sequence[str],
     include_live_quotes_for_candidates: bool = True,
     exclude_algo_ids: Sequence[str] = (),
+    progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, List[Signal]]:
     """
     Two-stage market screening (R13, R14, R15 + API minimization):
@@ -39,6 +40,10 @@ def _run_market_screening(
     - Stage 2: Only for candidate symbols & OPEN lots in `market`, fetch KIS live quote and
       re-evaluate for final buy/sell signals.
     """
+    def _emit(ratio: float, message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(max(0.0, min(1.0, float(ratio))), message)
+
     mkt_str = market.value
     excluded = set(exclude_algo_ids)
     norm_universe = [
@@ -68,7 +73,17 @@ def _run_market_screening(
     all_symbols = list(dict.fromkeys(norm_universe + lot_symbols))
 
     # Stage 1: Batch historical OHLCV (0 KIS API calls)
-    ohlcv_map = data_provider.get_batch_daily_ohlcv(all_symbols, market=mkt_str)
+    total_ohlcv = len(all_symbols)
+    _emit(0.0, f"1/3 단계 · 주가 데이터 로드 중 (0/{total_ohlcv}종목)")
+    ohlcv_map = data_provider.get_batch_daily_ohlcv(
+        all_symbols,
+        market=mkt_str,
+        progress_callback=(
+            (lambda done, total: _emit(0.55 * (done / max(1, total)), f"1/3 단계 · 주가 데이터 로드 중 ({done}/{total}종목)"))
+            if progress_callback is not None
+            else None
+        ),
+    )
 
     stage1_candidate_symbols: List[str] = []
     stage1_buy_signals: List[Signal] = []
@@ -149,16 +164,21 @@ def _run_market_screening(
         }
         return sig
 
-    for sym in norm_universe:
+    total_universe = len(norm_universe)
+    _emit(0.55, f"2/3 단계 · 알고리즘 1차 평가 중 (0/{total_universe}종목)")
+    for idx, sym in enumerate(norm_universe, 1):
         df = ohlcv_map.get(sym)
-        if df is None or df.empty:
-            continue
-        for algo in algos:
-            sig = _evaluate(sym, df, algo, "daily")
-            if sig is not None:
-                stage1_buy_signals.append(sig)
-                if sym not in stage1_candidate_symbols:
-                    stage1_candidate_symbols.append(sym)
+        if df is not None and not df.empty:
+            for algo in algos:
+                sig = _evaluate(sym, df, algo, "daily")
+                if sig is not None:
+                    stage1_buy_signals.append(sig)
+                    if sym not in stage1_candidate_symbols:
+                        stage1_candidate_symbols.append(sym)
+        _emit(
+            0.55 + 0.30 * (idx / max(1, total_universe)),
+            f"2/3 단계 · 알고리즘 1차 평가 중 ({idx}/{total_universe}종목 · 후보 {len(stage1_candidate_symbols)}종목)",
+        )
 
     # Stage 2: Refresh live quotes via KIS ONLY for final candidates & open lots
     buy_signals: List[Signal] = []
@@ -167,16 +187,23 @@ def _run_market_screening(
 
     if include_live_quotes_for_candidates and data_provider.kis_client is not None:
         live_targets = list(dict.fromkeys(stage1_candidate_symbols + lot_symbols))
-        for sym in live_targets:
+        total_live = len(live_targets)
+        if total_live > 0:
+            _emit(0.85, f"3/3 단계 · KIS 실시간 시세 반영 중 (0/{total_live}종목)")
+        for idx, sym in enumerate(live_targets, 1):
             base_df = ohlcv_map.get(sym)
-            if base_df is None:
-                continue
-            quote = data_provider.get_live_quote(sym, market=mkt_str)
-            if quote:
-                ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
-                live_stitched.add(sym)
+            if base_df is not None:
+                quote = data_provider.get_live_quote(sym, market=mkt_str)
+                if quote:
+                    ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                    live_stitched.add(sym)
+            _emit(
+                0.85 + 0.12 * (idx / max(1, total_live)),
+                f"3/3 단계 · KIS 실시간 시세 반영 중 ({idx}/{total_live}종목)",
+            )
 
         # Re-evaluate buy candidates with stitched live candle
+        _emit(0.98, f"3/3 단계 · 후보 {len(stage1_candidate_symbols)}종목 최종 평가 및 보유 청산 점검 중...")
         for sym in stage1_candidate_symbols:
             df = ohlcv_map.get(sym)
             if df is None or df.empty:
@@ -186,6 +213,7 @@ def _run_market_screening(
                 if sig is not None:
                     buy_signals.append(sig)
     else:
+        _emit(0.95, "3/3 단계 · 보유 종목 청산 점검 및 결과 집계 중...")
         buy_signals = stage1_buy_signals
 
     # Evaluate exits for all OPEN lots using latest registered version of lot.algo_id (R14)
@@ -250,6 +278,7 @@ def _run_market_screening(
             f"3증(증수·증익·증배) 데이터를 사용할 수 없어 후지모토 1:2:6 매수 신호를 보류했습니다 ({status}). "
             "Streamlit Secrets 최상단(어떤 [섹션] 헤더보다 위)에 DART_API_KEY를 넣고 브라우저를 새로고침하세요."
         ]
+    _emit(1.0, "스크리닝 완료")
     return result
 
 
@@ -301,6 +330,7 @@ def run_kr_screening(
     data_provider: HybridMarketDataProvider,
     universe_symbols: Sequence[str],
     include_live_quotes_for_candidates: bool = True,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, List[Signal]]:
     """Two-stage KR screening (월간추세 · 컵앤핸들 · 후지모토 1:2:6)."""
     return _run_market_screening(
@@ -310,6 +340,7 @@ def run_kr_screening(
         data_provider=data_provider,
         universe_symbols=universe_symbols,
         include_live_quotes_for_candidates=include_live_quotes_for_candidates,
+        progress_callback=progress_callback,
     )
 
 
@@ -319,6 +350,7 @@ def run_us_screening(
     data_provider: HybridMarketDataProvider,
     universe_symbols: Sequence[str],
     include_live_quotes_for_candidates: bool = True,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, List[Signal]]:
     """Two-stage US screening (월간추세 · 컵앤핸들 · 후지모토 1:2:6, excluding infinite buying)."""
     return _run_market_screening(
@@ -329,6 +361,7 @@ def run_us_screening(
         universe_symbols=universe_symbols,
         include_live_quotes_for_candidates=include_live_quotes_for_candidates,
         exclude_algo_ids=("us_infinite_buying",),
+        progress_callback=progress_callback,
     )
 
 

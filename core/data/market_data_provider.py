@@ -472,6 +472,7 @@ class HybridMarketDataProvider:
         market: str = "KR",
         lookback_days: int = 420,
         as_of: Optional[date] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Dict[str, pd.DataFrame]:
         """
         Stage 1 high-speed parallel OHLCV loader using FinanceDataReader + incremental cache.
@@ -482,7 +483,9 @@ class HybridMarketDataProvider:
         if not unique_symbols:
             return results
 
-        workers = min(self.max_workers, len(unique_symbols))
+        total = len(unique_symbols)
+        completed = 0
+        workers = min(self.max_workers, total)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             future_map = {
                 pool.submit(
@@ -503,6 +506,9 @@ class HybridMarketDataProvider:
                         results[sym] = df
                 except Exception as exc:
                     logger.warning("Batch OHLCV failed for %s: %s", sym, exc)
+                completed += 1
+                if progress_callback is not None:
+                    progress_callback(completed, total)
         return results
 
     def get_live_quote(self, symbol: str, market: str = "KR") -> Optional[Dict[str, Any]]:
