@@ -231,6 +231,7 @@ def test_recommendations_page_checkbox_persists_per_user_and_blocks_empty_select
         cache=SharedMarketCache(shared_dir=tmp_path / "c_ui"),
         kis_client=None,
         fdr_reader=lambda *a: _df([10000.0] * 40),
+        fdr_listing_fn=lambda *a: pd.DataFrame(),
     )
     services_a = AppServices(ctx=ctx_a, sheet=sheet_a, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
     services_b = AppServices(ctx=ctx_b, sheet=sheet_b, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
@@ -301,6 +302,7 @@ def test_checkbox_autosave_sheet_error_does_not_crash_tab(tmp_path: Path, monkey
         cache=SharedMarketCache(shared_dir=tmp_path / "c_err"),
         kis_client=None,
         fdr_reader=lambda *a: _df([10000.0] * 40),
+        fdr_listing_fn=lambda *a: pd.DataFrame(),
     )
     services = AppServices(ctx=ctx, sheet=sheet, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
 
@@ -364,6 +366,7 @@ def test_toggle_then_run_saves_once_and_watchlist_error_does_not_crash(tmp_path:
         cache=SharedMarketCache(shared_dir=tmp_path / "c_once"),
         kis_client=None,
         fdr_reader=lambda *a: _df([10000.0] * 40),
+        fdr_listing_fn=lambda *a: pd.DataFrame(),
     )
     services = AppServices(ctx=ctx, sheet=sheet, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
 
