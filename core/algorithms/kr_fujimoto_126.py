@@ -3,7 +3,7 @@ KR Fujimoto Shigeru 1:2:6 Split-Entry & Split-Exit Algorithm (R4.4, R15).
 
 Entry stages (1 : 2 : 6 = total 9 units):
 - Fundamental gate (all stages, KR default on): 3증 = 매출 증가 · 영업이익 증가(흑자) · 현금 DPS 증가
-  from DART annual reports. Missing/unverifiable fundamentals block the entry (fail-closed).
+  from Naver Finance annual financials. Missing/unverifiable fundamentals block the entry (fail-closed).
 - Stage 1 (1/9): RSI(14) oversold rebound (prev <= 30 and curr > 30, or curr <= 32 turning up)
 - Stage 2 (2/9): MACD bullish momentum (macd_hist > 0 and macd_hist >= prev_macd_hist)
   + close >= SMA(stage2_ma_period, default 20) (이평선 회복 확인)
@@ -382,7 +382,7 @@ class USFujimoto126Algorithm(KRFujimoto126Algorithm):
     _budget_param_key = "total_budget_usd"
     _price_decimals = 2
     _currency_symbol = "$"
-    # US: no DART source, so the 3증 gate defaults off (can be enabled with an injected fundamentals provider)
+    # US: no fundamentals source, so the 3증 gate defaults off (can be enabled with an injected fundamentals provider)
     params_schema = [
         ParamSpec("total_budget_usd", "종목당 총 9유닛 예산(USD)", "float", 1_800.0, "1:2:6 전체(9유닛) 합산 예산 ($)", 90.0, 100_000.0, 90.0),
         *_common_entry_params(require_three_up_default=False),

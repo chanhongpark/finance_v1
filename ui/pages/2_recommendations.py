@@ -284,12 +284,12 @@ def _render_kr_screening_tab(services: AppServices) -> None:
             and set(result["selected_algo_ids"]) != set(selected_kr_algos)
         ):
             st.info("ℹ️ 선택한 알고리즘이 변경되었습니다. 변경된 조합으로 결과를 보려면 국내 추천 스크리닝을 다시 실행하세요.")
-        dart_note = result.get("fundamental_unavailable_note")
-        dart_now_connected = getattr(services.data_provider, "fundamental_provider", None) is not None
+        fund_note = result.get("fundamental_unavailable_note")
+        fund_now_connected = getattr(services.data_provider, "fundamental_provider", None) is not None
         for note in result.get("notes", []):
-            if dart_note and note == dart_note and dart_now_connected:
-                # Stored result predates the DART connection -> only this note is stale, ask for a fresh run
-                st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
+            if fund_note and note == fund_note and fund_now_connected:
+                # Stored result predates the fundamentals connection -> only this note is stale, ask for a fresh run
+                st.info("ℹ️ 재무 데이터(네이버 금융)가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
             else:
                 st.warning(f"⚠️ {note}")
         st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")

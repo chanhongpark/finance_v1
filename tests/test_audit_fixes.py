@@ -1,9 +1,7 @@
 """Regression tests for audit fixes B-1, B-2, H-1 ~ H-7."""
 from __future__ import annotations
 
-import io
 import json
-import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List
@@ -14,7 +12,7 @@ import requests
 
 from core.algorithms import Market, PriceType, Signal, SignalAction, default_registry
 from core.context import ExecutionMode, UserContext, UserCredentials, UserSettings
-from core.data.fundamentals import DartFundamentalProvider, FundamentalSnapshot, evaluate_three_up
+from core.data.fundamentals import FundamentalSnapshot, evaluate_three_up
 from core.execution.fees import estimate_fee_and_tax, kr_sell_tax_rate
 from core.execution.order_service import UNCONFIRMED_PREFIX, OrderService
 from core.execution.runner import release_kill_switch, run_daily_reconciliation
@@ -89,160 +87,13 @@ def test_fujimoto_stage1_blocked_by_failed_three_up_and_lazy_fetch_only_on_techn
         return THREE_UP_OK
 
     assert algo.evaluate_entry("005930", flat, extra={"fundamentals_fn": fetch_ok}) is None
-    assert calls == []  # no technical signal -> no DART lookup
+    assert calls == []  # no technical signal -> no fundamentals lookup
 
     assert algo.evaluate_entry("005930", rebound, extra={"fundamentals_fn": fetch_ok}) is not None
     assert calls == ["x"]
 
     bad = FundamentalSnapshot(**{**THREE_UP_OK.to_dict(), "revenue": 100.0})
     assert algo.evaluate_entry("005930", rebound, extra={"fundamentals": bad}) is None
-
-
-def _dart_fake_http(accounts: Dict[str, Any], dividends: Dict[str, Any]):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr(
-            "CORPCODE.xml",
-            "<result><list><corp_code>00126380</corp_code><corp_name>삼성전자</corp_name>"
-            "<stock_code>005930</stock_code></list></result>".encode("utf-8"),
-        )
-    zip_bytes = buf.getvalue()
-    calls: List[tuple] = []
-
-    class Resp:
-        def __init__(self, payload=None, content=b""):
-            self._payload = payload
-            self.content = content
-
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return self._payload
-
-    def http_get(url: str, params: Dict[str, Any]):
-        calls.append((url.rsplit("/", 1)[-1], dict(params)))
-        if url.endswith("corpCode.xml"):
-            return Resp(content=zip_bytes)
-        year = params.get("bsns_year")
-        if url.endswith("fnlttSinglAcnt.json"):
-            return Resp(accounts.get(year, {"status": "013", "message": "no data"}))
-        return Resp(dividends.get(year, {"status": "013", "message": "no data"}))
-
-    return http_get, calls
-
-
-def test_dart_provider_parses_annual_report_and_falls_back_to_previous_year(tmp_path: Path) -> None:
-    accounts = {
-        "2024": {
-            "status": "000",
-            "list": [
-                {"fs_div": "CFS", "sj_div": "IS", "account_nm": "매출액", "thstrm_amount": "300,000", "frmtrm_amount": "280,000"},
-                {"fs_div": "CFS", "sj_div": "IS", "account_nm": "영업이익", "thstrm_amount": "40,000", "frmtrm_amount": "30,000"},
-                {"fs_div": "CFS", "sj_div": "IS", "account_nm": "당기순이익", "thstrm_amount": "30,000", "frmtrm_amount": "25,000"},
-            ],
-        }
-    }
-    dividends = {
-        "2024": {
-            "status": "000",
-            "list": [
-                {"se": "주당 현금배당금(원)", "stock_knd": "보통주", "thstrm": "1,446", "frmtrm": "1,444"},
-                {"se": "주당 현금배당금(원)", "stock_knd": "우선주", "thstrm": "1,447", "frmtrm": "1,445"},
-            ],
-        }
-    }
-    http_get, calls = _dart_fake_http(accounts, dividends)
-    provider = DartFundamentalProvider("KEY", cache_dir=tmp_path / "f", http_get=http_get, min_interval_seconds=0)
-
-    # as_of 2026: FY2025 not filed (013) -> falls back to FY2024
-    snap = provider.get_snapshot("005930", as_of=date(2026, 2, 1))
-    assert snap is not None and snap.fiscal_year == 2024
-    assert (snap.revenue, snap.op_income, snap.dps, snap.prev_dps) == (300000.0, 40000.0, 1446.0, 1444.0)
-    assert evaluate_three_up(snap).passed
-    # No report for a year >= as_of.year is ever requested (look-ahead safety)
-    assert all(int(p.get("bsns_year", 0)) < 2026 for name, p in calls if "bsns_year" in p)
-
-    # Cached on disk: a fresh provider performs no HTTP calls
-    http_get2, calls2 = _dart_fake_http({}, {})
-    provider2 = DartFundamentalProvider("KEY", cache_dir=tmp_path / "f", http_get=http_get2, min_interval_seconds=0)
-    assert provider2.get_snapshot("005930", as_of=date(2026, 2, 1)) == snap
-    assert calls2 == []
-
-
-def test_dart_provider_retries_connect_timeout_redacts_key_and_exposes_reason(tmp_path: Path, caplog) -> None:
-    import logging
-    import requests
-
-    attempts = {"n": 0}
-
-    def failing_http(url: str, params: dict):
-        attempts["n"] += 1
-        raise requests.exceptions.ConnectTimeout(
-            f"HTTPSConnectionPool(host='opendart.fss.or.kr', port=443): url={url}?crtfc_key={params.get('crtfc_key')} timed out"
-        )
-
-    provider = DartFundamentalProvider(
-        "SECRET_DART_KEY_12345",
-        cache_dir=tmp_path / "f_timeout",
-        http_get=failing_http,
-        min_interval_seconds=0,
-        max_retries=1,
-    )
-    with caplog.at_level(logging.WARNING):
-        snap = provider.get_snapshot("071320", as_of=date(2026, 6, 1))
-
-    assert snap is None
-    assert attempts["n"] == 2  # initial + 1 retry
-    assert "연결 시간 초과" in provider.get_last_error("071320")
-    assert "SECRET_DART_KEY_12345" not in caplog.text
-    assert "crtfc_key=***" in caplog.text
-
-
-def test_dart_provider_falls_back_to_fnltt_singl_acnt_all(tmp_path: Path) -> None:
-    import io
-    import zipfile
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("CORPCODE.xml", "<result><list><corp_code>00159698</corp_code><stock_code>071320</stock_code></list></result>")
-    zip_bytes = buf.getvalue()
-
-    class Resp:
-        def __init__(self, data=None, content=b""):
-            self._data = data
-            self.content = content
-
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return self._data
-
-    def http_get(url: str, params: dict):
-        if url.endswith("corpCode.xml"):
-            return Resp(content=zip_bytes)
-        if url.endswith("fnlttSinglAcnt.json"):
-            return Resp({"status": "013", "message": "조회된 데이타가 없습니다."})
-        if url.endswith("fnlttSinglAcntAll.json") and params.get("bsns_year") == "2025":
-            return Resp({
-                "status": "000",
-                "list": [
-                    {"sj_div": "IS", "account_nm": "Ⅰ. 매출액", "thstrm_amount": "3998200", "frmtrm_amount": "3570300"},
-                    {"sj_div": "IS", "account_nm": "영업이익", "thstrm_amount": "529600", "frmtrm_amount": "327900"},
-                ],
-            })
-        if url.endswith("alotMatter.json") and params.get("bsns_year") == "2025":
-            return Resp({
-                "status": "000",
-                "list": [{"se": "주당 현금배당금(원)", "stock_knd": "보통주", "thstrm": "6,157", "frmtrm": "3,879"}],
-            })
-        return Resp({"status": "013", "message": "no data"})
-
-    provider = DartFundamentalProvider("KEY", cache_dir=tmp_path / "f_all", http_get=http_get, min_interval_seconds=0)
-    snap = provider.get_snapshot("071320", as_of=date(2026, 6, 1))
-    assert snap is not None and snap.fiscal_year == 2025
-    assert evaluate_three_up(snap).passed
 
 
 def test_naver_provider_parses_annual_actuals_excludes_consensus_and_caches(tmp_path: Path) -> None:
@@ -387,7 +238,7 @@ def test_naver_order_insight_parses_ratios_yoy_and_supply_streaks(tmp_path: Path
     assert len(calls) == 2
 
 
-def test_kr_screening_without_dart_key_reports_note_and_no_fujimoto_buy(tmp_path: Path) -> None:
+def test_kr_screening_without_fundamentals_provider_reports_note_and_no_fujimoto_buy(tmp_path: Path) -> None:
     from core.data.cache_store import SharedMarketCache
     from core.data.market_data_provider import HybridMarketDataProvider
     from core.execution.runner import run_kr_screening
@@ -883,25 +734,3 @@ def test_dashboard_last_update_caption_is_rendered_inside_fragment() -> None:
     src = Path(__file__).resolve().parent.parent.joinpath("ui", "pages", "1_dashboard.py").read_text(encoding="utf-8")
     # Writing from the fragment into an st.empty() created outside it raises StreamlitInvalidLayoutContextError
     assert "last_updated_slot" not in src
-
-
-# ----------------------------------------------------------------------------------------------
-# DART_API_KEY lookup from Streamlit Secrets
-# ----------------------------------------------------------------------------------------------
-def test_dart_key_lookup_handles_toml_table_pitfall_and_never_borrows_other_users_key() -> None:
-    import tomllib
-
-    from ui.auth import find_dart_api_key
-
-    # Key appended at the bottom of secrets lands inside the last [table] in TOML
-    misplaced = tomllib.loads('SHEET_ID = "s"\n[gcp_service_account]\ntype = "service_account"\nDART_API_KEY = "abc"\n')
-    assert "DART_API_KEY" not in misplaced
-    assert find_dart_api_key(misplaced, {}) == ("abc", "gcp_service_account")
-
-    top = tomllib.loads('DART_API_KEY = "top"\n[gcp_service_account]\ntype = "x"\n')
-    assert find_dart_api_key(top, {}) == ("top", "top-level")
-    assert find_dart_api_key(top, {"DART_API_KEY": "mine"}) == ("mine", "user")
-
-    multi = tomllib.loads('[users.a]\npassword = "p"\n[users.b]\nDART_API_KEY = "b_key"\n')
-    assert find_dart_api_key(multi, dict(multi["users"]["a"])) == ("", "")
-    assert find_dart_api_key({}, {}) == ("", "")

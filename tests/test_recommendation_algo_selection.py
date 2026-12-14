@@ -98,12 +98,12 @@ def test_save_algorithm_enabled_states_preserves_params_and_isolates_users(tmp_p
     assert cfg_b["kr_monthly_trend"]["enabled"] is True
 
 
-def test_kr_screening_runs_only_selected_algorithms_and_skips_dart_when_fujimoto_unselected(tmp_path: Path) -> None:
+def test_kr_screening_runs_only_selected_algorithms_and_skips_fundamentals_note_when_fujimoto_unselected(tmp_path: Path) -> None:
     ctx, sheet = _setup(tmp_path, "kr_sel")
     rebound = _df([10000 - i * 250 for i in range(28)] + [3000, 3400])
 
-    # Without DART fundamental_provider: when Fujimoto is NOT selected, no DART warning is emitted
-    provider_no_dart = HybridMarketDataProvider(
+    # Without a fundamental_provider: when Fujimoto is NOT selected, no fundamentals warning is emitted
+    provider_no_fund = HybridMarketDataProvider(
         cache=SharedMarketCache(shared_dir=tmp_path / "c1"),
         kis_client=None,
         fdr_reader=lambda *a: rebound,
@@ -112,7 +112,7 @@ def test_kr_screening_runs_only_selected_algorithms_and_skips_dart_when_fujimoto
     res_subset = run_kr_screening(
         ctx,
         sheet,
-        provider_no_dart,
+        provider_no_fund,
         ["005930"],
         include_live_quotes_for_candidates=False,
         selected_algo_ids=["kr_monthly_trend", "kr_cup_and_handle"],
@@ -123,8 +123,8 @@ def test_kr_screening_runs_only_selected_algorithms_and_skips_dart_when_fujimoto
     assert diag_algos == {"kr_monthly_trend", "kr_cup_and_handle"}
     assert all(sig.algo_id != "kr_fujimoto_126" for sig in res_subset["buy"])
 
-    # Selecting only kr_fujimoto_126 with DART stub returns only Fujimoto buy signal & diagnostics
-    provider_with_dart = HybridMarketDataProvider(
+    # Selecting only kr_fujimoto_126 with a fundamentals stub returns only Fujimoto buy signal & diagnostics
+    provider_with_fund = HybridMarketDataProvider(
         cache=SharedMarketCache(shared_dir=tmp_path / "c2"),
         kis_client=None,
         fdr_reader=lambda *a: rebound,
@@ -133,7 +133,7 @@ def test_kr_screening_runs_only_selected_algorithms_and_skips_dart_when_fujimoto
     res_fuj = run_kr_screening(
         ctx,
         sheet,
-        provider_with_dart,
+        provider_with_fund,
         ["005930"],
         include_live_quotes_for_candidates=False,
         selected_algo_ids=["kr_fujimoto_126"],

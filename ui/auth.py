@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 import streamlit as st
 
 from core.context import UserContext, load_user_context_from_mapping
-from core.data.fundamentals import DartFundamentalProvider, NaverFundamentalProvider
+from core.data.fundamentals import NaverFundamentalProvider
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.kis.client import KISClient, MockKISClient
 from core.notifier.telegram import TelegramNotifier
@@ -200,42 +200,8 @@ def render_logout_button() -> None:
             st.rerun()
 
 
-_DART_KEY_NAME = "DART_API_KEY"
-
-
-def find_dart_api_key(raw_secrets: Dict[str, Any], user_secrets: Dict[str, Any]) -> tuple[str, str]:
-    """
-    Return (api_key, location). Lookup order: user section -> top level -> any nested TOML table.
-    The nested fallback covers the common TOML pitfall where `DART_API_KEY = "..."` is appended
-    below a `[table]` header (e.g. `[gcp_service_account]`) and silently becomes part of that table.
-    """
-    for scope, source in (("user", user_secrets), ("top-level", raw_secrets)):
-        val = str(source.get(_DART_KEY_NAME, "") or "").strip()
-        if val:
-            return val, scope
-
-    def _walk(node: Any, path: str) -> Optional[tuple[str, str]]:
-        if not isinstance(node, Mapping):
-            return None
-        for k, v in node.items():
-            if not path and str(k) == "users":
-                continue  # never borrow another user's key from [users.<id>]
-            if str(k) == _DART_KEY_NAME and str(v or "").strip():
-                return str(v).strip(), path or "top-level"
-            if isinstance(v, Mapping):
-                found = _walk(v, f"{path}.{k}" if path else str(k))
-                if found:
-                    return found
-        return None
-
-    found = _walk(raw_secrets, "")
-    return found if found else ("", "")
-
-
-def _build_fundamental_provider(
-    raw_secrets: Dict[str, Any], user_secrets: Dict[str, Any]
-) -> tuple[Optional[Any], str]:
-    """Naver Finance annual fundamentals provider for the Fujimoto 3증 filter (works without API key / overseas IP blocks)."""
+def _build_fundamental_provider() -> tuple[Optional[Any], str]:
+    """Naver Finance annual fundamentals provider for the Fujimoto 3증 filter (no API key required)."""
     try:
         return NaverFundamentalProvider(), "네이버 금융 연결됨 (연간 실적·배당)"
     except Exception as exc:
@@ -267,7 +233,7 @@ def get_app_services() -> AppServices:
         and type(cached.data_provider) is HybridMarketDataProvider
         and hasattr(cached.data_provider, "get_symbol_name")
         and hasattr(cached.data_provider, "format_symbol_display")
-        # Rebuild stale sessions still holding a DartFundamentalProvider or None
+        # Rebuild stale sessions still holding an older/missing fundamentals provider
         and isinstance(getattr(cached.data_provider, "fundamental_provider", None), NaverFundamentalProvider)
     ):
         return cached
@@ -296,8 +262,7 @@ def get_app_services() -> AppServices:
         kis = MockKISClient(ctx)
         offline_demo = True
 
-    # Per-user DART_API_KEY overrides a shared top-level key
-    fundamental_provider, fundamental_status = _build_fundamental_provider(raw_secrets, effective_secrets)
+    fundamental_provider, fundamental_status = _build_fundamental_provider()
     data_provider = HybridMarketDataProvider(kis_client=kis, fundamental_provider=fundamental_provider)
     data_provider.fundamental_status = fundamental_status
     notifier = TelegramNotifier(ctx, dry_run=not ctx.credentials.telegram_bot_token)

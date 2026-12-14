@@ -109,7 +109,7 @@ def _run_market_screening(
 
     # 3증 fundamentals (KR only): fetched lazily per symbol only when a technical entry condition passes
     fund_provider = getattr(data_provider, "fundamental_provider", None) if market == Market.KR else None
-    fund_status = str(getattr(data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
+    fund_status = str(getattr(data_provider, "fundamental_status", "") or "재무 데이터 소스 미연결")
     fund_memo: Dict[str, Any] = {}
     fund_reason_memo: Dict[str, str] = {}
 
@@ -300,14 +300,14 @@ def _run_market_screening(
             "활성화된 매수 알고리즘이 없어 매수 추천을 건너뛰었습니다. 추천 페이지 또는 설정 페이지에서 알고리즘을 1개 이상 활성화하세요."
         )
     elif market == Market.KR and fund_provider is None and any(_requires_three_up(a) for a in algos):
-        status = str(getattr(data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
-        dart_note = (
+        status = str(getattr(data_provider, "fundamental_status", "") or "재무 데이터 소스 미연결")
+        fund_note = (
             f"3증(증수·증익·증배) 데이터를 사용할 수 없어 후지모토 1:2:6 매수 신호를 보류했습니다 ({status}). "
-            "Streamlit Secrets 최상단(어떤 [섹션] 헤더보다 위)에 DART_API_KEY를 넣고 브라우저를 새로고침하세요."
+            "네트워크 상태를 확인한 뒤 브라우저를 새로고침하세요."
         )
-        result.setdefault("notes", []).append(dart_note)
-        # Tag the DART note so the UI can treat only this one as stale once DART gets connected
-        result["fundamental_unavailable_note"] = dart_note
+        result.setdefault("notes", []).append(fund_note)
+        # Tag the fundamentals note so the UI can treat only this one as stale once the source is connected
+        result["fundamental_unavailable_note"] = fund_note
     _emit(1.0, "스크리닝 완료")
     return result
 
