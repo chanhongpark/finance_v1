@@ -142,7 +142,12 @@ def _render_algorithm_expander(
     with st.expander(f"{algo.name} ({algo.market.value} · v{algo.version})", expanded=False):
         st.caption(algo.description, help=build_algorithm_tooltip(algo))
         with st.form(f"algo_form_{algo.id}"):
-            enabled = st.toggle("알고리즘 활성화", value=bool(cfg.get("enabled", True)))
+            enabled_help = (
+                "해제하면 미국 무한매수 자동 실행에서 제외됩니다."
+                if algo.id == "us_infinite_buying"
+                else "추천 페이지의 매수 알고리즘 선택 체크박스와 연동됩니다. 해제해도 기존 보유 종목의 매도/손절 점검은 유지됩니다."
+            )
+            enabled = st.toggle("알고리즘 활성화", value=bool(cfg.get("enabled", True)), help=enabled_help)
             updated_params = {}
             if algo.id == "us_infinite_buying":
                 st.caption("아래 전역 값은 개별 설정이 없는 신규 종목의 기본값으로 사용됩니다.")

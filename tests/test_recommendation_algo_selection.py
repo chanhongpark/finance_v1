@@ -278,3 +278,95 @@ def test_recommendations_page_checkbox_persists_per_user_and_blocks_empty_select
     assert any("1개 이상 선택" in w.value for w in at_a_reloaded.warning)
     run_btn = next(b for b in at_a_reloaded.button if "스크리닝 실행" in b.label)
     assert run_btn.disabled is True
+
+    # 6. Watchlist can STILL be saved even when all 3 algorithms are unchecked (review #1)
+    at_a_reloaded.text_input[0].set_value("005930,000660").run()
+    save_btn = next(b for b in at_a_reloaded.button if "저장" in b.label)
+    save_btn.click().run()
+    assert not at_a_reloaded.exception
+    assert sheet_a.load_raw_settings(use_cache=False).get("kr_watchlist") == "005930,000660"
+    assert any("종목(2개)" in s.value for s in at_a_reloaded.success)
+    assert any("알고리즘 설정은 저장하지 않았습니다" in w.value for w in at_a_reloaded.warning)
+
+
+def test_checkbox_autosave_sheet_error_does_not_crash_tab(tmp_path: Path, monkeypatch) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    from core.notifier.telegram import TelegramNotifier
+    from core.sheets.user_sheet_manager import SheetQuotaError
+    from ui.auth import AppServices
+
+    ctx, sheet = _setup(tmp_path, "ui_quota_err")
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path / "c_err"),
+        kis_client=None,
+        fdr_reader=lambda *a: _df([10000.0] * 40),
+    )
+    services = AppServices(ctx=ctx, sheet=sheet, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
+
+    def _boom(_enabled_map):
+        raise SheetQuotaError("429 quota exceeded")
+
+    monkeypatch.setattr(sheet, "save_algorithm_enabled_states", _boom)
+
+    def _app():
+        import importlib
+        import streamlit as st
+
+        rec_mod = importlib.import_module("ui.pages.2_recommendations")
+        rec_mod._render_kr_screening_tab(st.session_state["_test_services"])
+
+    at = AppTest.from_function(_app)
+    at.session_state["_test_services"] = services
+    at.run()
+    assert not at.exception
+
+    # Toggling a checkbox triggers auto-save -> quota error is caught and shown via st.error, tab still renders
+    at.checkbox[0].set_value(False).run()
+    assert not at.exception
+    assert any("저장하지 못했습니다" in e.value for e in at.error)
+    assert len(at.text_input) == 1
+    assert len(at.button) == 2
+
+
+def test_runner_empty_selected_algo_ids_raises_and_all_disabled_adds_note(tmp_path: Path) -> None:
+    import pytest
+
+    ctx, sheet = _setup(tmp_path, "empty_sel")
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path / "c_empty"),
+        kis_client=None,
+        fdr_reader=lambda *a: _df([10000.0] * 40),
+    )
+
+    with pytest.raises(ValueError, match="selected_algo_ids"):
+        run_kr_screening(
+            ctx,
+            sheet,
+            provider,
+            ["005930"],
+            include_live_quotes_for_candidates=False,
+            selected_algo_ids=[],
+        )
+
+    with pytest.raises(ValueError, match="selected_algo_ids"):
+        run_us_screening(
+            ctx,
+            sheet,
+            provider,
+            ["MSFT"],
+            include_live_quotes_for_candidates=False,
+            selected_algo_ids=["us_infinite_buying"],  # excluded from US screening
+        )
+
+    # When selected_algo_ids is None and all KR algos are disabled in Sheet, screening adds an explicit note
+    sheet.save_algorithm_enabled_states(
+        {
+            "kr_cup_and_handle": False,
+            "kr_fujimoto_126": False,
+            "kr_monthly_trend": False,
+        }
+    )
+    res = run_kr_screening(ctx, sheet, provider, ["005930"], include_live_quotes_for_candidates=False)
+    assert res["selected_algo_ids"] == []
+    assert any("활성화된 매수 알고리즘이 없어" in n for n in res.get("notes", []))

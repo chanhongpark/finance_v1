@@ -40,6 +40,13 @@ def _run_market_screening(
       Evaluate selected (or enabled) algorithms for `market` independently (duplicate recommendations allowed).
     - Stage 2: Only for candidate symbols & OPEN lots in `market`, fetch KIS live quote and
       re-evaluate for final buy/sell signals.
+
+    Algorithm selection precedence:
+    - When `selected_algo_ids` is provided (not None), it explicitly overrides the personal Sheet's
+      `Algorithms.enabled` flags for buy evaluation. Passing an empty sequence (or IDs that match no
+      eligible algorithm for `market`) raises `ValueError` instead of silently returning empty buy results.
+    - When `selected_algo_ids` is None, algorithms are filtered by `Algorithms.enabled` (default True).
+    - Exit evaluation for existing OPEN lots always runs regardless of buy algorithm selection.
     """
     def _emit(ratio: float, message: str) -> None:
         if progress_callback is not None:
@@ -61,6 +68,10 @@ def _run_market_screening(
             algo for algo in default_registry.list_all(market=market)
             if algo.id not in excluded and algo.id in selected_set
         ]
+        if not algos:
+            raise ValueError(
+                f"selected_algo_ids must include at least one eligible algorithm for market '{mkt_str}'"
+            )
     else:
         algos = [
             algo for algo in default_registry.list_all(market=market)
@@ -284,12 +295,16 @@ def _run_market_screening(
         val = algo.merge_params(algo_configs.get(algo.id, {}).get("params", {})).get("require_three_up", False)
         return str(val).strip().lower() in {"true", "1", "yes", "on"}
 
-    if market == Market.KR and fund_provider is None and any(_requires_three_up(a) for a in algos):
+    if not algos:
+        result.setdefault("notes", []).append(
+            "활성화된 매수 알고리즘이 없어 매수 추천을 건너뛰었습니다. 추천 페이지 또는 설정 페이지에서 알고리즘을 1개 이상 활성화하세요."
+        )
+    elif market == Market.KR and fund_provider is None and any(_requires_three_up(a) for a in algos):
         status = str(getattr(data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
-        result["notes"] = [
+        result.setdefault("notes", []).append(
             f"3증(증수·증익·증배) 데이터를 사용할 수 없어 후지모토 1:2:6 매수 신호를 보류했습니다 ({status}). "
             "Streamlit Secrets 최상단(어떤 [섹션] 헤더보다 위)에 DART_API_KEY를 넣고 브라우저를 새로고침하세요."
-        ]
+        )
     _emit(1.0, "스크리닝 완료")
     return result
 
