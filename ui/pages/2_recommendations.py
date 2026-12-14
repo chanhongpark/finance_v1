@@ -129,7 +129,11 @@ def _render_kr_screening_tab(services: AppServices) -> None:
 
         st.divider()
         render_screening_report(
-            result.get("diagnostics", []), "KR", services.data_provider.format_symbol_display, key_prefix="kr"
+            result.get("diagnostics", []),
+            "KR",
+            services.data_provider.format_symbol_display,
+            key_prefix="kr",
+            data_provider=services.data_provider,
         )
 
 
@@ -214,7 +218,11 @@ def _render_us_screening_tab(services: AppServices) -> None:
 
         st.divider()
         render_screening_report(
-            us_result.get("diagnostics", []), "US", services.data_provider.format_symbol_display, key_prefix="us"
+            us_result.get("diagnostics", []),
+            "US",
+            services.data_provider.format_symbol_display,
+            key_prefix="us",
+            data_provider=services.data_provider,
         )
 
 

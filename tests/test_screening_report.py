@@ -190,3 +190,83 @@ def test_screening_report_sorting_and_gap_helpers() -> None:
     assert condition_gap({"value": "70,000", "threshold": 77000, "op": ">=", "passed": False}) == "+10.0%"
     assert condition_gap({"value": 5, "threshold": 3, "op": ">", "passed": True}) == ""
     assert condition_gap({"value": "상승", "threshold": "하락", "op": "==", "passed": False}) == ""
+
+
+def test_screening_detail_charts_load_only_on_demand() -> None:
+    from streamlit.testing.v1 import AppTest
+    from ui.components.screening_report import build_screening_daily_chart, build_screening_monthly_chart
+
+    dates = pd.date_range("2025-01-02", periods=260, freq="B")
+    sample_df = pd.DataFrame({
+        "date": [d.strftime("%Y-%m-%d") for d in dates],
+        "open": [100.0 + i * 0.2 for i in range(len(dates))],
+        "high": [102.0 + i * 0.2 for i in range(len(dates))],
+        "low": [98.0 + i * 0.2 for i in range(len(dates))],
+        "close": [101.0 + i * 0.2 for i in range(len(dates))],
+        "volume": [100_000 + i * 100 for i in range(len(dates))],
+    })
+
+    # Verify chart builders directly
+    daily_fig = build_screening_daily_chart(sample_df, "US")
+    assert daily_fig is not None
+    trace_names = {t.name for t in daily_fig.data}
+    assert {"일봉", "MA20", "MA60", "구름상단", "구름하단", "전환선", "기준선", "RSI(14)", "MACD", "Signal", "MACD Hist"} <= trace_names
+
+    monthly_fig = build_screening_monthly_chart(sample_df, sma_period=10)
+    assert monthly_fig is not None
+    assert {"월봉", "월봉 SMA(10)"} <= {t.name for t in monthly_fig.data}
+
+    # Verify on-demand loading via AppTest: 0 OHLCV loads until a symbol's detail popup is opened
+    def _app():
+        import pandas as _pd
+        import streamlit as st
+        from ui.components.screening_report import render_screening_report
+
+        _dates = _pd.date_range("2025-01-02", periods=260, freq="B")
+        _df_local = _pd.DataFrame({
+            "date": [d.strftime("%Y-%m-%d") for d in _dates],
+            "open": [100.0 + i * 0.2 for i in range(len(_dates))],
+            "high": [102.0 + i * 0.2 for i in range(len(_dates))],
+            "low": [98.0 + i * 0.2 for i in range(len(_dates))],
+            "close": [101.0 + i * 0.2 for i in range(len(_dates))],
+            "volume": [100_000 + i * 100 for i in range(len(_dates))],
+        })
+        loaded = st.session_state.setdefault("_loaded_syms", [])
+
+        class _TrackingCache:
+            def load_ohlcv(self, market, symbol):
+                loaded.append((market, symbol))
+                return _df_local
+
+        class _TrackingProvider:
+            cache = _TrackingCache()
+
+        report = [
+            {
+                "symbol": "AAPL", "bars": 260, "last_date": "2026-01-01", "last_close": 152.8, "live": False,
+                "algos": [
+                    {"algo_id": "us_monthly_trend", "algo_name": "월봉 10이평 추세추종 (GTAA)", "verdict": "NO_SIGNAL",
+                     "phase": "daily", "conditions": [{"name": "월봉종가 vs SMA(10)", "value": 152.8, "threshold": 140.0, "op": ">", "passed": True, "desc": "d"}],
+                     "notes": [], "holding": None, "signal": None},
+                ],
+            },
+            {
+                "symbol": "MSFT", "bars": 260, "last_date": "2026-01-01", "last_close": 400.0, "live": False,
+                "algos": [
+                    {"algo_id": "us_monthly_trend", "algo_name": "월봉 10이평 추세추종 (GTAA)", "verdict": "NO_SIGNAL",
+                     "phase": "daily", "conditions": [], "notes": [], "holding": None, "signal": None},
+                ],
+            },
+        ]
+        render_screening_report(report, "US", lambda s, m: s, key_prefix="lazy", data_provider=_TrackingProvider())
+
+    at = AppTest.from_function(_app, default_timeout=60).run()
+    assert not at.exception
+    # Initial table render must NOT load OHLCV or build charts for any symbol
+    assert at.session_state["_loaded_syms"] == []
+
+    # Opening detail for AAPL loads OHLCV ONLY for AAPL and renders indicator summary + charts
+    at.selectbox(key="lazy_report_pick").set_value("AAPL").run()
+    assert not at.exception
+    assert at.session_state["_loaded_syms"] == [("US", "AAPL")]
+    assert any("RSI(14)" in c.value and "MACD Hist" in c.value and "월봉SMA10" in c.value for c in at.caption)

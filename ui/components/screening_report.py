@@ -8,10 +8,17 @@ import re
 from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
+
+from core.indicators import calculate_technical_indicators, normalize_ohlcv, resample_to_monthly
 
 DETAIL_COL = "상세"
 DETAIL_LABEL = "🔍 상세 ▸"
+_DAILY_CHART_BARS = 120
+_MONTHLY_CHART_BARS = 24
+_DEFAULT_MONTHLY_SMA = 10
 
 # Progress notes that describe *what* was evaluated rather than *why* it failed
 _CONTEXT_NOTE_MARKERS = ("진입 조건 평가", "패턴 검출:")
@@ -136,12 +143,290 @@ def conditions_markdown_table(conds: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _extract_monthly_sma_period(item: Dict[str, Any]) -> int:
+    """Infer the configured monthly SMA period from evaluated conditions, defaulting to 10."""
+    for algo_row in item.get("algos", []):
+        for cond in algo_row.get("conditions", []) or []:
+            m = re.search(r"SMA\((\d+)\)", str(cond.get("name", "")))
+            if m:
+                try:
+                    val = int(m.group(1))
+                    if val >= 2:
+                        return val
+                except ValueError:
+                    pass
+    return _DEFAULT_MONTHLY_SMA
+
+
+def _load_symbol_ohlcv_on_demand(
+    data_provider: Any,
+    symbol: str,
+    market: str,
+    item: Dict[str, Any],
+) -> pd.DataFrame:
+    """
+    Load OHLCV for a single symbol ONLY when the user opens the detail popup.
+    Reads the local disk cache first (0 network calls); falls back to provider fetch only if empty.
+    """
+    df: Optional[pd.DataFrame] = None
+    cache = getattr(data_provider, "cache", None)
+    if cache is not None and hasattr(cache, "load_ohlcv"):
+        try:
+            df = cache.load_ohlcv(market, symbol)
+        except Exception:
+            df = None
+    if (df is None or df.empty) and hasattr(data_provider, "get_daily_ohlcv"):
+        try:
+            df = data_provider.get_daily_ohlcv(symbol, market=market, lookback_days=750, include_live_quote=False)
+        except Exception:
+            df = None
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    norm = normalize_ohlcv(df)
+    last_close = item.get("last_close")
+    last_date = str(item.get("last_date") or "").strip()[:10]
+    if item.get("live") and last_close is not None and float(last_close) > 0 and last_date:
+        stitch_fn = getattr(data_provider, "stitch_live_quote", None)
+        if callable(stitch_fn):
+            norm = stitch_fn(norm, {"price": float(last_close)}, today_str=last_date)
+    return norm
+
+
+def build_screening_daily_chart(df: pd.DataFrame, market: str) -> Optional[go.Figure]:
+    """Build a 4-panel daily chart (Candles+MA+Ichimoku, Volume, RSI14, MACD) for screening evidence."""
+    ind = calculate_technical_indicators(df, min_bars=5)
+    if ind is None or ind.empty:
+        return None
+
+    data = ind.copy()
+    data["date"] = pd.to_datetime(data["date"].astype(str).str[:10], errors="coerce")
+    data = data.dropna(subset=["date"]).sort_values("date").tail(_DAILY_CHART_BARS)
+    if data.empty:
+        return None
+
+    fig = make_subplots(
+        rows=4,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.46, 0.14, 0.20, 0.20],
+        vertical_spacing=0.03,
+    )
+
+    # Row 1: Ichimoku Cloud + Tenkan/Kijun + Candlesticks + MA20/MA60
+    fig.add_trace(
+        go.Scatter(
+            x=data["date"], y=data["cloud_top"], name="구름상단",
+            line=dict(color="rgba(59, 130, 246, 0.55)", width=1.0, dash="dot"),
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=data["date"], y=data["cloud_bottom"], name="구름하단",
+            line=dict(color="rgba(239, 68, 68, 0.55)", width=1.0, dash="dot"),
+            fill="tonexty", fillcolor="rgba(148, 163, 184, 0.20)",
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Candlestick(
+            x=data["date"], open=data["open"], high=data["high"], low=data["low"], close=data["close"],
+            name="일봉",
+            increasing_line_color="#d6334c", increasing_fillcolor="#d6334c",
+            decreasing_line_color="#2f6fdb", decreasing_fillcolor="#2f6fdb",
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=data["date"], y=data["ma20"], name="MA20", line=dict(color="#e8a33d", width=1.4)),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=data["date"], y=data["ma60"], name="MA60", line=dict(color="#8a63d2", width=1.4)),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=data["date"], y=data["tenkan_sen"], name="전환선",
+            line=dict(color="#14b8a6", width=1.1, dash="dash"),
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=data["date"], y=data["kijun_sen"], name="기준선",
+            line=dict(color="#f97316", width=1.1, dash="dot"),
+        ),
+        row=1, col=1,
+    )
+
+    # Row 2: Volume + 20-day avg volume
+    vol_colors = ["#d6334c" if c >= o else "#2f6fdb" for o, c in zip(data["open"], data["close"])]
+    fig.add_trace(
+        go.Bar(x=data["date"], y=data["volume"], name="거래량", marker_color=vol_colors, opacity=0.6, showlegend=False),
+        row=2, col=1,
+    )
+    if "vol_ma20" in data.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=data["date"], y=data["vol_ma20"], name="거래량MA20",
+                line=dict(color="#6b7280", width=1.1, dash="dot"), showlegend=False,
+            ),
+            row=2, col=1,
+        )
+    fig.update_yaxes(title_text="거래량", row=2, col=1)
+
+    # Row 3: RSI(14)
+    fig.add_trace(
+        go.Scatter(x=data["date"], y=data["rsi14"], name="RSI(14)", line=dict(color="#0ea5e9", width=1.6)),
+        row=3, col=1,
+    )
+    fig.add_hline(y=70.0, line=dict(color="#ef4444", width=1.0, dash="dot"), row=3, col=1)
+    fig.add_hline(y=30.0, line=dict(color="#22c55e", width=1.0, dash="dot"), row=3, col=1)
+    fig.update_yaxes(title_text="RSI", range=[0, 100], row=3, col=1)
+
+    # Row 4: MACD
+    hist_colors = ["#d6334c" if v >= 0 else "#2f6fdb" for v in data["macd_hist"]]
+    fig.add_trace(
+        go.Bar(x=data["date"], y=data["macd_hist"], name="MACD Hist", marker_color=hist_colors, opacity=0.65),
+        row=4, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=data["date"], y=data["macd_line"], name="MACD", line=dict(color="#e8a33d", width=1.4)),
+        row=4, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=data["date"], y=data["macd_signal"], name="Signal", line=dict(color="#8a63d2", width=1.3)),
+        row=4, col=1,
+    )
+    fig.add_hline(y=0.0, line=dict(color="#9ca3af", width=1.0, dash="dot"), row=4, col=1)
+    fig.update_yaxes(title_text="MACD", row=4, col=1)
+
+    fig.update_layout(
+        height=600,
+        margin=dict(l=8, r=8, t=28, b=8),
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1),
+        hovermode="x unified",
+    )
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    return fig
+
+
+def build_screening_monthly_chart(df: pd.DataFrame, sma_period: int = _DEFAULT_MONTHLY_SMA) -> Optional[go.Figure]:
+    """Build a 2-panel monthly candlestick + SMA chart for Monthly Trend (GTAA) evidence."""
+    monthly = resample_to_monthly(df)
+    if monthly is None or monthly.empty:
+        return None
+    monthly = monthly.copy()
+    monthly["date"] = pd.to_datetime(monthly["date"].astype(str).str[:10], errors="coerce")
+    monthly = monthly.dropna(subset=["date"]).sort_values("date")
+    monthly["monthly_sma"] = monthly["close"].rolling(window=sma_period).mean()
+    data = monthly.tail(_MONTHLY_CHART_BARS)
+    if data.empty:
+        return None
+
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.76, 0.24], vertical_spacing=0.03)
+    fig.add_trace(
+        go.Candlestick(
+            x=data["date"], open=data["open"], high=data["high"], low=data["low"], close=data["close"],
+            name="월봉",
+            increasing_line_color="#d6334c", increasing_fillcolor="#d6334c",
+            decreasing_line_color="#2f6fdb", decreasing_fillcolor="#2f6fdb",
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=data["date"], y=data["monthly_sma"], name=f"월봉 SMA({sma_period})",
+            line=dict(color="#e8a33d", width=2.0),
+        ),
+        row=1, col=1,
+    )
+    vol_colors = ["#d6334c" if c >= o else "#2f6fdb" for o, c in zip(data["open"], data["close"])]
+    fig.add_trace(
+        go.Bar(x=data["date"], y=data["volume"], name="월간 거래량", marker_color=vol_colors, opacity=0.6, showlegend=False),
+        row=2, col=1,
+    )
+    fig.update_yaxes(title_text="거래량", row=2, col=1)
+    fig.update_layout(
+        height=420,
+        margin=dict(l=8, r=8, t=28, b=8),
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1),
+        hovermode="x unified",
+    )
+    return fig
+
+
+def _render_symbol_charts(item: Dict[str, Any], market: str, data_provider: Any) -> None:
+    """Render on-demand indicator summary + daily/monthly Plotly charts for a single symbol."""
+    if data_provider is None:
+        return
+    df = _load_symbol_ohlcv_on_demand(data_provider, item["symbol"], market, item)
+    if df.empty:
+        st.caption("차트를 표시할 주가 데이터가 없습니다.")
+        return
+
+    sma_period = _extract_monthly_sma_period(item)
+    ind = calculate_technical_indicators(df, min_bars=5)
+    summary_parts: List[str] = []
+    if ind is not None and not ind.empty:
+        last = ind.iloc[-1]
+        if pd.notna(last.get("ma20")) and float(last["ma20"]) > 0:
+            summary_parts.append(f"MA20 **{_fmt_price(last['ma20'], market)}**")
+        if pd.notna(last.get("ma60")) and float(last["ma60"]) > 0:
+            summary_parts.append(f"MA60 **{_fmt_price(last['ma60'], market)}**")
+        if pd.notna(last.get("rsi14")):
+            summary_parts.append(f"RSI(14) **{float(last['rsi14']):.1f}**")
+        if pd.notna(last.get("macd_hist")):
+            summary_parts.append(f"MACD Hist **{float(last['macd_hist']):+.2f}**")
+        if pd.notna(last.get("cloud_top")) and float(last["cloud_top"]) > 0:
+            summary_parts.append(
+                f"구름대 **{_fmt_price(last['cloud_bottom'], market)}~{_fmt_price(last['cloud_top'], market)}**"
+            )
+    monthly = resample_to_monthly(df)
+    if monthly is not None and len(monthly) >= sma_period:
+        m_sma = monthly["close"].rolling(window=sma_period).mean().iloc[-1]
+        if pd.notna(m_sma) and float(m_sma) > 0:
+            summary_parts.append(f"월봉SMA{sma_period} **{_fmt_price(m_sma, market)}**")
+    if summary_parts:
+        st.caption(_md(" · ".join(summary_parts)))
+
+    tab_daily, tab_monthly = st.tabs(
+        ["📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)", f"📅 월봉 · SMA({sma_period}) 추세"]
+    )
+    with tab_daily:
+        daily_fig = build_screening_daily_chart(df, market)
+        if daily_fig is not None:
+            st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
+        else:
+            st.caption("일봉 기술지표 차트를 생성할 데이터가 부족합니다.")
+    with tab_monthly:
+        monthly_fig = build_screening_monthly_chart(df, sma_period=sma_period)
+        if monthly_fig is not None:
+            st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
+        else:
+            st.caption("월봉 차트를 생성할 데이터가 부족합니다.")
+
+
 @st.dialog("📋 종목 스크리닝 상세", width="large")
-def _symbol_detail_dialog(item: Dict[str, Any], market: str, format_symbol: Callable[[str, str], str]) -> None:
-    _render_symbol_detail(item, market, format_symbol)
+def _symbol_detail_dialog(
+    item: Dict[str, Any],
+    market: str,
+    format_symbol: Callable[[str, str], str],
+    data_provider: Optional[Any] = None,
+) -> None:
+    _render_symbol_detail(item, market, format_symbol, data_provider=data_provider)
 
 
-def _render_symbol_detail(item: Dict[str, Any], market: str, format_symbol: Callable[[str, str], str]) -> None:
+def _render_symbol_detail(
+    item: Dict[str, Any],
+    market: str,
+    format_symbol: Callable[[str, str], str],
+    data_provider: Optional[Any] = None,
+) -> None:
     display = format_symbol(item["symbol"], market)
     live = " (실시간)" if item.get("live") else ""
     with st.container():
@@ -151,6 +436,7 @@ def _render_symbol_detail(item: Dict[str, Any], market: str, format_symbol: Call
                 f"기준일 {item.get('last_date') or '-'}{live} · {item.get('bars', 0)}봉"
             )
         )
+        _render_symbol_charts(item, market, data_provider)
         for algo_row in item.get("algos", []):
             name = algo_row.get("algo_name", algo_row.get("algo_id", ""))
             phase = " · 실시간 시세 반영" if algo_row.get("phase") == "live" else ""
@@ -183,6 +469,7 @@ def render_screening_report(
     market: str,
     format_symbol: Callable[[str, str], str],
     key_prefix: str,
+    data_provider: Optional[Any] = None,
 ) -> None:
     """Runs as its own fragment: filter changes / table clicks rerun only this report, not the whole tab."""
     if not report:
@@ -278,4 +565,4 @@ def render_screening_report(
     to_open = st.session_state.pop(open_key, None)
     item = next((i for i in items if i["symbol"] == to_open), None)
     if item is not None:
-        _symbol_detail_dialog(item, market, format_symbol)
+        _symbol_detail_dialog(item, market, format_symbol, data_provider=data_provider)
