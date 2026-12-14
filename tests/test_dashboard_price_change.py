@@ -197,3 +197,99 @@ def test_streamlit_markdown_dollar_escape_and_negative_usd():
     assert escaped == r"📈 일반모드 복귀: **>\$61.65** (평단 -10%, T≤39) · 잔금 **-\$171.08**"
     # Idempotent: already-escaped dollar signs are not double-escaped
     assert _escape_streamlit_md(escaped) == escaped
+
+
+def test_compute_lot_guidance_with_status_all_algorithms():
+    import pandas as pd
+    from core.ledger.models import Lot, LotStatus
+    from ui.components.responsive_cards import compute_lot_guidance_with_status
+
+    # 1. Monthly Trend: stop loss, take profit, SMA break, hold, and no live price
+    mt_lot = Lot(
+        lot_id="lot_mt", symbol="005930", market="KR", algo_id="kr_monthly_trend",
+        algo_version="1.0.0", buy_date="2026-01-01", qty=10, avg_price=100_000.0, status=LotStatus.OPEN,
+    )
+    dates = pd.date_range("2025-01-01", periods=260, freq="B")
+    mt_df = pd.DataFrame({
+        "date": [d.strftime("%Y-%m-%d") for d in dates],
+        "open": [105_000.0] * len(dates),
+        "high": [106_000.0] * len(dates),
+        "low": [104_000.0] * len(dates),
+        "close": [105_000.0] * len(dates),
+        "volume": [100_000] * len(dates),
+    })
+    items_sl, st_sl = compute_lot_guidance_with_status(mt_lot, 100_000.0, 92_000.0, {}, cached_df=mt_df)
+    assert st_sl == ("🚨 손절 매도 도달", "danger")
+    assert any("현재가 대비" in it for it in items_sl)
+
+    _, st_tp = compute_lot_guidance_with_status(mt_lot, 100_000.0, 121_000.0, {}, cached_df=mt_df)
+    assert st_tp == ("🔴 익절 매도 도달", "warn")
+
+    _, st_sma = compute_lot_guidance_with_status(mt_lot, 100_000.0, 102_000.0, {}, cached_df=mt_df)
+    assert st_sma == ("⚠️ 월봉SMA10 이탈 매도", "warn")
+
+    _, st_hold = compute_lot_guidance_with_status(mt_lot, 100_000.0, 108_000.0, {}, cached_df=mt_df)
+    assert st_hold == ("🔵 보유 유지", "neutral")
+
+    _, st_none = compute_lot_guidance_with_status(mt_lot, 100_000.0, None, {}, cached_df=mt_df)
+    assert st_none is None
+
+    # 2. Cup & Handle: custom target / stop-loss
+    ch_lot = Lot(
+        lot_id="lot_ch", symbol="000660", market="KR", algo_id="kr_cup_and_handle",
+        algo_version="1.0.0", buy_date="2026-01-01", qty=5, avg_price=100_000.0, status=LotStatus.OPEN,
+        algo_state={"target_price": 115_000.0, "stop_loss_price": 96_000.0},
+    )
+    _, st_ch_sl = compute_lot_guidance_with_status(ch_lot, 100_000.0, 95_500.0, {})
+    assert st_ch_sl == ("🚨 손절 매도 도달", "danger")
+    _, st_ch_tp = compute_lot_guidance_with_status(ch_lot, 100_000.0, 115_000.0, {})
+    assert st_ch_tp == ("🔴 익절 매도 도달", "warn")
+    _, st_ch_hold = compute_lot_guidance_with_status(ch_lot, 100_000.0, 105_000.0, {})
+    assert st_ch_hold == ("🔵 보유 유지", "neutral")
+
+    # 3. Fujimoto 1:2:6: stop loss & cloud-bottom full exit after Stage 3
+    fj_lot = Lot(
+        lot_id="lot_fj", symbol="035420", market="KR", algo_id="kr_fujimoto_126",
+        algo_version="1.0.0", buy_date="2026-01-01", qty=9, avg_price=100_000.0, status=LotStatus.OPEN,
+        algo_state={"entry_stage": 3, "exit_stage": 0},
+    )
+    _, st_fj_sl = compute_lot_guidance_with_status(fj_lot, 100_000.0, 94_000.0, {}, cached_df=mt_df)
+    assert st_fj_sl == ("🚨 손절 전량매도 도달", "danger")
+    _, st_fj_cloud = compute_lot_guidance_with_status(fj_lot, 100_000.0, 101_000.0, {}, cached_df=mt_df)
+    assert st_fj_cloud == ("🚨 구름하단 이탈 전량매도", "danger")
+
+    # 4. US Infinite Buying: normal mode zones & reverse mode recovery
+    inf_lot = Lot(
+        lot_id="lot_inf", symbol="TQQQ", market="US", algo_id="us_infinite_buying",
+        algo_version="4.0.0", buy_date="2026-01-01", qty=40, avg_price=50.0, status=LotStatus.OPEN,
+        algo_state={"current_round": 10.0, "division_count": 40, "target_roi": 0.10, "total_budget_usd": 10_000.0},
+    )
+    _, st_inf_tp = compute_lot_guidance_with_status(inf_lot, 50.0, 56.0, {})
+    assert st_inf_tp == ("🔴 익절가 도달 (지정가 매도 구간)", "warn")
+    _, st_inf_q = compute_lot_guidance_with_status(inf_lot, 50.0, 53.0, {})
+    assert st_inf_q == ("🟠 별지점 상회 (쿼터 1/4 매도 구간)", "warn")
+    _, st_inf_buy = compute_lot_guidance_with_status(inf_lot, 50.0, 49.0, {})
+    assert st_inf_buy == ("🟢 별지점 이하 (LOC 추매 구간)", "buy")
+
+    inf_rev_lot = Lot(
+        lot_id="lot_rev", symbol="TQQQ", market="US", algo_id="us_infinite_buying",
+        algo_version="4.0.0", buy_date="2026-01-01", qty=40, avg_price=50.0, status=LotStatus.OPEN,
+        algo_state={
+            "v4_mode": "REVERSE", "reverse_first_sell_done": True,
+            "current_round": 38.0, "division_count": 40, "target_roi": 0.10, "total_budget_usd": 10_000.0,
+        },
+    )
+    _, st_rev_ok = compute_lot_guidance_with_status(inf_rev_lot, 50.0, 46.0, {})
+    assert st_rev_ok == ("🟢 일반모드 복귀 조건 충족", "buy")
+    _, st_rev_ing = compute_lot_guidance_with_status(inf_rev_lot, 50.0, 42.0, {})
+    assert st_rev_ing == ("🔁 리버스모드 진행 중", "info")
+
+    # 5. Manual lot: global hard stop-loss
+    man_lot = Lot(
+        lot_id="lot_man", symbol="005930", market="KR", algo_id="manual",
+        algo_version="0", buy_date="2026-01-01", qty=10, avg_price=100_000.0, status=LotStatus.OPEN,
+    )
+    _, st_man_sl = compute_lot_guidance_with_status(man_lot, 100_000.0, 84_000.0, {}, global_hard_stop_loss_pct=-0.15)
+    assert st_man_sl == ("🚨 공통 강제손절 도달", "danger")
+    _, st_man_ok = compute_lot_guidance_with_status(man_lot, 100_000.0, 95_000.0, {}, global_hard_stop_loss_pct=-0.15)
+    assert st_man_ok == ("🔵 보유 유지", "neutral")

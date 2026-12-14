@@ -16,7 +16,7 @@ from core.market_calendar import is_market_regular_session_open, kr_after_hours_
 from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
-from ui.components.responsive_cards import compute_lot_guidance, render_lot_card
+from ui.components.responsive_cards import compute_lot_guidance_with_status, render_lot_card
 
 
 _KST = ZoneInfo("Asia/Seoul")
@@ -330,7 +330,7 @@ def _render_market_section(
             day_change = q_info.get("day_change")
             day_change_pct = q_info.get("day_change_pct")
             cached_df = _load_cached_ohlcv(services.data_provider.cache, lot.market, lot.symbol)
-            guidance = compute_lot_guidance(
+            guidance, live_status = compute_lot_guidance_with_status(
                 lot=lot,
                 avg_price=metrics.avg_price,
                 current_price=curr_price if curr_price > 0 else None,
@@ -368,6 +368,7 @@ def _render_market_section(
                 on_order_click=_open_lot_order,
                 symbol_name=_get_symbol_name_cached(services.data_provider, lot.symbol, lot.market),
                 guidance_items=guidance,
+                live_status=live_status,
             )
 
     with st.container(border=True):

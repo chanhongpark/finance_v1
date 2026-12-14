@@ -11,10 +11,20 @@ import streamlit as st
 
 from core.algorithms import default_registry
 from core.algorithms.base import Signal
+from core.data.market_data_provider import HybridMarketDataProvider
 from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.ledger.models import Lot, LotMetrics
 
 _UNESCAPED_DOLLAR_RE = re.compile(r"(?<!\\)\$")
+
+_STATUS_BADGE_STYLES: Dict[str, Tuple[str, str, str]] = {
+    # tone -> (text_color, bg_color, border_color)
+    "danger": ("#b91c1c", "#fef2f2", "#fca5a5"),
+    "warn": ("#b45309", "#fffbeb", "#fcd34d"),
+    "buy": ("#15803d", "#f0fdf4", "#86efac"),
+    "info": ("#6d28d9", "#f5f3ff", "#c4b5fd"),
+    "neutral": ("#4b5563", "#f3f4f6", "#d1d5db"),
+}
 
 
 def _escape_streamlit_md(text: str) -> str:
@@ -30,28 +40,62 @@ def _fmt_mkt_price(price: float, is_kr: bool) -> str:
     return f"{price:,.0f}원" if is_kr else _fmt_usd(price)
 
 
-def compute_lot_guidance(
+def _fmt_gap_from_curr(current_price: Optional[float], target_price: float) -> str:
+    """Format percentage distance from current_price to target_price, e.g. ' · 현재가 대비 +5.2%'."""
+    if current_price is None or current_price <= 0 or target_price <= 0:
+        return ""
+    gap_pct = (target_price - current_price) / current_price * 100.0
+    if abs(gap_pct) < 0.05:
+        return " · 현재가 도달"
+    return f" · 현재가 대비 {gap_pct:+.1f}%"
+
+
+def _stitch_live_price_for_indicators(
+    cached_df: Optional[pd.DataFrame],
+    current_price: Optional[float],
+    market: str,
+) -> Optional[pd.DataFrame]:
+    """Attach live price onto cached OHLCV only during an active/un-cached session (0 API calls)."""
+    if cached_df is None or cached_df.empty:
+        return cached_df
+    if current_price is None or current_price <= 0:
+        return cached_df
+    return HybridMarketDataProvider.stitch_live_quote_if_applicable(
+        HybridMarketDataProvider.__new__(HybridMarketDataProvider),
+        cached_df,
+        {"price": float(current_price)},
+        market=market,
+    )
+
+
+def compute_lot_guidance_with_status(
     lot: Lot,
     avg_price: float,
     current_price: Optional[float],
     algo_configs: Dict[str, Dict[str, Any]],
     global_hard_stop_loss_pct: float = -0.15,
     cached_df: Optional[pd.DataFrame] = None,
-) -> List[str]:
+) -> Tuple[List[str], Optional[Tuple[str, str]]]:
     """
-    Compute compact, algorithm-specific sell / add-buy price guidance badges for an OPEN lot.
+    Compute compact, algorithm-specific sell / add-buy price guidance items AND a real-time
+    action status badge `(label, tone)` for an OPEN lot.
     Uses only lot state, algorithm params, live price, and optional locally cached OHLCV (0 API calls).
     """
     if avg_price <= 0:
-        return []
+        return [], None
 
     is_kr = lot.market.upper() == "KR"
+    has_live = current_price is not None and current_price > 0
+    curr_px = float(current_price) if has_live else 0.0
+    pnl_rate = ((curr_px - avg_price) / avg_price) if has_live else 0.0
+
     algo_id = lot.algo_id
     algo = default_registry.get(algo_id)
     raw_params = algo_configs.get(algo_id, {}).get("params", {})
     p = algo.merge_params(raw_params) if algo is not None else {}
     state = lot.algo_state or {}
     items: List[str] = []
+    live_status: Optional[Tuple[str, str]] = None
 
     if algo_id in {"kr_monthly_trend", "us_monthly_trend"}:
         tp_rate = float(p.get("target_profit_rate", 0.20))
@@ -59,8 +103,8 @@ def compute_lot_guidance(
         sma_period = int(p.get("monthly_sma_period", 10))
         tp_price = avg_price * (1.0 + tp_rate)
         sl_price = avg_price * (1.0 + sl_rate)
-        items.append(f"🔴 익절: **{_fmt_mkt_price(tp_price, is_kr)}** ({tp_rate*100:+.0f}%)")
-        items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_rate*100:.1f}%)")
+        items.append(f"🔴 익절: **{_fmt_mkt_price(tp_price, is_kr)}** ({tp_rate*100:+.0f}%{_fmt_gap_from_curr(current_price, tp_price)})")
+        items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_rate*100:.1f}%{_fmt_gap_from_curr(current_price, sl_price)})")
         sma_val = None
         if cached_df is not None and not cached_df.empty:
             monthly = resample_to_monthly(cached_df)
@@ -69,9 +113,19 @@ def compute_lot_guidance(
                 if pd.notna(val) and float(val) > 0:
                     sma_val = float(val)
         if sma_val is not None:
-            items.append(f"📉 추세이탈: 월봉SMA{sma_period} **{_fmt_mkt_price(sma_val, is_kr)}**")
+            items.append(f"📉 추세이탈: 월봉SMA{sma_period} **{_fmt_mkt_price(sma_val, is_kr)}**{_fmt_gap_from_curr(current_price, sma_val)}")
         else:
             items.append(f"📉 추세이탈: 월봉SMA{sma_period} 하향")
+
+        if has_live:
+            if pnl_rate <= sl_rate:
+                live_status = ("🚨 손절 매도 도달", "danger")
+            elif pnl_rate >= tp_rate:
+                live_status = ("🔴 익절 매도 도달", "warn")
+            elif sma_val is not None and curr_px < sma_val:
+                live_status = (f"⚠️ 월봉SMA{sma_period} 이탈 매도", "warn")
+            else:
+                live_status = ("🔵 보유 유지", "neutral")
 
     elif algo_id in {"kr_cup_and_handle", "us_cup_and_handle"}:
         tp_rate = float(p.get("target_profit_rate", 0.10))
@@ -82,18 +136,32 @@ def compute_lot_guidance(
         sl_price = custom_sl if custom_sl > 0 else avg_price * (1.0 + sl_rate)
         tp_pct = (tp_price - avg_price) / avg_price * 100.0
         sl_pct = (sl_price - avg_price) / avg_price * 100.0
-        items.append(f"🔴 익절: **{_fmt_mkt_price(tp_price, is_kr)}** ({tp_pct:+.1f}%)")
-        items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_pct:+.1f}%)")
+        items.append(f"🔴 익절: **{_fmt_mkt_price(tp_price, is_kr)}** ({tp_pct:+.1f}%{_fmt_gap_from_curr(current_price, tp_price)})")
+        items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_pct:+.1f}%{_fmt_gap_from_curr(current_price, sl_price)})")
+
+        if has_live:
+            if pnl_rate <= sl_rate or (custom_sl > 0 and curr_px <= custom_sl):
+                live_status = ("🚨 손절 매도 도달", "danger")
+            elif pnl_rate >= tp_rate or (custom_tp > 0 and curr_px >= custom_tp):
+                live_status = ("🔴 익절 매도 도달", "warn")
+            else:
+                live_status = ("🔵 보유 유지", "neutral")
 
     elif algo_id in {"kr_fujimoto_126", "us_fujimoto_126"}:
         sl_rate = float(p.get("stop_loss_rate", -0.05))
         sl_price = avg_price * (1.0 + sl_rate)
         entry_stage = int(state.get("entry_stage", 0) or 0)
         exit_stage = int(state.get("exit_stage", 0) or 0)
+        rsi_os = float(p.get("rsi_oversold", 30.0))
+        rsi_ob = float(p.get("rsi_overbought", 70.0))
+        ma_n = int(float(p.get("stage2_ma_period", 20) or 0))
+        max_dd = float(p.get("max_add_drawdown", -0.10))
 
         cloud_top = cloud_bottom = None
+        ind = None
         if cached_df is not None and not cached_df.empty:
-            ind = calculate_technical_indicators(cached_df, min_bars=5)
+            work_df = _stitch_live_price_for_indicators(cached_df, current_price, lot.market)
+            ind = calculate_technical_indicators(work_df, min_bars=5)
             if ind is not None and not ind.empty:
                 ct = float(ind["cloud_top"].iloc[-1])
                 cb = float(ind["cloud_bottom"].iloc[-1])
@@ -107,12 +175,13 @@ def compute_lot_guidance(
         elif entry_stage == 0:
             items.append("🕒 추매대기(1단계): RSI≤30 반등 + 3증 충족 시 (1/9)")
         elif entry_stage == 1:
-            ma_n = int(float(p.get("stage2_ma_period", 20) or 0))
             ma_txt = f" + {ma_n}일선 회복" if ma_n > 0 else ""
             items.append(f"🕒 추매대기(2단계): MACD 골든크로스{ma_txt} 시 (2/9)")
         elif entry_stage == 2:
             if cloud_top is not None:
-                items.append(f"🕒 추매대기(3단계): 구름상단 **{_fmt_mkt_price(cloud_top, is_kr)}** 돌파 + 전환선>기준선 시 (6/9)")
+                items.append(
+                    f"🕒 추매대기(3단계): 구름상단 **{_fmt_mkt_price(cloud_top, is_kr)}** 돌파 + 전환선>기준선 시 (6/9)"
+                )
             else:
                 items.append("🕒 추매대기(3단계): 구름상단 돌파 + 전환선>기준선 시 (6/9)")
         else:
@@ -128,10 +197,67 @@ def compute_lot_guidance(
             # Cloud-bottom full exit only applies after the Stage 3 cloud-breakout entry
             items.append(f"🕒 매도대기{sell_txt} · 구름하단 청산은 3단계 매수 후 적용")
         elif cloud_bottom is not None:
-            items.append(f"🕒 매도대기{sell_txt} · 구름하단 **{_fmt_mkt_price(cloud_bottom, is_kr)}**")
+            items.append(
+                f"🕒 매도대기{sell_txt} · 구름하단 **{_fmt_mkt_price(cloud_bottom, is_kr)}**{_fmt_gap_from_curr(current_price, cloud_bottom)}"
+            )
         else:
             items.append(f"🕒 매도대기{sell_txt} · 구름하단 이탈")
-        items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_rate*100:.1f}%)")
+        items.append(f"🛑 손절: **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_rate*100:.1f}%{_fmt_gap_from_curr(current_price, sl_price)})")
+
+        if has_live:
+            eff_entry_stage = entry_stage if entry_stage > 0 else 1
+            if exit_stage < 3 and pnl_rate <= sl_rate:
+                live_status = ("🚨 손절 전량매도 도달", "danger")
+            elif exit_stage < 3 and eff_entry_stage >= 3 and cloud_bottom is not None and curr_px < cloud_bottom:
+                live_status = ("🚨 구름하단 이탈 전량매도", "danger")
+            elif ind is not None and len(ind) >= 2:
+                last = ind.iloc[-1]
+                prev = ind.iloc[-2]
+                curr_rsi = float(last["rsi14"])
+                prev_rsi = float(prev["rsi14"])
+                macd_hist = float(last["macd_hist"])
+                prev_macd_hist = float(prev["macd_hist"])
+                tenkan = float(last["tenkan_sen"])
+                kijun = float(last["kijun_sen"])
+                recent_max_rsi = float(ind["rsi14"].tail(6).iloc[:-1].max())
+
+                macd_cross_down = prev_macd_hist >= 0.0 and macd_hist < 0.0
+                macd_stayed_neg = (
+                    eff_entry_stage >= 2
+                    and macd_hist < 0.0
+                    and exit_stage < 2
+                    and float(ind["macd_hist"].tail(10).max()) > 0.0
+                )
+                stage2_macd = macd_cross_down or macd_stayed_neg
+                stage1_rsi = (recent_max_rsi >= rsi_ob and curr_rsi < rsi_ob) or (
+                    pnl_rate >= 0.03 and recent_max_rsi >= (rsi_ob - 5.0) and curr_rsi < prev_rsi and curr_px < tenkan
+                )
+
+                if exit_stage < 2 and stage2_macd:
+                    live_status = ("🔴 2차 분할매도 도달 (MACD)", "warn")
+                elif exit_stage < 1 and stage1_rsi:
+                    live_status = ("🔴 1차 분할매도 도달 (RSI)", "warn")
+                elif exit_stage == 0 and entry_stage < 3:
+                    dd_ok = (entry_stage == 0) or (pnl_rate >= max_dd)
+                    if entry_stage == 0:
+                        s1_ok = ((prev_rsi <= rsi_os) and (curr_rsi > rsi_os)) or (
+                            (curr_rsi <= rsi_os + 2.0) and (curr_rsi > prev_rsi)
+                        )
+                        if s1_ok:
+                            live_status = ("🟢 1단계 매수 조건 충족", "buy")
+                    elif entry_stage == 1:
+                        ma_ok = True
+                        if ma_n > 0:
+                            ma_val = ind["close"].rolling(window=ma_n, min_periods=ma_n).mean().iloc[-1]
+                            ma_ok = (not pd.isna(ma_val)) and (curr_px >= float(ma_val))
+                        if macd_hist > 0.0 and macd_hist >= prev_macd_hist and ma_ok and dd_ok:
+                            live_status = ("🟢 2단계 추매 조건 충족", "buy")
+                    elif entry_stage == 2:
+                        if cloud_top is not None and curr_px > cloud_top and tenkan > kijun and dd_ok:
+                            live_status = ("🟢 3단계 추매 조건 충족", "buy")
+
+            if live_status is None:
+                live_status = ("🔵 보유 유지", "neutral")
 
     elif algo_id == "us_infinite_buying":
         from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
@@ -144,13 +270,12 @@ def compute_lot_guidance(
         )
         division = rt["division_count"]
         target_roi = rt["target_roi"]
-        max_loc_prem = rt["max_loc_premium_ratio"]
         curr_round = rt["t_val"]
-        ref_curr = rt["current_price"]
         is_rev = rt["reverse"]
+        was_rev = str(state.get("v4_mode", "NORMAL") or "NORMAL").upper() == "REVERSE"
         cash = rt["cash"]
         if not rt["has_pos"]:
-            return items
+            return items, None
 
         if is_rev:
             first_done = rt["reverse_first_sell_done"]
@@ -161,6 +286,11 @@ def compute_lot_guidance(
             items.append(
                 f"📈 일반모드 복귀: **>{_fmt_usd(recovery_px)}** (평단 -{target_roi*100:.0f}%, T≤{division-1}) · 잔금 **{_fmt_usd(cash)}**"
             )
+            if has_live:
+                if not first_done:
+                    live_status = (f"🟠 리버스 1일차 매도 필요 ({sell_qty}주)", "warn")
+                else:
+                    live_status = ("🔁 리버스모드 진행 중", "info")
         else:
             star_pct = rt["star_pct"]
             star_point = rt["star_point"]
@@ -188,11 +318,53 @@ def compute_lot_guidance(
                     f"🟢 추가매수 LOC(T={curr_round:g}/{division} · 1회 ${one_round:,.0f}): 별지점(☆{star_pct:+.2f}%) **${star_buy:,.2f}**"
                 )
 
+            if has_live:
+                if was_rev:
+                    live_status = ("🟢 일반모드 복귀 조건 충족", "buy")
+                elif curr_px >= target_price:
+                    live_status = ("🔴 익절가 도달 (지정가 매도 구간)", "warn")
+                elif quarter_qty > 0 and curr_px >= star_point:
+                    live_status = ("🟠 별지점 상회 (쿼터 1/4 매도 구간)", "warn")
+                elif curr_px <= star_buy:
+                    live_status = ("🟢 별지점 이하 (LOC 추매 구간)", "buy")
+                else:
+                    live_status = ("🔵 보유 유지 (LOC·지정가 대기)", "neutral")
+
     else:
         # manual or unregistered algorithm -> global hard stop-loss only
         hard_sl_price = avg_price * (1.0 + float(global_hard_stop_loss_pct))
-        items.append(f"🛑 공통 강제손절: **{_fmt_mkt_price(hard_sl_price, is_kr)}** ({global_hard_stop_loss_pct*100:.1f}%)")
+        items.append(
+            f"🛑 공통 강제손절: **{_fmt_mkt_price(hard_sl_price, is_kr)}** ({global_hard_stop_loss_pct*100:.1f}%{_fmt_gap_from_curr(current_price, hard_sl_price)})"
+        )
+        if has_live:
+            if pnl_rate <= float(global_hard_stop_loss_pct):
+                live_status = ("🚨 공통 강제손절 도달", "danger")
+            else:
+                live_status = ("🔵 보유 유지", "neutral")
 
+    return items, live_status
+
+
+def compute_lot_guidance(
+    lot: Lot,
+    avg_price: float,
+    current_price: Optional[float],
+    algo_configs: Dict[str, Dict[str, Any]],
+    global_hard_stop_loss_pct: float = -0.15,
+    cached_df: Optional[pd.DataFrame] = None,
+) -> List[str]:
+    """
+    Compute compact, algorithm-specific sell / add-buy price guidance badges for an OPEN lot.
+    Uses only lot state, algorithm params, live price, and optional locally cached OHLCV (0 API calls).
+    """
+    items, _ = compute_lot_guidance_with_status(
+        lot=lot,
+        avg_price=avg_price,
+        current_price=current_price,
+        algo_configs=algo_configs,
+        global_hard_stop_loss_pct=global_hard_stop_loss_pct,
+        cached_df=cached_df,
+    )
     return items
 
 
@@ -266,6 +438,16 @@ def format_current_price_display(
     return price_text, change_text, color
 
 
+def _render_status_badge_html(live_status: Tuple[str, str]) -> str:
+    label, tone = live_status
+    fg, bg, border = _STATUS_BADGE_STYLES.get(tone, _STATUS_BADGE_STYLES["neutral"])
+    return (
+        f'<span style="display:inline-block;padding:1px 8px;border-radius:999px;'
+        f'font-size:0.78rem;font-weight:600;color:{fg};background:{bg};'
+        f'border:1px solid {border};line-height:1.5;">{label}</span>'
+    )
+
+
 def render_lot_card(
     lot: Lot,
     metrics: LotMetrics,
@@ -276,6 +458,7 @@ def render_lot_card(
     guidance_items: Optional[List[str]] = None,
     day_change: Optional[float] = None,
     day_change_pct: Optional[float] = None,
+    live_status: Optional[Tuple[str, str]] = None,
 ) -> None:
     eval_price = current_price if (current_price and current_price > 0) else metrics.avg_price
     unrealized_pnl = (eval_price - metrics.avg_price) * metrics.remaining_qty
@@ -319,6 +502,7 @@ def render_lot_card(
         )
         pnl_txt = f"{pnl_fmt.format(unrealized_pnl)} ({unrealized_pct:+.2f}%)" if has_live else "-"
 
+        status_html = _render_status_badge_html(live_status) if live_status else ""
         st.markdown(
             f"""
             <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:baseline;font-size:0.86rem;line-height:1.4;margin:2px 0 4px 0;">
@@ -327,6 +511,7 @@ def render_lot_card(
                 <span><span style="color:#6b7280;">현재가</span> {curr_html}</span>
                 <span><span style="color:#6b7280;">평가손익</span> <b style="color:{pnl_color};">{pnl_txt}</b></span>
                 <span><span style="color:#6b7280;">실현손익</span> <b>{pnl_fmt.format(metrics.realized_pnl)}</b></span>
+                {status_html}
             </div>
             """,
             unsafe_allow_html=True,
