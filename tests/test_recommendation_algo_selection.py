@@ -304,7 +304,10 @@ def test_checkbox_autosave_sheet_error_does_not_crash_tab(tmp_path: Path, monkey
     )
     services = AppServices(ctx=ctx, sheet=sheet, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
 
+    calls = {"n": 0}
+
     def _boom(_enabled_map):
+        calls["n"] += 1
         raise SheetQuotaError("429 quota exceeded")
 
     monkeypatch.setattr(sheet, "save_algorithm_enabled_states", _boom)
@@ -327,6 +330,77 @@ def test_checkbox_autosave_sheet_error_does_not_crash_tab(tmp_path: Path, monkey
     assert any("저장하지 못했습니다" in e.value for e in at.error)
     assert len(at.text_input) == 1
     assert len(at.button) == 2
+    assert calls["n"] == 1
+
+    # Later reruns with the same (failed) selection do NOT retry the Sheet write (review #1)
+    at.text_input[0].set_value("005930").run()
+    assert not at.exception
+    assert calls["n"] == 1
+    assert not at.error
+
+    # Run click must not save the algorithm selection a second time (review #2, #7)
+    run_btn = next(b for b in at.button if "실행" in b.label)
+    run_btn.click().run()
+    assert not at.exception
+    assert calls["n"] == 1
+
+    # Explicit save button retries once
+    save_btn = next(b for b in at.button if "저장" in b.label)
+    save_btn.click().run()
+    assert not at.exception
+    assert calls["n"] == 2
+    assert sum("저장하지 못했습니다" in e.value for e in at.error) == 1
+
+
+def test_toggle_then_run_saves_once_and_watchlist_error_does_not_crash(tmp_path: Path, monkeypatch) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    from core.notifier.telegram import TelegramNotifier
+    from core.sheets.user_sheet_manager import SheetQuotaError
+    from ui.auth import AppServices
+
+    ctx, sheet = _setup(tmp_path, "ui_once")
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path / "c_once"),
+        kis_client=None,
+        fdr_reader=lambda *a: _df([10000.0] * 40),
+    )
+    services = AppServices(ctx=ctx, sheet=sheet, kis=None, data_provider=provider, notifier=TelegramNotifier("", ""))
+
+    calls = {"n": 0}
+    real_save = sheet.save_algorithm_enabled_states
+
+    def _count(enabled_map):
+        calls["n"] += 1
+        return real_save(enabled_map)
+
+    def _boom_setting(*_a, **_k):
+        raise SheetQuotaError("429 quota exceeded")
+
+    monkeypatch.setattr(sheet, "save_algorithm_enabled_states", _count)
+    monkeypatch.setattr(sheet, "save_setting", _boom_setting)
+
+    def _app():
+        import importlib
+        import streamlit as st
+
+        rec_mod = importlib.import_module("ui.pages.2_recommendations")
+        rec_mod._render_kr_screening_tab(st.session_state["_test_services"])
+
+    at = AppTest.from_function(_app, default_timeout=60)
+    at.session_state["_test_services"] = services
+    at.run()
+    assert calls["n"] == 0  # unchanged selection -> no Sheet write on render
+
+    # Toggle + changed watchlist + Run in the same rerun: algorithm save happens exactly once,
+    # and a watchlist save quota error is shown instead of crashing the tab (review #3)
+    at.checkbox[0].set_value(False)
+    at.text_input[0].set_value("005930")
+    run_btn = next(b for b in at.button if "실행" in b.label)
+    run_btn.click().run()
+    assert not at.exception
+    assert calls["n"] == 1
+    assert any("종목 목록을 개인 Sheet에 저장하지 못했습니다" in e.value for e in at.error)
 
 
 def test_runner_empty_selected_algo_ids_raises_and_all_disabled_adds_note(tmp_path: Path) -> None:

@@ -301,10 +301,13 @@ def _run_market_screening(
         )
     elif market == Market.KR and fund_provider is None and any(_requires_three_up(a) for a in algos):
         status = str(getattr(data_provider, "fundamental_status", "") or "DART_API_KEY 미설정")
-        result.setdefault("notes", []).append(
+        dart_note = (
             f"3증(증수·증익·증배) 데이터를 사용할 수 없어 후지모토 1:2:6 매수 신호를 보류했습니다 ({status}). "
             "Streamlit Secrets 최상단(어떤 [섹션] 헤더보다 위)에 DART_API_KEY를 넣고 브라우저를 새로고침하세요."
         )
+        result.setdefault("notes", []).append(dart_note)
+        # Tag the DART note so the UI can treat only this one as stale once DART gets connected
+        result["fundamental_unavailable_note"] = dart_note
     _emit(1.0, "스크리닝 완료")
     return result
 

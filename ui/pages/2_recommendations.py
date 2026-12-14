@@ -71,11 +71,27 @@ def _visible_result(result):
     visible["diagnostics"] = list(result.get("diagnostics", []))
     if "selected_algo_ids" in result:
         visible["selected_algo_ids"] = list(result.get("selected_algo_ids", []))
+    if "fundamental_unavailable_note" in result:
+        visible["fundamental_unavailable_note"] = result["fundamental_unavailable_note"]
     return visible
 
 
 def _algo_checkbox_key(user_id: str, algo_id: str) -> str:
     return f"rec_algo_{user_id}_{algo_id}"
+
+
+def _algo_save_failed_key(user_id: str, scope: str) -> str:
+    return f"rec_algo_save_failed_{user_id}_{scope}"
+
+
+def _try_save_setting(services: AppServices, key: str, value: str) -> bool:
+    """Persist a single setting to the personal Sheet without crashing fragment rendering."""
+    try:
+        services.sheet.save_setting(key, value)
+        return True
+    except Exception as exc:
+        st.error(f"⚠️ 종목 목록을 개인 Sheet에 저장하지 못했습니다 (잠시 후 다시 시도해 주세요): {exc}")
+        return False
 
 
 def _try_save_algorithm_states(services: AppServices, enabled_map: dict[str, bool]) -> bool:
@@ -88,13 +104,65 @@ def _try_save_algorithm_states(services: AppServices, enabled_map: dict[str, boo
         return False
 
 
-def _render_algorithm_selector(services: AppServices, algos: list) -> tuple[list[str], dict[str, bool]]:
+class AlgoSelection:
+    """Result of the algorithm selector for one rerun."""
+
+    def __init__(self, selected_ids: list[str], current_map: dict[str, bool], saved_map: dict[str, bool],
+                 save_result: bool | None, failed_key: str) -> None:
+        self.selected_ids = selected_ids
+        self.current_map = current_map
+        self.saved_map = saved_map
+        self.save_result = save_result  # None = no save attempted this rerun
+        self.failed_key = failed_key
+
+    @property
+    def dirty(self) -> bool:
+        return self.current_map != self.saved_map
+
+
+def _save_selection(services: AppServices, sel: AlgoSelection) -> bool:
+    """Save the selection (explicit save button). Reuses this rerun's auto-save result instead of saving twice."""
+    if sel.save_result is not None:
+        return sel.save_result
+    if not sel.dirty:
+        return True
+    ok = _try_save_algorithm_states(services, sel.current_map)
+    if ok:
+        st.session_state.pop(sel.failed_key, None)
+    else:
+        st.session_state[sel.failed_key] = dict(sel.current_map)
+    sel.save_result = ok
+    return ok
+
+
+def _report_save(services: AppServices, setting_key: str, symbols: list[str], sel: AlgoSelection, label: str) -> None:
+    """Explicit '종목·알고리즘 저장' handler: always tries the watchlist, saves algorithms only when 1+ selected."""
+    syms_ok = _try_save_setting(services, setting_key, ",".join(symbols))
+    if not sel.selected_ids:
+        if syms_ok:
+            st.success(f"✅ {label} 스크리닝 종목({len(symbols)}개)이 개인 Sheet에 저장되었습니다.")
+        st.warning("알고리즘이 선택되지 않아 알고리즘 설정은 저장하지 않았습니다.")
+        return
+    algos_ok = _save_selection(services, sel)
+    if syms_ok and algos_ok:
+        st.success(
+            f"✅ {label} 스크리닝 종목({len(symbols)}개) 및 선택 알고리즘({len(sel.selected_ids)}개)이 개인 Sheet에 저장되었습니다."
+        )
+    elif syms_ok:
+        st.success(f"✅ {label} 스크리닝 종목({len(symbols)}개)은 개인 Sheet에 저장되었습니다.")
+    elif algos_ok:
+        st.success(f"✅ 선택 알고리즘({len(sel.selected_ids)}개)은 개인 Sheet에 저장되었습니다.")
+
+
+def _render_algorithm_selector(services: AppServices, algos: list, scope: str) -> AlgoSelection:
     """
-    Render multi-select checkboxes for screening algorithms and persist changes to the personal Sheet.
-    Returns (selected_algo_ids, current_enabled_map).
+    Render multi-select checkboxes for screening algorithms and auto-persist changes to the personal Sheet.
+    A failed auto-save is not retried on later reruns until the selection changes (avoids hammering a
+    throttled Sheets API); the explicit save button always retries.
     """
+    failed_key = _algo_save_failed_key(services.ctx.user_id, scope)
     if not algos:
-        return [], {}
+        return AlgoSelection([], {}, {}, None, failed_key)
 
     algo_cfgs = services.sheet.load_algorithm_configs()
     saved_map: dict[str, bool] = {
@@ -118,15 +186,28 @@ def _render_algorithm_selector(services: AppServices, algos: list) -> tuple[list
         current_map[algo.id] = bool(checked)
 
     selected_ids = [algo.id for algo in algos if current_map[algo.id]]
-    if selected_ids and current_map != saved_map:
-        _try_save_algorithm_states(services, current_map)
-    elif not selected_ids:
-        st.warning(
-            "매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요. "
-            "(모두 해제된 상태는 저장되지 않으며, 새로고침 시 이전 저장 상태로 복원됩니다.)"
-        )
+    sel = AlgoSelection(selected_ids, current_map, saved_map, None, failed_key)
 
-    return selected_ids, current_map
+    if not sel.dirty:
+        st.session_state.pop(failed_key, None)
+    elif selected_ids:
+        if st.session_state.get(failed_key) == current_map:
+            st.caption("⚠️ 이 알고리즘 선택은 아직 저장되지 않았습니다. '💾 종목·알고리즘 저장'으로 다시 시도할 수 있습니다.")
+        else:
+            _save_selection(services, sel)
+
+    if not selected_ids:
+        if any(saved_map.values()):
+            st.warning(
+                "매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요. "
+                "(모두 해제된 상태는 저장되지 않으며, 새로고침 시 이전 저장 상태로 복원됩니다.)"
+            )
+        else:
+            st.warning(
+                "모든 알고리즘이 비활성 상태입니다. 매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요."
+            )
+
+    return sel
 
 
 @st.fragment
@@ -139,7 +220,8 @@ def _render_kr_screening_tab(services: AppServices) -> None:
 
     # Multi-select KR screening algorithms with auto-generated tooltips (R3.2), persisted per user
     kr_algos = default_registry.list_all(market=Market.KR)
-    selected_kr_algos, kr_enabled_map = _render_algorithm_selector(services, kr_algos)
+    kr_sel = _render_algorithm_selector(services, kr_algos, "kr")
+    selected_kr_algos = kr_sel.selected_ids
 
     raw_settings = services.sheet.load_raw_settings()
     saved_kr_syms = raw_settings.get("kr_watchlist", DEFAULT_KR_WATCHLIST)
@@ -163,17 +245,7 @@ def _render_kr_screening_tab(services: AppServices) -> None:
         if not symbols:
             st.warning("종목코드를 1개 이상 입력해 주세요.")
         else:
-            services.sheet.save_setting("kr_watchlist", ",".join(symbols))
-            if selected_kr_algos:
-                if _try_save_algorithm_states(services, kr_enabled_map):
-                    st.success(
-                        f"✅ 국내 스크리닝 종목({len(symbols)}개) 및 선택 알고리즘({len(selected_kr_algos)}개)이 개인 Sheet에 저장되었습니다."
-                    )
-                else:
-                    st.success(f"✅ 국내 스크리닝 종목({len(symbols)}개)은 개인 Sheet에 저장되었습니다.")
-            else:
-                st.success(f"✅ 국내 스크리닝 종목({len(symbols)}개)이 개인 Sheet에 저장되었습니다.")
-                st.warning("알고리즘이 선택되지 않아 알고리즘 설정은 저장하지 않았습니다.")
+            _report_save(services, "kr_watchlist", symbols, kr_sel, "국내")
 
     if run_kr_clicked:
         symbols = _parse_symbols(watchlist_input)
@@ -184,8 +256,8 @@ def _render_kr_screening_tab(services: AppServices) -> None:
         else:
             normalized_kr = ",".join(symbols)
             if normalized_kr != saved_kr_syms:
-                services.sheet.save_setting("kr_watchlist", normalized_kr)
-            _try_save_algorithm_states(services, kr_enabled_map)
+                _try_save_setting(services, "kr_watchlist", normalized_kr)
+            # Algorithm selection is auto-saved by the selector in this same rerun; no second save here
             progress_slot = st.empty()
             progress_bar = progress_slot.progress(
                 0.0, text=f"1/3 단계 · 주가 데이터 로드 준비 중 (0/{len(symbols)}종목)"
@@ -212,11 +284,13 @@ def _render_kr_screening_tab(services: AppServices) -> None:
             and set(result["selected_algo_ids"]) != set(selected_kr_algos)
         ):
             st.info("ℹ️ 선택한 알고리즘이 변경되었습니다. 변경된 조합으로 결과를 보려면 국내 추천 스크리닝을 다시 실행하세요.")
-        if getattr(services.data_provider, "fundamental_provider", None) is not None and result.get("notes"):
-            # Stored result predates the DART connection -> stale warning, ask for a fresh run
-            st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
-        else:
-            for note in result.get("notes", []):
+        dart_note = result.get("fundamental_unavailable_note")
+        dart_now_connected = getattr(services.data_provider, "fundamental_provider", None) is not None
+        for note in result.get("notes", []):
+            if dart_note and note == dart_note and dart_now_connected:
+                # Stored result predates the DART connection -> only this note is stale, ask for a fresh run
+                st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
+            else:
                 st.warning(f"⚠️ {note}")
         st.subheader(f"🔴 매도 / 청산 제안 ({len(result['sell'])}건)")
         if not result["sell"]:
@@ -262,7 +336,8 @@ def _render_us_screening_tab(services: AppServices) -> None:
         a for a in default_registry.list_all(market=Market.US)
         if a.id != "us_infinite_buying"
     ]
-    selected_us_algos, us_enabled_map = _render_algorithm_selector(services, us_screen_algos)
+    us_sel = _render_algorithm_selector(services, us_screen_algos, "us")
+    selected_us_algos = us_sel.selected_ids
 
     raw_settings = services.sheet.load_raw_settings()
     saved_us_watchlist = raw_settings.get("us_watchlist", DEFAULT_US_WATCHLIST)
@@ -286,17 +361,7 @@ def _render_us_screening_tab(services: AppServices) -> None:
         if not us_watch_syms:
             st.warning("미국 티커를 1개 이상 입력해 주세요.")
         else:
-            services.sheet.save_setting("us_watchlist", ",".join(us_watch_syms))
-            if selected_us_algos:
-                if _try_save_algorithm_states(services, us_enabled_map):
-                    st.success(
-                        f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개) 및 선택 알고리즘({len(selected_us_algos)}개)이 개인 Sheet에 저장되었습니다."
-                    )
-                else:
-                    st.success(f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개)은 개인 Sheet에 저장되었습니다.")
-            else:
-                st.success(f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개)이 개인 Sheet에 저장되었습니다.")
-                st.warning("알고리즘이 선택되지 않아 알고리즘 설정은 저장하지 않았습니다.")
+            _report_save(services, "us_watchlist", us_watch_syms, us_sel, "미국")
 
     if run_us_scr_clicked:
         us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
@@ -307,8 +372,8 @@ def _render_us_screening_tab(services: AppServices) -> None:
         else:
             normalized_us_watch = ",".join(us_watch_syms)
             if normalized_us_watch != saved_us_watchlist:
-                services.sheet.save_setting("us_watchlist", normalized_us_watch)
-            _try_save_algorithm_states(services, us_enabled_map)
+                _try_save_setting(services, "us_watchlist", normalized_us_watch)
+            # Algorithm selection is auto-saved by the selector in this same rerun; no second save here
             progress_slot = st.empty()
             progress_bar = progress_slot.progress(
                 0.0, text=f"1/3 단계 · 주가 데이터 로드 준비 중 (0/{len(us_watch_syms)}종목)"
@@ -335,6 +400,8 @@ def _render_us_screening_tab(services: AppServices) -> None:
             and set(us_result["selected_algo_ids"]) != set(selected_us_algos)
         ):
             st.info("ℹ️ 선택한 알고리즘이 변경되었습니다. 변경된 조합으로 결과를 보려면 미국 추천 스크리닝을 다시 실행하세요.")
+        for note in us_result.get("notes", []):
+            st.warning(f"⚠️ {note}")
         st.subheader(f"🔴 미국 매도 / 청산 제안 ({len(us_result['sell'])}건)")
         if not us_result["sell"]:
             st.caption("현재 청산 조건에 도달한 미국 보유 건이 없습니다.")
@@ -391,8 +458,8 @@ def _render_us_infinite_tab(services: AppServices) -> None:
         if not us_syms:
             st.warning("티커를 1개 이상 입력해 주세요.")
         else:
-            services.sheet.save_setting("us_infinite_symbols", ",".join(us_syms))
-            st.success(f"✅ 미국 무한매수 티커({len(us_syms)}개)가 개인 Sheet에 저장되었습니다.")
+            if _try_save_setting(services, "us_infinite_symbols", ",".join(us_syms)):
+                st.success(f"✅ 미국 무한매수 티커({len(us_syms)}개)가 개인 Sheet에 저장되었습니다.")
 
     if run_us_clicked:
         us_syms = _parse_symbols(us_syms_str, upper=True)
@@ -401,7 +468,7 @@ def _render_us_infinite_tab(services: AppServices) -> None:
         else:
             normalized_us = ",".join(us_syms)
             if normalized_us != saved_us_syms:
-                services.sheet.save_setting("us_infinite_symbols", normalized_us)
+                _try_save_setting(services, "us_infinite_symbols", normalized_us)
             open_us_lots = {
                 l.symbol.upper(): l
                 for l in services.sheet.load_lots()
