@@ -69,7 +69,48 @@ def _visible_result(result):
     visible = {side: [s for s in result.get(side, []) if not is_signal_consumed(s)] for side in ("buy", "sell")}
     visible["notes"] = list(result.get("notes", []))
     visible["diagnostics"] = list(result.get("diagnostics", []))
+    if "selected_algo_ids" in result:
+        visible["selected_algo_ids"] = list(result.get("selected_algo_ids", []))
     return visible
+
+
+def _algo_checkbox_key(user_id: str, algo_id: str) -> str:
+    return f"rec_algo_{user_id}_{algo_id}"
+
+
+def _render_algorithm_selector(services: AppServices, algos: list) -> tuple[list[str], dict[str, bool]]:
+    """
+    Render multi-select checkboxes for screening algorithms and persist changes to the personal Sheet.
+    Returns (selected_algo_ids, current_enabled_map).
+    """
+    if not algos:
+        return [], {}
+
+    algo_cfgs = services.sheet.load_algorithm_configs()
+    saved_map: dict[str, bool] = {
+        algo.id: bool(algo_cfgs.get(algo.id, {}).get("enabled", True))
+        for algo in algos
+    }
+
+    st.caption("매수 추천 알고리즘 선택 (복수 선택 가능 · 개인 Sheet에 자동 저장 · 보유 종목 매도 점검은 항상 유지)")
+    cols = st.columns(len(algos))
+    current_map: dict[str, bool] = {}
+    for col, algo in zip(cols, algos):
+        checked = col.checkbox(
+            algo.name,
+            value=saved_map[algo.id],
+            key=_algo_checkbox_key(services.ctx.user_id, algo.id),
+            help=build_algorithm_tooltip(algo),
+        )
+        current_map[algo.id] = bool(checked)
+
+    selected_ids = [algo.id for algo in algos if current_map[algo.id]]
+    if selected_ids and current_map != saved_map:
+        services.sheet.save_algorithm_enabled_states(current_map)
+    elif not selected_ids:
+        st.warning("매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요.")
+
+    return selected_ids, current_map
 
 
 @st.fragment
@@ -77,14 +118,12 @@ def _render_kr_screening_tab(services: AppServices) -> None:
     st.caption(
         "1단계에서 FinanceDataReader + 로컬 증분 캐시로 고속 스크리닝(KIS API 0회) 후, "
         "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
-        "여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시되며 독립 매수가 가능합니다."
+        "선택한 알고리즘으로만 매수 추천을 수행하며, 여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시됩니다."
     )
 
-    # Show registered KR algorithms with auto-generated tooltips (R3.2)
+    # Multi-select KR screening algorithms with auto-generated tooltips (R3.2), persisted per user
     kr_algos = default_registry.list_all(market=Market.KR)
-    cols = st.columns(len(kr_algos))
-    for col, algo in zip(cols, kr_algos):
-        col.markdown(f"**{algo.name}** ⓘ", help=build_algorithm_tooltip(algo))
+    selected_kr_algos, kr_enabled_map = _render_algorithm_selector(services, kr_algos)
 
     raw_settings = services.sheet.load_raw_settings()
     saved_kr_syms = raw_settings.get("kr_watchlist", DEFAULT_KR_WATCHLIST)
@@ -95,25 +134,38 @@ def _render_kr_screening_tab(services: AppServices) -> None:
     )
 
     btn_kr_run, btn_kr_save = st.columns([2, 1])
-    run_kr_clicked = btn_kr_run.button("🔍 국내 추천 스크리닝 실행", type="primary", width="stretch")
-    save_kr_clicked = btn_kr_save.button("💾 종목 목록 저장", width="stretch")
+    run_kr_clicked = btn_kr_run.button(
+        "🔍 국내 추천 스크리닝 실행",
+        type="primary",
+        width="stretch",
+        disabled=not selected_kr_algos,
+    )
+    save_kr_clicked = btn_kr_save.button("💾 종목·알고리즘 저장", key="save_kr_scr_btn", width="stretch")
 
     if save_kr_clicked:
         symbols = _parse_symbols(watchlist_input)
         if not symbols:
             st.warning("종목코드를 1개 이상 입력해 주세요.")
+        elif not selected_kr_algos:
+            st.warning("매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요.")
         else:
             services.sheet.save_setting("kr_watchlist", ",".join(symbols))
-            st.success(f"✅ 국내 스크리닝 종목({len(symbols)}개)이 개인 Sheet에 저장되었습니다.")
+            services.sheet.save_algorithm_enabled_states(kr_enabled_map)
+            st.success(
+                f"✅ 국내 스크리닝 종목({len(symbols)}개) 및 선택 알고리즘({len(selected_kr_algos)}개)이 개인 Sheet에 저장되었습니다."
+            )
 
     if run_kr_clicked:
         symbols = _parse_symbols(watchlist_input)
         if not symbols:
             st.warning("종목코드를 1개 이상 입력해 주세요.")
+        elif not selected_kr_algos:
+            st.warning("매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요.")
         else:
             normalized_kr = ",".join(symbols)
             if normalized_kr != saved_kr_syms:
                 services.sheet.save_setting("kr_watchlist", normalized_kr)
+            services.sheet.save_algorithm_enabled_states(kr_enabled_map)
             progress_slot = st.empty()
             progress_bar = progress_slot.progress(
                 0.0, text=f"1/3 단계 · 주가 데이터 로드 준비 중 (0/{len(symbols)}종목)"
@@ -125,6 +177,7 @@ def _render_kr_screening_tab(services: AppServices) -> None:
                     data_provider=services.data_provider,
                     universe_symbols=symbols,
                     include_live_quotes_for_candidates=True,
+                    selected_algo_ids=selected_kr_algos,
                     progress_callback=_make_throttled_progress(progress_bar),
                 )
             finally:
@@ -133,6 +186,12 @@ def _render_kr_screening_tab(services: AppServices) -> None:
 
     result = _visible_result(st.session_state.get("kr_screening_result"))
     if result:
+        if (
+            selected_kr_algos
+            and "selected_algo_ids" in result
+            and set(result["selected_algo_ids"]) != set(selected_kr_algos)
+        ):
+            st.info("ℹ️ 선택한 알고리즘이 변경되었습니다. 변경된 조합으로 결과를 보려면 국내 추천 스크리닝을 다시 실행하세요.")
         if getattr(services.data_provider, "fundamental_provider", None) is not None and result.get("notes"):
             # Stored result predates the DART connection -> stale warning, ask for a fresh run
             st.info("ℹ️ DART가 연결되었습니다. 3증 필터를 적용하려면 국내 추천 스크리닝을 다시 실행하세요.")
@@ -176,17 +235,14 @@ def _render_us_screening_tab(services: AppServices) -> None:
     st.caption(
         "1단계에서 FinanceDataReader + 로컬 증분 캐시로 미국 주식/ETF를 고속 스크리닝(KIS API 0회) 후, "
         "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
-        "여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시되며 독립 매수가 가능합니다."
+        "선택한 알고리즘으로만 매수 추천을 수행하며, 여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시됩니다."
     )
 
     us_screen_algos = [
         a for a in default_registry.list_all(market=Market.US)
         if a.id != "us_infinite_buying"
     ]
-    if us_screen_algos:
-        cols_us = st.columns(len(us_screen_algos))
-        for col, algo in zip(cols_us, us_screen_algos):
-            col.markdown(f"**{algo.name}** ⓘ", help=build_algorithm_tooltip(algo))
+    selected_us_algos, us_enabled_map = _render_algorithm_selector(services, us_screen_algos)
 
     raw_settings = services.sheet.load_raw_settings()
     saved_us_watchlist = raw_settings.get("us_watchlist", DEFAULT_US_WATCHLIST)
@@ -197,25 +253,38 @@ def _render_us_screening_tab(services: AppServices) -> None:
     )
 
     btn_us_scr_run, btn_us_scr_save = st.columns([2, 1])
-    run_us_scr_clicked = btn_us_scr_run.button("🔍 미국 추천 스크리닝 실행", type="primary", width="stretch")
-    save_us_scr_clicked = btn_us_scr_save.button("💾 미국 종목 목록 저장", width="stretch")
+    run_us_scr_clicked = btn_us_scr_run.button(
+        "🔍 미국 추천 스크리닝 실행",
+        type="primary",
+        width="stretch",
+        disabled=not selected_us_algos,
+    )
+    save_us_scr_clicked = btn_us_scr_save.button("💾 종목·알고리즘 저장", key="save_us_scr_btn", width="stretch")
 
     if save_us_scr_clicked:
         us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
         if not us_watch_syms:
             st.warning("미국 티커를 1개 이상 입력해 주세요.")
+        elif not selected_us_algos:
+            st.warning("매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요.")
         else:
             services.sheet.save_setting("us_watchlist", ",".join(us_watch_syms))
-            st.success(f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개)이 개인 Sheet에 저장되었습니다.")
+            services.sheet.save_algorithm_enabled_states(us_enabled_map)
+            st.success(
+                f"✅ 미국 스크리닝 종목({len(us_watch_syms)}개) 및 선택 알고리즘({len(selected_us_algos)}개)이 개인 Sheet에 저장되었습니다."
+            )
 
     if run_us_scr_clicked:
         us_watch_syms = _parse_symbols(us_watchlist_input, upper=True)
         if not us_watch_syms:
             st.warning("미국 티커를 1개 이상 입력해 주세요.")
+        elif not selected_us_algos:
+            st.warning("매수 추천에 사용할 알고리즘을 1개 이상 선택해 주세요.")
         else:
             normalized_us_watch = ",".join(us_watch_syms)
             if normalized_us_watch != saved_us_watchlist:
                 services.sheet.save_setting("us_watchlist", normalized_us_watch)
+            services.sheet.save_algorithm_enabled_states(us_enabled_map)
             progress_slot = st.empty()
             progress_bar = progress_slot.progress(
                 0.0, text=f"1/3 단계 · 주가 데이터 로드 준비 중 (0/{len(us_watch_syms)}종목)"
@@ -227,6 +296,7 @@ def _render_us_screening_tab(services: AppServices) -> None:
                     data_provider=services.data_provider,
                     universe_symbols=us_watch_syms,
                     include_live_quotes_for_candidates=True,
+                    selected_algo_ids=selected_us_algos,
                     progress_callback=_make_throttled_progress(progress_bar),
                 )
             finally:
@@ -235,6 +305,12 @@ def _render_us_screening_tab(services: AppServices) -> None:
 
     us_result = _visible_result(st.session_state.get("us_screening_result"))
     if us_result:
+        if (
+            selected_us_algos
+            and "selected_algo_ids" in us_result
+            and set(us_result["selected_algo_ids"]) != set(selected_us_algos)
+        ):
+            st.info("ℹ️ 선택한 알고리즘이 변경되었습니다. 변경된 조합으로 결과를 보려면 미국 추천 스크리닝을 다시 실행하세요.")
         st.subheader(f"🔴 미국 매도 / 청산 제안 ({len(us_result['sell'])}건)")
         if not us_result["sell"]:
             st.caption("현재 청산 조건에 도달한 미국 보유 건이 없습니다.")

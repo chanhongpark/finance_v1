@@ -572,6 +572,30 @@ class UserSheetManager:
     def save_algorithm_config(self, algo_id: str, enabled: bool, params: Dict[str, Any]) -> None:
         configs = self.load_algorithm_configs(use_cache=False)
         configs[algo_id] = {"enabled": bool(enabled), "params": dict(params)}
+        self._write_algorithm_configs(configs)
+
+    def save_algorithm_enabled_states(self, enabled_map: Dict[str, bool]) -> None:
+        """Batch-update `enabled` flags for multiple algorithms while preserving existing params."""
+        if not enabled_map:
+            return
+        configs = self.load_algorithm_configs(use_cache=False)
+        changed = False
+        for algo_id, enabled in enabled_map.items():
+            aid = str(algo_id).strip()
+            if not aid:
+                continue
+            existing = configs.get(aid)
+            new_enabled = bool(enabled)
+            if existing is None or existing.get("enabled") != new_enabled:
+                configs[aid] = {
+                    "enabled": new_enabled,
+                    "params": dict(existing.get("params", {})) if existing else {},
+                }
+                changed = True
+        if changed:
+            self._write_algorithm_configs(configs)
+
+    def _write_algorithm_configs(self, configs: Dict[str, Dict[str, Any]]) -> None:
         ts = utc_now_iso()
         headers = SHEET_SCHEMAS["Algorithms"]
         rows = [

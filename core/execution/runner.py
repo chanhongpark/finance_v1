@@ -31,12 +31,13 @@ def _run_market_screening(
     universe_symbols: Sequence[str],
     include_live_quotes_for_candidates: bool = True,
     exclude_algo_ids: Sequence[str] = (),
+    selected_algo_ids: Optional[Sequence[str]] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
-) -> Dict[str, List[Signal]]:
+) -> Dict[str, Any]:
     """
     Two-stage market screening (R13, R14, R15 + API minimization):
     - Stage 1: Fetch OHLCV for entire universe via FinanceDataReader + local cache (0 KIS API calls).
-      Evaluate all enabled algorithms for `market` independently (duplicate recommendations allowed).
+      Evaluate selected (or enabled) algorithms for `market` independently (duplicate recommendations allowed).
     - Stage 2: Only for candidate symbols & OPEN lots in `market`, fetch KIS live quote and
       re-evaluate for final buy/sell signals.
     """
@@ -54,10 +55,17 @@ def _run_market_screening(
     norm_universe = list(dict.fromkeys(norm_universe))
 
     algo_configs = sheet_manager.load_algorithm_configs()
-    algos = [
-        algo for algo in default_registry.list_all(market=market)
-        if algo.id not in excluded and algo_configs.get(algo.id, {}).get("enabled", True)
-    ]
+    if selected_algo_ids is not None:
+        selected_set = {str(aid).strip() for aid in selected_algo_ids if str(aid).strip()}
+        algos = [
+            algo for algo in default_registry.list_all(market=market)
+            if algo.id not in excluded and algo.id in selected_set
+        ]
+    else:
+        algos = [
+            algo for algo in default_registry.list_all(market=market)
+            if algo.id not in excluded and algo_configs.get(algo.id, {}).get("enabled", True)
+        ]
 
     open_lots = [
         l for l in sheet_manager.load_lots()
@@ -266,7 +274,11 @@ def _run_market_screening(
         buy_signals = [s for s in buy_signals if _not_pending(s)]
         sell_signals = [s for s in sell_signals if _not_pending(s)]
 
-    result: Dict[str, List[Any]] = {"buy": buy_signals, "sell": sell_signals}
+    result: Dict[str, Any] = {
+        "buy": buy_signals,
+        "sell": sell_signals,
+        "selected_algo_ids": [a.id for a in algos],
+    }
     result["diagnostics"] = _build_screening_report(norm_universe, ohlcv_map, algos, diag_map, live_stitched)
     def _requires_three_up(algo: Any) -> bool:
         val = algo.merge_params(algo_configs.get(algo.id, {}).get("params", {})).get("require_three_up", False)
@@ -330,8 +342,9 @@ def run_kr_screening(
     data_provider: HybridMarketDataProvider,
     universe_symbols: Sequence[str],
     include_live_quotes_for_candidates: bool = True,
+    selected_algo_ids: Optional[Sequence[str]] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
-) -> Dict[str, List[Signal]]:
+) -> Dict[str, Any]:
     """Two-stage KR screening (월간추세 · 컵앤핸들 · 후지모토 1:2:6)."""
     return _run_market_screening(
         market=Market.KR,
@@ -340,6 +353,7 @@ def run_kr_screening(
         data_provider=data_provider,
         universe_symbols=universe_symbols,
         include_live_quotes_for_candidates=include_live_quotes_for_candidates,
+        selected_algo_ids=selected_algo_ids,
         progress_callback=progress_callback,
     )
 
@@ -350,8 +364,9 @@ def run_us_screening(
     data_provider: HybridMarketDataProvider,
     universe_symbols: Sequence[str],
     include_live_quotes_for_candidates: bool = True,
+    selected_algo_ids: Optional[Sequence[str]] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
-) -> Dict[str, List[Signal]]:
+) -> Dict[str, Any]:
     """Two-stage US screening (월간추세 · 컵앤핸들 · 후지모토 1:2:6, excluding infinite buying)."""
     return _run_market_screening(
         market=Market.US,
@@ -361,6 +376,7 @@ def run_us_screening(
         universe_symbols=universe_symbols,
         include_live_quotes_for_candidates=include_live_quotes_for_candidates,
         exclude_algo_ids=("us_infinite_buying",),
+        selected_algo_ids=selected_algo_ids,
         progress_callback=progress_callback,
     )
 

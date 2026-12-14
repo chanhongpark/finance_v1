@@ -186,6 +186,8 @@ def _clear_user_session_state() -> None:
     """Clear per-user cached UI state when switching accounts or logging out."""
     for key in _USER_SCOPED_SESSION_KEYS:
         st.session_state.pop(key, None)
+    for key in [k for k in list(st.session_state.keys()) if str(k).startswith("rec_algo_")]:
+        st.session_state.pop(key, None)
 
 
 def render_logout_button() -> None:

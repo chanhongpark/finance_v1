@@ -245,6 +245,7 @@ def _render_algorithm_expander(
 
             if st.form_submit_button(f"{algo.name} 설정 저장"):
                 services.sheet.save_algorithm_config(algo.id, enabled=enabled, params=updated_params)
+                st.session_state.pop(f"rec_algo_{services.ctx.user_id}_{algo.id}", None)
                 if algo.id == "us_infinite_buying" and sym_configs_out:
                     lots_to_sync = []
                     for sym, sc in sym_configs_out.items():
