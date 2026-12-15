@@ -145,8 +145,13 @@ def test_kis_client_rate_limits_and_persistent_us_exchange_cache(tmp_path: Path,
 
     mock_client = KISClient(mock_ctx)
     live_client = KISClient(live_ctx)
-    assert mock_client.rate_limiter.min_interval == pytest.approx(0.5)   # 2.0 req/s
-    assert live_client.rate_limiter.min_interval == pytest.approx(0.1)   # 10.0 req/s
+    assert mock_client.rate_limiter.min_interval == pytest.approx(0.5)    # 2.0 req/s
+    assert live_client.rate_limiter.min_interval == pytest.approx(0.125)  # 8.0 req/s
+
+    # Two KISClient instances sharing the same (app_key, is_mock) share one rate limiter
+    live_client_dup = KISClient(live_ctx)
+    assert live_client_dup.rate_limiter is live_client.rate_limiter
+    assert mock_client.rate_limiter is not live_client.rate_limiter
 
     # First client discovers SPY is on AMS after trying NAS -> NYS -> AMS
     live_client._access_token = "tok"
@@ -173,7 +178,7 @@ def test_kis_client_rate_limits_and_persistent_us_exchange_cache(tmp_path: Path,
             return _Resp({"output": {"last": "500.25", "base": "498.00"}})
         return _Resp({"output": {"last": ""}})
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(live_client._session, "get", fake_get)
     q1 = live_client.get_current_price("SPY", market="US")
     assert q1 is not None and q1["exchange"] == "AMS"
     assert calls_first == ["NAS", "NYS", "AMS"]
@@ -188,7 +193,7 @@ def test_kis_client_rate_limits_and_persistent_us_exchange_cache(tmp_path: Path,
         calls_second.append(params["EXCD"])
         return _Resp({"output": {"last": "501.00", "base": "498.00"}})
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get_2)
+    monkeypatch.setattr(live_client_2._session, "get", fake_get_2)
     q2 = live_client_2.get_current_price("SPY", market="US")
     assert q2 is not None and q2["exchange"] == "AMS"
     assert calls_second == ["AMS"]
@@ -214,7 +219,7 @@ def test_kis_client_token_lock_prevents_concurrent_issuance(tmp_path: Path, monk
             post_count += 1
         return _TokResp()
 
-    monkeypatch.setattr("core.kis.client.requests.post", fake_post)
+    monkeypatch.setattr(client._session, "post", fake_post)
 
     results: List[str] = []
     threads = [threading.Thread(target=lambda: results.append(client.get_access_token())) for _ in range(5)]
@@ -266,3 +271,42 @@ def test_runner_stage2_parallel_quotes_emit_progress_on_main_thread(tmp_path: Pa
 
     assert "diagnostics" in res
     assert callback_tids and all(tid == main_tid for tid in callback_tids)
+
+
+def test_duplicate_header_raises_and_ledger_ttl_is_shorter(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Duplicate header"):
+        GSpreadBackend._values_matrix_to_records([["lot_id", "note", "note"], ["1", "a", "b"]], tab_name="Lots")
+
+    ctx = UserContext("u_ttl", UserCredentials(), "s_ttl", base_data_dir=tmp_path / "data")
+    mgr = UserSheetManager(ctx, backend=InMemorySheetBackend("s_ttl"), cache_ttl_seconds=180.0, ledger_cache_ttl_seconds=45.0)
+    assert mgr._ttl_for_tab("Lots") == 45.0
+    assert mgr._ttl_for_tab("Fills") == 45.0
+    assert mgr._ttl_for_tab("PendingOrders") == 45.0
+    assert mgr._ttl_for_tab("Settings") == 180.0
+    assert mgr._ttl_for_tab("Algorithms") == 180.0
+
+
+def test_reserved_shared_user_id_is_blocked() -> None:
+    from core.context import sanitize_user_id
+
+    for bad in ("shared", "SHARED", " Shared "):
+        with pytest.raises(ValueError, match="reserved"):
+            sanitize_user_id(bad)
+
+
+def test_kr_closed_market_bucket_separates_mid_gap_from_post_close() -> None:
+    import importlib
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    dash = importlib.import_module("ui.pages.1_dashboard")
+    kst = ZoneInfo("Asia/Seoul")
+
+    b_pre = dash._closed_market_bucket("KR", now_dt=datetime(2026, 12, 15, 8, 30, tzinfo=kst))
+    b_gap = dash._closed_market_bucket("KR", now_dt=datetime(2026, 12, 15, 15, 35, tzinfo=kst))
+    b_post = dash._closed_market_bucket("KR", now_dt=datetime(2026, 12, 15, 20, 30, tzinfo=kst))
+
+    assert b_pre == "2026-12-15_pre"
+    assert b_gap == "2026-12-15_mid_gap"
+    assert b_post == "2026-12-15_post"
+    assert len({b_pre, b_gap, b_post}) == 3

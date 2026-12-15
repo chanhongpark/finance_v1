@@ -670,7 +670,7 @@ def test_kis_inquire_us_buyable_cash_resolves_amex_for_soxl(tmp_path: Path, monk
             resp.json.return_value = {"rt_cd": "1", "msg_cd": "EGW", "msg1": "wrong exchange"}
         return resp
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
     assert client.inquire_us_buyable_cash(symbol="SOXL", price=40.0) == pytest.approx(1234.56)
     assert seen_exchanges == ["AMEX"]
 

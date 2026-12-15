@@ -288,11 +288,21 @@ class GSpreadBackend(SheetBackend):
                     self._headers_cache[tab_name] = list(existing)
 
     @staticmethod
-    def _values_matrix_to_records(values: List[List[Any]]) -> List[Dict[str, Any]]:
-        """Convert raw Sheets 2D values array into list of string-preserved dicts (matching get_all_records)."""
+    def _values_matrix_to_records(values: List[List[Any]], tab_name: str = "") -> List[Dict[str, Any]]:
+        """
+        Convert raw Sheets 2D values array into list of string-preserved dicts.
+        Raises ValueError on duplicate non-empty headers (matching gspread get_all_records safety).
+        """
         if not values or len(values) < 2:
             return []
         headers = [str(h) for h in values[0]]
+        seen_headers: Set[str] = set()
+        for h in headers:
+            if not h:
+                continue
+            if h in seen_headers:
+                raise ValueError(f"Duplicate header '{h}' in worksheet '{tab_name or '?'}'")
+            seen_headers.add(h)
         records: List[Dict[str, Any]] = []
         for raw_row in values[1:]:
             if not any(str(cell).strip() != "" for cell in raw_row):
@@ -321,7 +331,7 @@ class GSpreadBackend(SheetBackend):
         for idx, tab_name in enumerate(unique_tabs):
             vr = value_ranges[idx] if idx < len(value_ranges) else {}
             values = vr.get("values", []) if isinstance(vr, dict) else []
-            out[tab_name] = self._values_matrix_to_records(values)
+            out[tab_name] = self._values_matrix_to_records(values, tab_name=tab_name)
         return out
 
     def get_headers(self, tab_name: str) -> List[str]:
@@ -332,8 +342,9 @@ class GSpreadBackend(SheetBackend):
 
     def read_records(self, tab_name: str) -> List[Dict[str, Any]]:
         ws = self._get_ws(tab_name)
-        # Preserve leading zeros (KR symbols like "005930", order_no) and ISO date strings
-        return self._call_with_retry(ws.get_all_records, numericise_ignore=["all"])
+        # Use the exact same FORMATTED_VALUE + _values_matrix_to_records path as read_records_batch
+        values = self._call_with_retry(ws.get_values, value_render_option="FORMATTED_VALUE")
+        return self._values_matrix_to_records(values, tab_name=tab_name)
 
     def append_rows(self, tab_name: str, rows: List[List[Any]]) -> None:
         if not rows:
@@ -410,11 +421,15 @@ class UserSheetManager:
     Personal Google Sheet manager bound strictly to one UserContext.
     """
 
+    # Ledger tabs may be updated externally by scheduled runners / other browser tabs -> shorter TTL
+    _LEDGER_TABS = frozenset({"Lots", "Fills", "PendingOrders"})
+
     def __init__(
         self,
         ctx: UserContext,
         backend: Optional[SheetBackend] = None,
         cache_ttl_seconds: float = 180.0,
+        ledger_cache_ttl_seconds: float = 45.0,
         target_sheet_id: Optional[str] = None,
     ) -> None:
         effective_sheet_id = target_sheet_id if target_sheet_id is not None else ctx.sheet_id
@@ -423,6 +438,7 @@ class UserSheetManager:
         self.ctx = ctx
         self.sheet_id = effective_sheet_id
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.ledger_cache_ttl_seconds = min(cache_ttl_seconds, ledger_cache_ttl_seconds)
         self._read_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._pending_queue_path: Path = ctx.resolve_user_path("pending_writes.json")
 
@@ -504,6 +520,9 @@ class UserSheetManager:
         else:
             self._read_cache.clear()
 
+    def _ttl_for_tab(self, tab_name: str) -> float:
+        return self.ledger_cache_ttl_seconds if tab_name in self._LEDGER_TABS else self.cache_ttl_seconds
+
     def prefetch_tabs(self, tab_names: List[str] | Tuple[str, ...], force: bool = False) -> None:
         """Batch-read all uncached/expired tabs in a single API call to warm `_read_cache`."""
         now = time.monotonic()
@@ -513,7 +532,7 @@ class UserSheetManager:
                 continue
             if not force and tab in self._read_cache:
                 ts, _ = self._read_cache[tab]
-                if (now - ts) < self.cache_ttl_seconds:
+                if (now - ts) < self._ttl_for_tab(tab):
                     continue
             to_fetch.append(tab)
         if not to_fetch:
@@ -528,7 +547,7 @@ class UserSheetManager:
         now = time.monotonic()
         if use_cache and tab_name in self._read_cache:
             ts, cached = self._read_cache[tab_name]
-            if (now - ts) < self.cache_ttl_seconds:
+            if (now - ts) < self._ttl_for_tab(tab_name):
                 return [dict(r) for r in cached]
         records = self._backend.read_records(tab_name)
         self._read_cache[tab_name] = (now, [dict(r) for r in records])

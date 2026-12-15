@@ -213,7 +213,8 @@ def _run_market_screening(
 
         targets_with_df = [sym for sym in live_targets if ohlcv_map.get(sym) is not None]
         if len(targets_with_df) > 1:
-            done_cnt = 0
+            # Count skipped targets (missing OHLCV) upfront so progress reaches total_live/total_live
+            done_cnt = total_live - len(targets_with_df)
             max_workers = min(6, len(targets_with_df))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_to_sym = {

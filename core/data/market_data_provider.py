@@ -11,6 +11,7 @@ Design goals:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
@@ -131,6 +132,7 @@ class HybridMarketDataProvider:
         self._fdr_listing_fn = fdr_listing_fn or _default_fdr_listing
         self.quote_ttl_seconds = quote_ttl_seconds
         self.quote_failure_backoff_seconds = quote_failure_backoff_seconds
+        self._quote_lock = threading.Lock()
         self._quote_failures: Dict[Tuple[str, str], float] = {}
         self.max_workers = max_workers
         self.holiday_recheck_seconds = holiday_recheck_seconds
@@ -521,27 +523,29 @@ class HybridMarketDataProvider:
         norm_sym = self._normalize_symbol(symbol, mkt)
         key = (mkt, norm_sym)
         now = time.monotonic()
-        if key in self._quote_cache:
-            ts, cached_quote = self._quote_cache[key]
-            if (now - ts) < self.quote_ttl_seconds:
-                return dict(cached_quote)
+        with self._quote_lock:
+            if key in self._quote_cache:
+                ts, cached_quote = self._quote_cache[key]
+                if (now - ts) < self.quote_ttl_seconds:
+                    return dict(cached_quote)
 
-        # Back off after a failure (e.g. KIS read timeout) so one slow symbol does not stall
-        # every 1-minute dashboard refresh; callers fall back to their last known price.
-        failed_at = self._quote_failures.get(key)
-        if failed_at is not None and (now - failed_at) < self.quote_failure_backoff_seconds:
-            return None
+            # Back off after a failure (e.g. KIS read timeout) so one slow symbol does not stall
+            # every 1-minute dashboard refresh; callers fall back to their last known price.
+            failed_at = self._quote_failures.get(key)
+            if failed_at is not None and (now - failed_at) < self.quote_failure_backoff_seconds:
+                return None
 
         try:
             quote = self.kis_client.get_current_price(norm_sym, market=mkt)
         except Exception as exc:
             logger.warning("KIS live quote failed for %s (%s): %s", norm_sym, mkt, exc)
             quote = None
-        if quote:
-            self._quote_cache[key] = (now, dict(quote))
-            self._quote_failures.pop(key, None)
-        else:
-            self._quote_failures[key] = now
+        with self._quote_lock:
+            if quote:
+                self._quote_cache[key] = (now, dict(quote))
+                self._quote_failures.pop(key, None)
+            else:
+                self._quote_failures[key] = now
         return quote
 
     @staticmethod

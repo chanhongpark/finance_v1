@@ -250,7 +250,7 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
         sent_tr_ids.append(str((headers or {}).get("tr_id", "")))
         return FakeResp()
 
-    monkeypatch.setattr("core.kis.client.requests.post", fake_post)
+    monkeypatch.setattr(client._session, "post", fake_post)
 
     res1 = client.place_order("005930", "SELL", 2, 71_000.0, market="KR", price_type=PriceType.AFTER_HOURS_CLOSE.value)
     assert res1["success"] is True
@@ -320,7 +320,7 @@ def test_kr_after_hours_price_types_and_kis_order_payload(tmp_path, monkeypatch)
         ccnl_calls.append((str((headers or {}).get("tr_id", "")), dict(params or {})))
         return FakeGetResp()
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
     client.inquire_ccnl(order_no="99999", market="KR")
     assert ccnl_calls[-1][0] == "TTTC0081R"
     assert ccnl_calls[-1][1]["EXCG_ID_DVSN_CD"] == "ALL"

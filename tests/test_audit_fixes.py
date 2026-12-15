@@ -494,7 +494,7 @@ def test_kis_client_marks_token_failure_as_not_sent(tmp_path: Path, monkeypatch)
         raise RuntimeError("EGW00133 token rate limited")
 
     monkeypatch.setattr(client, "get_access_token", boom)
-    monkeypatch.setattr("core.kis.client.requests.post", lambda *a, **k: pytest.fail("must not send"))
+    monkeypatch.setattr(client._session, "post", lambda *a, **k: pytest.fail("must not send"))
     with pytest.raises(KISOrderNotSentError):
         client.place_order("005930", "BUY", 1, 70_000.0, market="KR")
 
@@ -593,7 +593,7 @@ def test_inquire_ccnl_follows_tr_cont_pages(tmp_path: Path, monkeypatch) -> None
         seen.append({"tr_cont": headers.get("tr_cont"), "fk": params.get("CTX_AREA_FK100"), "nk": params.get("CTX_AREA_NK100")})
         return Resp(*pages[len(seen) - 1])
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
     rows = client.inquire_ccnl(market="KR")
     assert [r["order_no"] for r in rows] == ["1", "2", "3"]
     assert seen == [
@@ -617,7 +617,7 @@ def test_paging_raises_on_kis_error_and_page_overflow(tmp_path: Path, monkeypatc
         def json(self):
             return {"rt_cd": "0", "output1": [{"pdno": "005930", "hldg_qty": "1"}], "ctx_area_fk100": "F", "ctx_area_nk100": "N"}
 
-    monkeypatch.setattr("core.kis.client.requests.get", lambda *a, **k: Resp())
+    monkeypatch.setattr(client._session, "get", lambda *a, **k: Resp())
     with pytest.raises(RuntimeError, match="pagination exceeded"):
         client.inquire_balance(market="KR")
 
@@ -625,7 +625,7 @@ def test_paging_raises_on_kis_error_and_page_overflow(tmp_path: Path, monkeypatc
         def json(self):
             return {"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 거래건수 초과"}
 
-    monkeypatch.setattr("core.kis.client.requests.get", lambda *a, **k: ErrResp())
+    monkeypatch.setattr(client._session, "get", lambda *a, **k: ErrResp())
     with pytest.raises(RuntimeError, match="EGW00201"):
         client.inquire_balance(market="KR")
 
@@ -725,7 +725,7 @@ def test_kis_quote_uses_short_timeout(tmp_path: Path, monkeypatch) -> None:
         seen.append(timeout)
         return Resp()
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
     client.get_current_price("237690", market="KR")
     assert seen == [client.quote_timeout] and client.quote_timeout < client.timeout
 

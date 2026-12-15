@@ -80,7 +80,7 @@ def test_kis_us_quote_falls_back_across_nas_nys_ams_and_caches(tmp_path: Path, m
             return FakeResp({"output": {"last": "32.45", "open": "31.90", "high": "33.00", "low": "31.50", "tvol": "12345"}})
         return FakeResp({"output": {"last": "", "base": ""}})
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
 
     # First lookup tries NAS -> NYS -> AMS and succeeds on AMS
     quote = client.get_current_price("SOXL", market="US")

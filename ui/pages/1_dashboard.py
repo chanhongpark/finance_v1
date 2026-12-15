@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time
+import logging
 import threading
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 from core.execution.order_service import OrderService
 from core.execution.runner import run_daily_reconciliation
@@ -23,8 +26,9 @@ from ui.components.responsive_cards import compute_lot_guidance_with_status, ren
 
 _KST = ZoneInfo("Asia/Seoul")
 _PRICE_REFRESH_INTERVAL = "60s"
+_OFF_HOURS_RECHECK_INTERVAL = "5m"
 _PENDING_DIALOG_KEY = "_dashboard_pending_dialog"
-# {(market, symbol): {"price": float, "day_change": float|None, "day_change_pct": float|None, "fetched_at": datetime}}
+# {(market, symbol): {"price": float, "day_change": float|None, "day_change_pct": float|None, "fetched_at": datetime, "bucket": str}}
 _PRICE_CACHE_KEY = "_dashboard_live_price_cache"
 # Process-wide closed-market quote cache shared across sessions/users: {(market, symbol, bucket): quote_entry}
 _CLOSED_QUOTE_CACHE: dict[tuple[str, str, str], dict] = {}
@@ -32,12 +36,24 @@ _CLOSED_QUOTE_LOCK = threading.Lock()
 _CLOSED_QUOTE_MAX_ENTRIES = 1000
 
 
-def _closed_market_bucket(market: str) -> str:
-    """Cache key bucket for off-hours closing quotes (splits pre-open vs post-close of each local date)."""
+def _closed_market_bucket(market: str, now_dt: datetime | None = None) -> str:
+    """
+    Cache key bucket for off-hours closing quotes.
+    KR distinguishes pre-open (<09:00), regular->after-hours gap (15:30~15:40), and post-close (>=20:00)
+    so a 15:35 quote never shadows the final 20:00 after-hours close.
+    """
     mkt = market.upper()
-    now_local = market_now(mkt)
-    open_time = time(9, 0) if mkt == "KR" else time(9, 30)
-    phase = "pre" if now_local.time() < open_time else "post"
+    now_local = market_now(mkt, dt=now_dt)
+    t = now_local.time()
+    if mkt == "KR":
+        if t < time(9, 0):
+            phase = "pre"
+        elif t < time(15, 40):
+            phase = "mid_gap"
+        else:
+            phase = "post"
+    else:
+        phase = "pre" if t < time(9, 30) else "post"
     return f"{now_local.strftime('%Y-%m-%d')}_{phase}"
 
 
@@ -234,7 +250,7 @@ def _render_live_price_section_polling(
     _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
 
 
-@st.fragment
+@st.fragment(run_every=_OFF_HOURS_RECHECK_INTERVAL)
 def _render_live_price_section_static(
     services: AppServices,
     lots: list,
@@ -244,7 +260,13 @@ def _render_live_price_section_static(
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
 ) -> None:
-    """Static fragment (no 60s polling) when both KR and US markets are closed."""
+    """Slow-polling fragment when both markets are closed; auto-switches to 1m polling once a market opens."""
+    if (
+        is_market_regular_session_open("KR")
+        or (kr_after_hours_phase() is not None)
+        or is_market_regular_session_open("US")
+    ):
+        st.rerun(scope="app")
     _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
 
 
@@ -285,10 +307,14 @@ def _render_live_price_section_body(
         is_open = session_open.get(key[0], False)
 
         if not is_open:
-            if cached is not None and float(cached.get("price", 0.0) or 0.0) > 0:
+            bucket = closed_buckets.get(key[0], "")
+            if (
+                cached is not None
+                and float(cached.get("price", 0.0) or 0.0) > 0
+                and cached.get("bucket") == bucket
+            ):
                 live_quotes[key] = cached
                 continue
-            bucket = closed_buckets.get(key[0], "")
             with _CLOSED_QUOTE_LOCK:
                 shared_entry = _CLOSED_QUOTE_CACHE.get((key[0], key[1], bucket))
             if shared_entry is not None and float(shared_entry.get("price", 0.0) or 0.0) > 0:
@@ -309,13 +335,15 @@ def _render_live_price_section_body(
                 key = fut_map[fut]
                 try:
                     fetched_quotes[key] = fut.result()
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Dashboard parallel live quote failed for %s (%s): %s", key[1], key[0], exc)
                     fetched_quotes[key] = None
     elif len(to_fetch) == 1:
         mkt, sym = to_fetch[0]
         try:
             fetched_quotes[(mkt, sym)] = services.data_provider.get_live_quote(sym, market=mkt)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Dashboard live quote failed for %s (%s): %s", sym, mkt, exc)
             fetched_quotes[(mkt, sym)] = None
 
     failed = 0
@@ -323,16 +351,17 @@ def _render_live_price_section_body(
         quote = fetched_quotes.get(key)
         price, day_change, day_change_pct = _extract_quote_info(quote)
         if price > 0:
+            bucket = closed_buckets.get(key[0], "") if not session_open.get(key[0], False) else ""
             entry = {
                 "price": price,
                 "day_change": day_change,
                 "day_change_pct": day_change_pct,
                 "fetched_at": now,
+                "bucket": bucket,
             }
             price_cache[key] = entry
             live_quotes[key] = entry
             if not session_open.get(key[0], False):
-                bucket = closed_buckets.get(key[0], "")
                 with _CLOSED_QUOTE_LOCK:
                     if len(_CLOSED_QUOTE_CACHE) >= _CLOSED_QUOTE_MAX_ENTRIES:
                         _CLOSED_QUOTE_CACHE.clear()

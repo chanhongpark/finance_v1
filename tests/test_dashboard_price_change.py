@@ -44,7 +44,7 @@ def test_kis_kr_quote_up_down_flat(tmp_path):
     client = _make_kis_client(tmp_path)
 
     # 상승
-    with patch("core.kis.client.requests.get", return_value=_mock_response({
+    with patch.object(client._session, "get", return_value=_mock_response({
         "stck_prpr": "72000",
         "stck_oprc": "71000",
         "stck_hgpr": "72500",
@@ -63,7 +63,7 @@ def test_kis_kr_quote_up_down_flat(tmp_path):
     assert q["day_change_pct"] == pytest.approx(2.13)
 
     # 하락 (even if prdy_vrss / prdy_ctrt are unsigned positive strings with sign="5")
-    with patch("core.kis.client.requests.get", return_value=_mock_response({
+    with patch.object(client._session, "get", return_value=_mock_response({
         "stck_prpr": "68500",
         "stck_sdpr": "70000",
         "prdy_vrss": "1500",
@@ -76,7 +76,7 @@ def test_kis_kr_quote_up_down_flat(tmp_path):
     assert q_down["day_change_pct"] == pytest.approx(-2.14)
 
     # 보합
-    with patch("core.kis.client.requests.get", return_value=_mock_response({
+    with patch.object(client._session, "get", return_value=_mock_response({
         "stck_prpr": "70000",
         "stck_sdpr": "70000",
         "prdy_vrss": "0",
@@ -92,7 +92,7 @@ def test_kis_kr_quote_up_down_flat(tmp_path):
 def test_kis_us_quote_up_down_flat(tmp_path):
     client = _make_kis_client(tmp_path)
 
-    with patch("core.kis.client.requests.get", return_value=_mock_response({
+    with patch.object(client._session, "get", return_value=_mock_response({
         "last": "62.50",
         "base": "60.00",
         "open": "60.50",
@@ -107,7 +107,7 @@ def test_kis_us_quote_up_down_flat(tmp_path):
     assert q_up["day_change"] == pytest.approx(2.50)
     assert q_up["day_change_pct"] == pytest.approx(2.50 / 60.00 * 100.0)
 
-    with patch("core.kis.client.requests.get", return_value=_mock_response({
+    with patch.object(client._session, "get", return_value=_mock_response({
         "last": "28.40",
         "base": "30.00",
     })):
@@ -117,7 +117,7 @@ def test_kis_us_quote_up_down_flat(tmp_path):
     assert q_down["day_change_pct"] == pytest.approx(-1.60 / 30.00 * 100.0)
 
     # Fallback to diff/rate/sign when base is absent
-    with patch("core.kis.client.requests.get", return_value=_mock_response({
+    with patch.object(client._session, "get", return_value=_mock_response({
         "last": "100.00",
         "base": "0",
         "diff": "2.00",

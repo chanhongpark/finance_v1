@@ -60,7 +60,7 @@ def test_kis_inquire_kr_buyable_cash(tmp_path: Path) -> None:
             }
         )
 
-    with patch("core.kis.client.requests.get", side_effect=fake_get):
+    with patch.object(client._session, "get", side_effect=fake_get):
         res = client.inquire_kr_buyable_cash(symbol="005930", price=70000)
 
     assert captured["tr_id"] == "TTTC8908R"
@@ -75,8 +75,9 @@ def test_kis_inquire_kr_buyable_cash(tmp_path: Path) -> None:
 def test_kis_inquire_us_buyable_cash_detail_integrated_margin(tmp_path: Path) -> None:
     client = _make_kis_client(tmp_path, is_mock=False)
 
-    with patch(
-        "core.kis.client.requests.get",
+    with patch.object(
+        client._session,
+        "get",
         return_value=_mock_resp(
             {
                 "rt_cd": "0",

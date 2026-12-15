@@ -43,15 +43,16 @@ def _make_mock_gspread_backend(ws: MagicMock, tab_name: str = "Lots", headers: L
 
 
 def test_gspread_uses_raw_and_numericise_ignore_and_no_clear_on_overwrite() -> None:
-    """#1, #2, #4, #11: GSpreadBackend must use RAW, numericise_ignore=['all'], and avoid ws.clear()."""
+    """#1, #2, #4, #11: GSpreadBackend must use RAW, FORMATTED_VALUE (preserving leading zeros), and avoid ws.clear()."""
     ws = MagicMock()
-    ws.get_all_records.return_value = [{"symbol": "005930", "order_no": "00012345"}]
+    ws.get_values.return_value = [["symbol", "order_no"], ["005930", "00012345"]]
     ws.col_values.return_value = ["lot_id", "lot_1", "lot_2", "lot_3"]  # 4 existing rows
     backend = _make_mock_gspread_backend(ws, "Lots", SHEET_SCHEMAS["Lots"])
 
     records = backend.read_records("Lots")
     assert records[0]["symbol"] == "005930"
-    ws.get_all_records.assert_called_once_with(numericise_ignore=["all"])
+    assert records[0]["order_no"] == "00012345"
+    ws.get_values.assert_called_once_with(value_render_option="FORMATTED_VALUE")
 
     backend.append_rows("Lots", [["lot_1", "005930"]])
     ws.append_rows.assert_called_once_with([["lot_1", "005930"]], value_input_option="RAW")
@@ -710,7 +711,7 @@ def test_us_inquire_ccnl_leaves_odno_blank_and_uses_kst_end_date(tmp_path: Path,
         captured.append({"url": url, "tr_id": headers.get("tr_id"), "params": dict(params or {})})
         return DummyResp()
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
     client.inquire_ccnl(order_no="0030123456", market="US", lookback_days=5)
 
     assert len(captured) == 1
@@ -1061,7 +1062,7 @@ def test_us_period_transactions_default_window_uses_kst(tmp_path: Path, monkeypa
         captured.append(dict(params or {}))
         return DummyResp()
 
-    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    monkeypatch.setattr(client._session, "get", fake_get)
     client.inquire_us_period_transactions()
 
     assert captured

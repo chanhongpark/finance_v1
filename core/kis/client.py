@@ -18,13 +18,11 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from core.context import UserContext
-from core.kis.rate_limiter import AccountRateLimiter
+from core.kis.rate_limiter import AccountRateLimiter, get_shared_rate_limiter
 from core.market_calendar import market_now
 
 logger = logging.getLogger(__name__)
 
-_ORIGINAL_REQUESTS_GET = requests.get
-_ORIGINAL_REQUESTS_POST = requests.post
 _EXCHANGE_CACHE_LOCK = threading.Lock()
 
 KIS_REAL_BASE = "https://openapi.koreainvestment.com:9443"
@@ -78,33 +76,38 @@ class KISClient:
         calls_per_second: Optional[float] = None,
         timeout: float = 10.0,
         quote_timeout: float = 5.0,
+        session: Optional[requests.Session] = None,
     ) -> None:
         self.ctx = ctx
         self.base_url = KIS_MOCK_BASE if ctx.is_mock else KIS_REAL_BASE
         self.timeout = timeout
         # Read-only quotes use a shorter timeout so slow responses don't stall dashboard refreshes
         self.quote_timeout = quote_timeout
-        effective_cps = float(calls_per_second) if calls_per_second is not None else (2.0 if ctx.is_mock else 10.0)
-        self.rate_limiter = AccountRateLimiter(calls_per_second=effective_cps)
+        if calls_per_second is not None:
+            self.rate_limiter = AccountRateLimiter(calls_per_second=float(calls_per_second))
+        else:
+            default_cps = 2.0 if ctx.is_mock else 8.0
+            self.rate_limiter = get_shared_rate_limiter(
+                ctx.credentials.kis_app_key, ctx.is_mock, calls_per_second=default_cps
+            )
         self._token_path: Path = ctx.resolve_user_path("kis_token.json")
         self._token_lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._token_expires_at: Optional[datetime] = None
-        self._session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
+        if session is not None:
+            self._session = session
+        else:
+            self._session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+            self._session.mount("https://", adapter)
+            self._session.mount("http://", adapter)
         self._us_exchange_cache_path: Path = ctx.base_data_dir / "shared" / "us_exchange_cache.json"
         self._us_exchange_cache: Dict[str, str] = self._load_us_exchange_cache()
 
     def _http_get(self, url: str, **kwargs: Any) -> Any:
-        if requests.get is not _ORIGINAL_REQUESTS_GET:
-            return requests.get(url, **kwargs)
         return self._session.get(url, **kwargs)
 
     def _http_post(self, url: str, **kwargs: Any) -> Any:
-        if requests.post is not _ORIGINAL_REQUESTS_POST:
-            return requests.post(url, **kwargs)
         return self._session.post(url, **kwargs)
 
     def _load_us_exchange_cache(self) -> Dict[str, str]:
