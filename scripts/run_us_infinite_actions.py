@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.context import load_user_context_from_env
+from core.context import load_local_env, load_user_context_from_env
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.execution.runner import run_daily_reconciliation, run_us_infinite_buying
 from core.kis.client import KISClient
@@ -67,9 +67,13 @@ def resolve_target_us_symbols(sheet: UserSheetManager, env_symbols: str | None =
 
 
 def main() -> int:
-    from dotenv import load_dotenv
+    load_local_env(ROOT / ".env")
 
-    load_dotenv(ROOT / ".env", override=False)
+    if not os.getenv("IS_MOCK", "").strip():
+        logger.warning(
+            "IS_MOCK is unset or empty; defaulting to mock/VTS mode (IS_MOCK=true). "
+            "Set IS_MOCK=false explicitly for live trading."
+        )
 
     if is_us_market_holiday() and os.getenv("FORCE_RUN", "").lower() != "true":
         logger.info("US market holiday/weekend detected. Skipping execution.")

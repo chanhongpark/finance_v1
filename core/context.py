@@ -8,12 +8,32 @@ must receive an explicit UserContext instance.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
+
+logger = logging.getLogger(__name__)
+
+REPO_ROOT: Path = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_DIR: Path = REPO_ROOT / "data"
+
+
+def load_local_env(env_path: Optional[Path] = None) -> None:
+    """Load repo-root `.env` into `os.environ` only for keys that are unset or empty."""
+    target = Path(env_path) if env_path is not None else (REPO_ROOT / ".env")
+    if not target.is_file():
+        return
+    try:
+        from dotenv import dotenv_values
+    except ImportError:
+        return
+    for key, val in dotenv_values(target).items():
+        if key and val is not None and not os.environ.get(key):
+            os.environ[key] = val
 
 
 class UserIsolationError(PermissionError):
@@ -145,7 +165,7 @@ class UserContext:
     credentials: UserCredentials
     sheet_id: str
     settings: UserSettings = field(default_factory=UserSettings)
-    base_data_dir: Path = field(default_factory=lambda: Path("data"))
+    base_data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
 
     def __post_init__(self) -> None:
         if not self.user_id or not self.user_id.strip():
@@ -196,12 +216,24 @@ class UserContext:
             )
 
 
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "y", "on"})
+_FALSE_STRINGS = frozenset({"0", "false", "no", "n", "off"})
+
+
 def _parse_bool(val: Any, default: bool = True) -> bool:
     if isinstance(val, bool):
         return val
-    if val is None or str(val).strip() == "":
+    if val is None:
         return default
-    return str(val).strip().lower() in {"1", "true", "yes", "y", "on"}
+    cleaned = str(val).strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in _TRUE_STRINGS:
+        return True
+    if cleaned in _FALSE_STRINGS:
+        return False
+    logger.warning("Unrecognized boolean value %r; falling back to default=%s", val, default)
+    return default
 
 
 def _parse_gcp_sa(raw: Any) -> Optional[Dict[str, Any]]:
@@ -221,7 +253,7 @@ def _parse_gcp_sa(raw: Any) -> Optional[Dict[str, Any]]:
 
 def load_user_context_from_mapping(
     source: Mapping[str, Any],
-    base_data_dir: Path | str = Path("data"),
+    base_data_dir: Path | str = DEFAULT_DATA_DIR,
 ) -> UserContext:
     """
     Build UserContext from a 1-user-1-set secrets mapping (Streamlit st.secrets or env dict).
@@ -256,6 +288,6 @@ def load_user_context_from_mapping(
     )
 
 
-def load_user_context_from_env(base_data_dir: Path | str = Path("data")) -> UserContext:
+def load_user_context_from_env(base_data_dir: Path | str = DEFAULT_DATA_DIR) -> UserContext:
     """Load 1-user-1-set UserContext from OS environment variables (GitHub Actions / CLI)."""
     return load_user_context_from_mapping(os.environ, base_data_dir=base_data_dir)

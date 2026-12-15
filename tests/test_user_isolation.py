@@ -1,4 +1,5 @@
 """Tests for per-user sheet & local filesystem path isolation (R1.2, R1.3, R1.6, R10)."""
+import os
 from pathlib import Path
 
 import pytest
@@ -47,12 +48,38 @@ def test_local_data_dir_path_traversal_blocked(tmp_path: Path) -> None:
 def test_empty_is_mock_defaults_to_true(tmp_path: Path) -> None:
     from core.context import load_user_context_from_mapping
 
-    for raw in ("", "   ", None):
+    for raw in ("", "   ", None, "ture", "mock", "VTS"):
         ctx = load_user_context_from_mapping({"USER_ID": "u1", "IS_MOCK": raw}, base_data_dir=tmp_path)
         assert ctx.is_mock is True
 
-    ctx_live = load_user_context_from_mapping({"USER_ID": "u1", "IS_MOCK": "false"}, base_data_dir=tmp_path)
-    assert ctx_live.is_mock is False
+    for raw in ("false", "FALSE", "0", "no", "n", "off"):
+        ctx_live = load_user_context_from_mapping({"USER_ID": "u1", "IS_MOCK": raw}, base_data_dir=tmp_path)
+        assert ctx_live.is_mock is False
+
+
+def test_default_data_dir_is_anchored_to_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.context import DEFAULT_DATA_DIR, load_user_context_from_mapping
+
+    monkeypatch.chdir(tmp_path)
+    ctx = load_user_context_from_mapping({"USER_ID": "u1"})
+    assert ctx.base_data_dir == DEFAULT_DATA_DIR
+    assert ctx.base_data_dir.is_absolute()
+
+
+def test_load_local_env_fills_empty_but_preserves_nonempty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.context import load_local_env
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("SHEET_ID=from_dotenv\nUSER_ID=from_dotenv\nKIS_APP_KEY=from_dotenv\n", encoding="utf-8")
+
+    monkeypatch.delenv("SHEET_ID", raising=False)
+    monkeypatch.setenv("USER_ID", "")
+    monkeypatch.setenv("KIS_APP_KEY", "already_set")
+
+    load_local_env(env_file)
+    assert os.environ["SHEET_ID"] == "from_dotenv"
+    assert os.environ["USER_ID"] == "from_dotenv"
+    assert os.environ["KIS_APP_KEY"] == "already_set"
 
 
 def test_env_example_runs_in_offline_demo_mode(tmp_path: Path) -> None:
