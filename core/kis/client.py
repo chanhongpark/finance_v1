@@ -9,17 +9,23 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from core.context import UserContext
 from core.kis.rate_limiter import AccountRateLimiter
 from core.market_calendar import market_now
 
 logger = logging.getLogger(__name__)
+
+_ORIGINAL_REQUESTS_GET = requests.get
+_ORIGINAL_REQUESTS_POST = requests.post
+_EXCHANGE_CACHE_LOCK = threading.Lock()
 
 KIS_REAL_BASE = "https://openapi.koreainvestment.com:9443"
 KIS_MOCK_BASE = "https://openapivts.koreainvestment.com:29443"
@@ -69,7 +75,7 @@ class KISClient:
     def __init__(
         self,
         ctx: UserContext,
-        calls_per_second: float = 5.0,
+        calls_per_second: Optional[float] = None,
         timeout: float = 10.0,
         quote_timeout: float = 5.0,
     ) -> None:
@@ -78,11 +84,64 @@ class KISClient:
         self.timeout = timeout
         # Read-only quotes use a shorter timeout so slow responses don't stall dashboard refreshes
         self.quote_timeout = quote_timeout
-        self.rate_limiter = AccountRateLimiter(calls_per_second=calls_per_second)
+        effective_cps = float(calls_per_second) if calls_per_second is not None else (2.0 if ctx.is_mock else 10.0)
+        self.rate_limiter = AccountRateLimiter(calls_per_second=effective_cps)
         self._token_path: Path = ctx.resolve_user_path("kis_token.json")
+        self._token_lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._token_expires_at: Optional[datetime] = None
-        self._us_exchange_cache: Dict[str, str] = {}
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+        self._us_exchange_cache_path: Path = ctx.base_data_dir / "shared" / "us_exchange_cache.json"
+        self._us_exchange_cache: Dict[str, str] = self._load_us_exchange_cache()
+
+    def _http_get(self, url: str, **kwargs: Any) -> Any:
+        if requests.get is not _ORIGINAL_REQUESTS_GET:
+            return requests.get(url, **kwargs)
+        return self._session.get(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs: Any) -> Any:
+        if requests.post is not _ORIGINAL_REQUESTS_POST:
+            return requests.post(url, **kwargs)
+        return self._session.post(url, **kwargs)
+
+    def _load_us_exchange_cache(self) -> Dict[str, str]:
+        with _EXCHANGE_CACHE_LOCK:
+            if not self._us_exchange_cache_path.exists():
+                return {}
+            try:
+                raw = json.loads(self._us_exchange_cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k).upper(): str(v).upper() for k, v in raw.items() if k and v}
+            except Exception:
+                return {}
+            return {}
+
+    def _save_us_exchange_cache(self, sym: str, excd: str) -> None:
+        sym_u = sym.upper()
+        excd_u = excd.upper()
+        if self._us_exchange_cache.get(sym_u) == excd_u:
+            return
+        self._us_exchange_cache[sym_u] = excd_u
+        with _EXCHANGE_CACHE_LOCK:
+            try:
+                self._us_exchange_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                merged: Dict[str, str] = {}
+                if self._us_exchange_cache_path.exists():
+                    try:
+                        prev = json.loads(self._us_exchange_cache_path.read_text(encoding="utf-8"))
+                        if isinstance(prev, dict):
+                            merged.update({str(k).upper(): str(v).upper() for k, v in prev.items() if k and v})
+                    except Exception:
+                        pass
+                merged[sym_u] = excd_u
+                tmp_path = self._us_exchange_cache_path.with_suffix(".json.tmp")
+                tmp_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+                tmp_path.replace(self._us_exchange_cache_path)
+            except Exception as exc:
+                logger.debug("Could not persist US exchange cache: %s", exc)
 
     def _load_cached_token(self) -> Optional[str]:
         if not self._token_path.exists():
@@ -113,33 +172,37 @@ class KISClient:
         if self._access_token and self._token_expires_at and self._token_expires_at > datetime.now(timezone.utc) + timedelta(minutes=5):
             return self._access_token
 
-        cached = self._load_cached_token()
-        if cached:
-            return cached
+        with self._token_lock:
+            if self._access_token and self._token_expires_at and self._token_expires_at > datetime.now(timezone.utc) + timedelta(minutes=5):
+                return self._access_token
 
-        if not self.ctx.credentials.kis_app_key or not self.ctx.credentials.kis_app_secret:
-            raise RuntimeError(f"KIS credentials missing for user '{self.ctx.user_id}'")
+            cached = self._load_cached_token()
+            if cached:
+                return cached
 
-        self.rate_limiter.acquire()
-        url = f"{self.base_url}/oauth2/tokenP"
-        resp = requests.post(
-            url,
-            json={
-                "grant_type": "client_credentials",
-                "appkey": self.ctx.credentials.kis_app_key,
-                "appsecret": self.ctx.credentials.kis_app_secret,
-            },
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        body = resp.json()
-        token = body["access_token"]
-        expires_in = int(body.get("expires_in", 86400))
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
-        self._access_token = token
-        self._token_expires_at = expires_at
-        self._save_cached_token(token, expires_at)
-        return token
+            if not self.ctx.credentials.kis_app_key or not self.ctx.credentials.kis_app_secret:
+                raise RuntimeError(f"KIS credentials missing for user '{self.ctx.user_id}'")
+
+            self.rate_limiter.acquire()
+            url = f"{self.base_url}/oauth2/tokenP"
+            resp = self._http_post(
+                url,
+                json={
+                    "grant_type": "client_credentials",
+                    "appkey": self.ctx.credentials.kis_app_key,
+                    "appsecret": self.ctx.credentials.kis_app_secret,
+                },
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            token = body["access_token"]
+            expires_in = int(body.get("expires_in", 86400))
+            expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+            self._access_token = token
+            self._token_expires_at = expires_at
+            self._save_cached_token(token, expires_at)
+            return token
 
     def _headers(self, tr_id: str) -> Dict[str, str]:
         return {
@@ -173,7 +236,7 @@ class KISClient:
             self.rate_limiter.acquire()
             headers = self._headers(tr_id)
             headers["tr_cont"] = tr_cont
-            resp = requests.get(url, headers=headers, params=req_params, timeout=self.timeout)
+            resp = self._http_get(url, headers=headers, params=req_params, timeout=self.timeout)
             resp.raise_for_status()
             body = resp.json()
             if body.get("rt_cd") not in (None, "0"):
@@ -209,7 +272,7 @@ class KISClient:
             url = f"{self.base_url}/uapi/domestic-stock/v1/quotations/inquire-price"
             headers = self._headers("FHKST01010100")
             params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": symbol}
-            resp = requests.get(url, headers=headers, params=params, timeout=self.quote_timeout)
+            resp = self._http_get(url, headers=headers, params=params, timeout=self.quote_timeout)
             resp.raise_for_status()
             out = resp.json().get("output", {})
             price = float(out.get("stck_prpr", 0) or 0)
@@ -261,12 +324,12 @@ class KISClient:
         for excd in candidates:
             self.rate_limiter.acquire()
             params = {"AUTH": "", "EXCD": excd, "SYMB": sym}
-            resp = requests.get(url, headers=headers, params=params, timeout=self.quote_timeout)
+            resp = self._http_get(url, headers=headers, params=params, timeout=self.quote_timeout)
             resp.raise_for_status()
             out = resp.json().get("output", {})
             price = float(out.get("last", 0) or out.get("base", 0) or 0)
             if price > 0:
-                self._us_exchange_cache[sym] = excd
+                self._save_us_exchange_cache(sym, excd)
                 prev_close = float(out.get("base", 0) or 0)
                 sign = str(out.get("sign", "") or "").strip()
                 day_change = None
@@ -391,7 +454,7 @@ class KISClient:
             "OVRS_ICLD_YN": "Y",
         }
         self.rate_limiter.acquire()
-        resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
+        resp = self._http_get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
         resp.raise_for_status()
         body = resp.json()
         if body.get("rt_cd") not in (None, "0"):
@@ -445,7 +508,7 @@ class KISClient:
                 "OVRS_ORD_UNPR": f"{max(0.0, float(price)):.2f}",
                 "ITEM_CD": sym,
             }
-            resp = requests.get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
+            resp = self._http_get(url, headers=self._headers(tr_id), params=params, timeout=self.timeout)
             resp.raise_for_status()
             body = resp.json()
             if body.get("rt_cd") in (None, "0"):
@@ -615,7 +678,7 @@ class KISClient:
                 "EXCG_ID_DVSN_CD": "KRX",
             }
             url = f"{self.base_url}/uapi/domestic-stock/v1/trading/order-cash"
-            resp = requests.post(url, headers=headers, json=body, timeout=self.timeout)
+            resp = self._http_post(url, headers=headers, json=body, timeout=self.timeout)
             resp.raise_for_status()
             data = resp.json()
             ok = data.get("rt_cd") == "0"
@@ -649,7 +712,7 @@ class KISClient:
             "ORD_DVSN": ord_dvsn,
         }
         url = f"{self.base_url}/uapi/overseas-stock/v1/trading/order"
-        resp = requests.post(url, headers=self._order_headers(tr_id), json=body, timeout=self.timeout)
+        resp = self._http_post(url, headers=self._order_headers(tr_id), json=body, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
         ok = data.get("rt_cd") == "0"

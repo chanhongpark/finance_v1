@@ -6,6 +6,7 @@ Runners for:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -209,17 +210,45 @@ def _run_market_screening(
         total_live = len(live_targets)
         if total_live > 0:
             _emit(0.85, f"3/3 단계 · KIS 실시간 시세 반영 중 (0/{total_live}종목)")
-        for idx, sym in enumerate(live_targets, 1):
-            base_df = ohlcv_map.get(sym)
-            if base_df is not None:
-                quote = data_provider.get_live_quote(sym, market=mkt_str)
-                if quote:
-                    ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
-                    live_stitched.add(sym)
-            _emit(
-                0.85 + 0.12 * (idx / max(1, total_live)),
-                f"3/3 단계 · KIS 실시간 시세 반영 중 ({idx}/{total_live}종목)",
-            )
+
+        targets_with_df = [sym for sym in live_targets if ohlcv_map.get(sym) is not None]
+        if len(targets_with_df) > 1:
+            done_cnt = 0
+            max_workers = min(6, len(targets_with_df))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                future_to_sym = {
+                    pool.submit(data_provider.get_live_quote, sym, mkt_str): sym
+                    for sym in targets_with_df
+                }
+                for fut in as_completed(future_to_sym):
+                    sym = future_to_sym[fut]
+                    done_cnt += 1
+                    try:
+                        quote = fut.result()
+                    except Exception as exc:
+                        logger.warning("Parallel live quote failed for %s: %s", sym, exc)
+                        quote = None
+                    if quote:
+                        base_df = ohlcv_map.get(sym)
+                        if base_df is not None:
+                            ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                            live_stitched.add(sym)
+                    _emit(
+                        0.85 + 0.12 * (done_cnt / max(1, total_live)),
+                        f"3/3 단계 · KIS 실시간 시세 반영 중 ({done_cnt}/{total_live}종목)",
+                    )
+        else:
+            for idx, sym in enumerate(live_targets, 1):
+                base_df = ohlcv_map.get(sym)
+                if base_df is not None:
+                    quote = data_provider.get_live_quote(sym, market=mkt_str)
+                    if quote:
+                        ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                        live_stitched.add(sym)
+                _emit(
+                    0.85 + 0.12 * (idx / max(1, total_live)),
+                    f"3/3 단계 · KIS 실시간 시세 반영 중 ({idx}/{total_live}종목)",
+                )
 
         # Re-evaluate buy candidates with stitched live candle
         _emit(0.98, f"3/3 단계 · 후보 {len(stage1_candidate_symbols)}종목 최종 평가 및 보유 청산 점검 중...")

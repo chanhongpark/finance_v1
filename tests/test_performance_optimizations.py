@@ -1,0 +1,268 @@
+"""Tests for Sheets batch init/read, KIS Session reuse & exchange cache, and parallel quote fetching."""
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pandas as pd
+import pytest
+
+from core.context import UserContext, UserCredentials
+from core.data.cache_store import SharedMarketCache
+from core.data.market_data_provider import HybridMarketDataProvider
+from core.execution.runner import run_kr_screening
+from core.kis.client import KISClient
+from core.sheets.schema import SHEET_SCHEMAS
+from core.sheets.user_sheet_manager import GSpreadBackend, InMemorySheetBackend, UserSheetManager
+
+
+class _FakeWorksheet:
+    def __init__(self, title: str, values: List[List[Any]]) -> None:
+        self.title = title
+        self.values = values
+        self.updates: List[Any] = []
+
+    def update(self, range_name: str, values: List[List[Any]], **_kwargs: Any) -> None:
+        self.updates.append((range_name, values))
+        if range_name == "A1" and values:
+            if self.values:
+                self.values[0] = list(values[0])
+            else:
+                self.values = [list(values[0])]
+
+
+class _FakeSpreadsheet:
+    def __init__(self, tabs: Dict[str, List[List[Any]]]) -> None:
+        self._tabs = {name: _FakeWorksheet(name, rows) for name, rows in tabs.items()}
+        self.worksheets_calls = 0
+        self.batch_get_calls: List[List[str]] = []
+        self.add_worksheet_calls: List[str] = []
+
+    def worksheets(self) -> List[_FakeWorksheet]:
+        self.worksheets_calls += 1
+        return list(self._tabs.values())
+
+    def worksheet(self, title: str) -> _FakeWorksheet:
+        return self._tabs[title]
+
+    def add_worksheet(self, title: str, rows: int = 1000, cols: int = 10) -> _FakeWorksheet:
+        self.add_worksheet_calls.append(title)
+        ws = _FakeWorksheet(title, [])
+        self._tabs[title] = ws
+        return ws
+
+    def values_batch_get(self, ranges: List[str], **_kwargs: Any) -> Dict[str, Any]:
+        self.batch_get_calls.append(list(ranges))
+        value_ranges = []
+        for rng in ranges:
+            tab = rng.split("!")[0].strip("'")
+            ws = self._tabs[tab]
+            if "!1:1" in rng:
+                vals = [ws.values[0]] if ws.values else []
+            else:
+                vals = ws.values
+            value_ranges.append({"range": rng, "values": vals})
+        return {"valueRanges": value_ranges}
+
+
+def _make_fake_gspread_backend(tabs: Dict[str, List[List[Any]]]) -> tuple[GSpreadBackend, _FakeSpreadsheet]:
+    backend = GSpreadBackend.__new__(GSpreadBackend)
+    fake_ss = _FakeSpreadsheet(tabs)
+    backend._spreadsheet = fake_ss
+    backend._ws_cache = {}
+    backend._headers_cache = {}
+    return backend, fake_ss
+
+
+def test_gspread_ensure_worksheets_batch_uses_two_api_calls() -> None:
+    tabs = {name: [list(headers)] for name, headers in SHEET_SCHEMAS.items()}
+    backend, fake_ss = _make_fake_gspread_backend(tabs)
+
+    backend.ensure_worksheets_batch(SHEET_SCHEMAS)
+
+    assert fake_ss.worksheets_calls == 1
+    assert len(fake_ss.batch_get_calls) == 1
+    assert len(fake_ss.batch_get_calls[0]) == len(SHEET_SCHEMAS)
+    assert fake_ss.add_worksheet_calls == []
+    assert set(backend._ws_cache.keys()) == set(SHEET_SCHEMAS.keys())
+
+
+def test_gspread_read_records_batch_preserves_leading_zeros_and_skips_blank_rows() -> None:
+    tabs = {
+        "Lots": [
+            ["lot_id", "symbol", "qty"],
+            ["lot_1", "005930", "10"],
+            ["", "", ""],
+            ["lot_2", "000660"],  # short row
+        ],
+        "Settings": [
+            ["key", "value", "updated_at"],
+            ["schema_version", "1.1.0", "2026-01-01T00:00:00Z"],
+        ],
+    }
+    backend, fake_ss = _make_fake_gspread_backend(tabs)
+
+    result = backend.read_records_batch(["Lots", "Settings", "Lots"])
+
+    assert len(fake_ss.batch_get_calls) == 1
+    assert fake_ss.batch_get_calls[0] == ["'Lots'", "'Settings'"]
+    assert result["Lots"] == [
+        {"lot_id": "lot_1", "symbol": "005930", "qty": "10"},
+        {"lot_id": "lot_2", "symbol": "000660", "qty": ""},
+    ]
+    assert result["Settings"] == [{"key": "schema_version", "value": "1.1.0", "updated_at": "2026-01-01T00:00:00Z"}]
+
+
+def test_user_sheet_manager_prefetch_warms_cache_in_one_batch_call(tmp_path: Path) -> None:
+    tabs = {name: [list(headers)] for name, headers in SHEET_SCHEMAS.items()}
+    tabs["Settings"].append(["schema_version", "1.1.0", "2026-01-01T00:00:00Z"])
+    backend, fake_ss = _make_fake_gspread_backend(tabs)
+    ctx = UserContext("u1", UserCredentials(), "sheet_1", base_data_dir=tmp_path / "data")
+
+    mgr = UserSheetManager(ctx, backend=backend)
+    # 1 batch_get for headers + 1 batch_get for PendingOrders & Settings in ensure_schema
+    assert len(fake_ss.batch_get_calls) == 2
+
+    # Prefetching dashboard tabs should only fetch the 3 uncached tabs (Lots, Fills, Algorithms) in 1 batch call
+    mgr.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
+    assert len(fake_ss.batch_get_calls) == 3
+    assert fake_ss.batch_get_calls[-1] == ["'Lots'", "'Fills'", "'Algorithms'"]
+
+    # Subsequent reads hit cache (0 additional batch_get calls)
+    mgr.load_lots()
+    mgr.load_fills()
+    mgr.load_algorithm_configs()
+    mgr.load_pending_orders()
+    mgr.load_user_settings()
+    assert len(fake_ss.batch_get_calls) == 3
+
+
+def test_kis_client_rate_limits_and_persistent_us_exchange_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_ctx = UserContext("u_mock", UserCredentials(kis_app_key="K", kis_app_secret="S", is_mock=True), "s1", base_data_dir=tmp_path / "data")
+    live_ctx = UserContext("u_live", UserCredentials(kis_app_key="K", kis_app_secret="S", is_mock=False), "s2", base_data_dir=tmp_path / "data")
+
+    mock_client = KISClient(mock_ctx)
+    live_client = KISClient(live_ctx)
+    assert mock_client.rate_limiter.min_interval == pytest.approx(0.5)   # 2.0 req/s
+    assert live_client.rate_limiter.min_interval == pytest.approx(0.1)   # 10.0 req/s
+
+    # First client discovers SPY is on AMS after trying NAS -> NYS -> AMS
+    live_client._access_token = "tok"
+    from datetime import datetime, timedelta, timezone
+    live_client._token_expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    live_client.rate_limiter.min_interval = 0.0
+
+    calls_first: List[str] = []
+
+    class _Resp:
+        def __init__(self, payload: Dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> Dict[str, Any]:
+            return self._payload
+
+    def fake_get(_url: str, params: Dict[str, Any], **_kwargs: Any) -> _Resp:
+        excd = params["EXCD"]
+        calls_first.append(excd)
+        if excd == "AMS":
+            return _Resp({"output": {"last": "500.25", "base": "498.00"}})
+        return _Resp({"output": {"last": ""}})
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get)
+    q1 = live_client.get_current_price("SPY", market="US")
+    assert q1 is not None and q1["exchange"] == "AMS"
+    assert calls_first == ["NAS", "NYS", "AMS"]
+
+    # Second fresh KISClient instance loads persisted exchange cache -> only 1 call (AMS)
+    live_client_2 = KISClient(live_ctx, calls_per_second=100.0)
+    live_client_2._access_token = "tok"
+    live_client_2._token_expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    calls_second: List[str] = []
+
+    def fake_get_2(_url: str, params: Dict[str, Any], **_kwargs: Any) -> _Resp:
+        calls_second.append(params["EXCD"])
+        return _Resp({"output": {"last": "501.00", "base": "498.00"}})
+
+    monkeypatch.setattr("core.kis.client.requests.get", fake_get_2)
+    q2 = live_client_2.get_current_price("SPY", market="US")
+    assert q2 is not None and q2["exchange"] == "AMS"
+    assert calls_second == ["AMS"]
+
+
+def test_kis_client_token_lock_prevents_concurrent_issuance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = UserContext("u_tok", UserCredentials(kis_app_key="K", kis_app_secret="S", is_mock=True), "s1", base_data_dir=tmp_path / "data")
+    client = KISClient(ctx, calls_per_second=100.0)
+    post_count = 0
+    post_lock = threading.Lock()
+
+    class _TokResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> Dict[str, Any]:
+            return {"access_token": "shared_tok", "expires_in": 3600}
+
+    def fake_post(*_args: Any, **_kwargs: Any) -> _TokResp:
+        nonlocal post_count
+        time.sleep(0.05)
+        with post_lock:
+            post_count += 1
+        return _TokResp()
+
+    monkeypatch.setattr("core.kis.client.requests.post", fake_post)
+
+    results: List[str] = []
+    threads = [threading.Thread(target=lambda: results.append(client.get_access_token())) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert results == ["shared_tok"] * 5
+    assert post_count == 1
+
+
+def test_runner_stage2_parallel_quotes_emit_progress_on_main_thread(tmp_path: Path) -> None:
+    ctx = UserContext("u_par", UserCredentials(), "s_par", base_data_dir=tmp_path / "data")
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend("s_par"))
+
+    dates = pd.date_range("2025-01-01", periods=30, freq="B")
+    base_df = pd.DataFrame(
+        {
+            "date": [d.strftime("%Y-%m-%d") for d in dates],
+            "open": [100.0] * 30,
+            "high": [105.0] * 30,
+            "low": [95.0] * 30,
+            "close": [100.0] * 30,
+            "volume": [1000] * 30,
+        }
+    )
+
+    class _FakeKIS:
+        def get_current_price(self, symbol: str, market: str = "KR") -> Dict[str, Any]:
+            time.sleep(0.01)
+            return {"symbol": symbol, "price": 110.0, "open": 100.0, "high": 112.0, "low": 99.0, "volume": 2000}
+
+    provider = HybridMarketDataProvider(kis_client=_FakeKIS(), cache=SharedMarketCache(tmp_path / "shared_cache"))
+    provider.get_batch_daily_ohlcv = lambda syms, market="KR", progress_callback=None: {s: base_df.copy() for s in syms}  # type: ignore[method-assign]
+
+    main_tid = threading.get_ident()
+    callback_tids: List[int] = []
+
+    res = run_kr_screening(
+        ctx=ctx,
+        sheet_manager=sheet,
+        data_provider=provider,
+        universe_symbols=["005930", "000660", "035420"],
+        include_live_quotes_for_candidates=True,
+        selected_algo_ids=["kr_monthly_trend"],
+        progress_callback=lambda _r, _m: callback_tids.append(threading.get_ident()),
+    )
+
+    assert "diagnostics" in res
+    assert callback_tids and all(tid == main_tid for tid in callback_tids)

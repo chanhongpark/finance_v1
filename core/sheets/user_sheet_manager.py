@@ -90,6 +90,15 @@ class SheetBackend(ABC):
     def upsert_rows_by_key(self, tab_name: str, key_col: str, records: List[Dict[str, Any]]) -> None:
         pass
 
+    def ensure_worksheets_batch(self, schemas: Dict[str, List[str]]) -> None:
+        """Ensure all worksheets and headers exist (subclasses may batch API calls)."""
+        for tab_name, headers in schemas.items():
+            self.ensure_worksheet(tab_name, headers)
+
+    def read_records_batch(self, tab_names: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """Read multiple worksheets at once (subclasses may batch API calls)."""
+        return {tab: self.read_records(tab) for tab in tab_names}
+
 
 class InMemorySheetBackend(SheetBackend):
     """In-memory backend for unit/E2E tests and offline local simulation."""
@@ -222,6 +231,99 @@ class GSpreadBackend(SheetBackend):
             self._call_with_retry(ws.update, "A1", [headers], value_input_option="RAW")
             self._headers_cache[tab_name] = list(headers)
 
+    def ensure_worksheets_batch(self, schemas: Dict[str, List[str]]) -> None:
+        """
+        Batch-verify all required worksheets and headers:
+        - 1x `worksheets()` call to pre-populate worksheet cache
+        - 1x `values_batch_get()` call for all existing tabs' header rows
+        - Only writes when a tab is missing or lacks required columns
+        """
+        all_ws = self._call_with_retry(self._spreadsheet.worksheets)
+        for ws in all_ws:
+            self._ws_cache[ws.title] = ws
+
+        existing_tabs: List[str] = []
+        missing_tabs: List[str] = []
+        for tab_name in schemas:
+            if tab_name in self._ws_cache:
+                existing_tabs.append(tab_name)
+            else:
+                missing_tabs.append(tab_name)
+
+        for tab_name in missing_tabs:
+            headers = schemas[tab_name]
+            ws = self._call_with_retry(
+                self._spreadsheet.add_worksheet,
+                title=tab_name,
+                rows=1000,
+                cols=max(len(headers) + 2, 10),
+            )
+            self._ws_cache[tab_name] = ws
+            self._call_with_retry(ws.update, "A1", [headers], value_input_option="RAW")
+            self._headers_cache[tab_name] = list(headers)
+
+        if not existing_tabs:
+            return
+
+        ranges = [f"'{tab}'!1:1" for tab in existing_tabs]
+        batch_res = self._call_with_retry(self._spreadsheet.values_batch_get, ranges)
+        value_ranges = batch_res.get("valueRanges", []) if isinstance(batch_res, dict) else []
+
+        for idx, tab_name in enumerate(existing_tabs):
+            expected = schemas[tab_name]
+            vr = value_ranges[idx] if idx < len(value_ranges) else {}
+            rows = vr.get("values", []) if isinstance(vr, dict) else []
+            existing = [str(c) for c in rows[0]] if rows else []
+            ws = self._ws_cache[tab_name]
+            if not existing:
+                self._call_with_retry(ws.update, "A1", [expected], value_input_option="RAW")
+                self._headers_cache[tab_name] = list(expected)
+            else:
+                missing = compute_missing_columns(tab_name, existing)
+                if missing:
+                    new_headers = existing + missing
+                    self._call_with_retry(ws.update, "A1", [new_headers], value_input_option="RAW")
+                    self._headers_cache[tab_name] = list(new_headers)
+                else:
+                    self._headers_cache[tab_name] = list(existing)
+
+    @staticmethod
+    def _values_matrix_to_records(values: List[List[Any]]) -> List[Dict[str, Any]]:
+        """Convert raw Sheets 2D values array into list of string-preserved dicts (matching get_all_records)."""
+        if not values or len(values) < 2:
+            return []
+        headers = [str(h) for h in values[0]]
+        records: List[Dict[str, Any]] = []
+        for raw_row in values[1:]:
+            if not any(str(cell).strip() != "" for cell in raw_row):
+                continue
+            rec: Dict[str, Any] = {}
+            for col_idx, col_name in enumerate(headers):
+                if not col_name:
+                    continue
+                rec[col_name] = str(raw_row[col_idx]) if col_idx < len(raw_row) else ""
+            records.append(rec)
+        return records
+
+    def read_records_batch(self, tab_names: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """Read multiple worksheets in a single `values_batch_get` call, preserving leading zeros as strings."""
+        unique_tabs = list(dict.fromkeys(tab_names))
+        if not unique_tabs:
+            return {}
+        ranges = [f"'{tab}'" for tab in unique_tabs]
+        batch_res = self._call_with_retry(
+            self._spreadsheet.values_batch_get,
+            ranges,
+            params={"valueRenderOption": "FORMATTED_VALUE"},
+        )
+        value_ranges = batch_res.get("valueRanges", []) if isinstance(batch_res, dict) else []
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for idx, tab_name in enumerate(unique_tabs):
+            vr = value_ranges[idx] if idx < len(value_ranges) else {}
+            values = vr.get("values", []) if isinstance(vr, dict) else []
+            out[tab_name] = self._values_matrix_to_records(values)
+        return out
+
     def get_headers(self, tab_name: str) -> List[str]:
         if tab_name not in self._headers_cache or not self._headers_cache[tab_name]:
             ws = self._get_ws(tab_name)
@@ -312,7 +414,7 @@ class UserSheetManager:
         self,
         ctx: UserContext,
         backend: Optional[SheetBackend] = None,
-        cache_ttl_seconds: float = 30.0,
+        cache_ttl_seconds: float = 180.0,
         target_sheet_id: Optional[str] = None,
     ) -> None:
         effective_sheet_id = target_sheet_id if target_sheet_id is not None else ctx.sheet_id
@@ -339,9 +441,14 @@ class UserSheetManager:
         return isinstance(self._backend, InMemorySheetBackend)
 
     def ensure_schema(self) -> None:
-        """Verify all required tabs, backfill/dedup PendingOrders keys, and update schema_version (R2.1)."""
-        for tab_name, headers in SHEET_SCHEMAS.items():
-            self._backend.ensure_worksheet(tab_name, headers)
+        """Verify all required tabs in batch, backfill/dedup PendingOrders keys, and update schema_version (R2.1)."""
+        self._backend.ensure_worksheets_batch(SHEET_SCHEMAS)
+
+        # Warm PendingOrders + Settings together in a single batch read for startup checks
+        try:
+            self.prefetch_tabs(["PendingOrders", "Settings"])
+        except Exception as exc:
+            logger.warning("Startup batch prefetch skipped due to transient error: %s", exc)
 
         try:
             self._backfill_pending_order_keys()
@@ -354,7 +461,7 @@ class UserSheetManager:
 
     def _backfill_pending_order_keys(self) -> None:
         """Populate blank order_key and merge duplicate order_key rows (keeping most-progressed status)."""
-        records = self._backend.read_records("PendingOrders")
+        records = self._read_tab("PendingOrders", use_cache=True)
         if not records:
             return
         needs_blank_fill = False
@@ -396,6 +503,26 @@ class UserSheetManager:
             self._read_cache.pop(tab_name, None)
         else:
             self._read_cache.clear()
+
+    def prefetch_tabs(self, tab_names: List[str] | Tuple[str, ...], force: bool = False) -> None:
+        """Batch-read all uncached/expired tabs in a single API call to warm `_read_cache`."""
+        now = time.monotonic()
+        to_fetch: List[str] = []
+        for tab in tab_names:
+            if tab in to_fetch:
+                continue
+            if not force and tab in self._read_cache:
+                ts, _ = self._read_cache[tab]
+                if (now - ts) < self.cache_ttl_seconds:
+                    continue
+            to_fetch.append(tab)
+        if not to_fetch:
+            return
+        fetched = self._backend.read_records_batch(to_fetch)
+        done_ts = time.monotonic()
+        for tab in to_fetch:
+            recs = fetched.get(tab, [])
+            self._read_cache[tab] = (done_ts, [dict(r) for r in recs])
 
     def _read_tab(self, tab_name: str, use_cache: bool = True) -> List[Dict[str, Any]]:
         now = time.monotonic()

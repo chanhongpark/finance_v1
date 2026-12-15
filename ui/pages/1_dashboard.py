@@ -1,7 +1,9 @@
 """Page 1: Dashboard — Open Lots, Manual Holding Onboarding/Reconciliation, Per-Algo Performance (R3.1, R5.7)."""
 from __future__ import annotations
 
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, time
+import threading
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -12,7 +14,7 @@ from core.execution.order_service import OrderService
 from core.execution.runner import run_daily_reconciliation
 from core.ledger.calculator import calculate_algorithm_performance, recalculate_lot_from_fills
 from core.ledger.models import LotStatus, PendingOrderStatus
-from core.market_calendar import is_market_regular_session_open, kr_after_hours_phase
+from core.market_calendar import is_market_regular_session_open, kr_after_hours_phase, market_now
 from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
@@ -24,6 +26,19 @@ _PRICE_REFRESH_INTERVAL = "60s"
 _PENDING_DIALOG_KEY = "_dashboard_pending_dialog"
 # {(market, symbol): {"price": float, "day_change": float|None, "day_change_pct": float|None, "fetched_at": datetime}}
 _PRICE_CACHE_KEY = "_dashboard_live_price_cache"
+# Process-wide closed-market quote cache shared across sessions/users: {(market, symbol, bucket): quote_entry}
+_CLOSED_QUOTE_CACHE: dict[tuple[str, str, str], dict] = {}
+_CLOSED_QUOTE_LOCK = threading.Lock()
+_CLOSED_QUOTE_MAX_ENTRIES = 1000
+
+
+def _closed_market_bucket(market: str) -> str:
+    """Cache key bucket for off-hours closing quotes (splits pre-open vs post-close of each local date)."""
+    mkt = market.upper()
+    now_local = market_now(mkt)
+    open_time = time(9, 0) if mkt == "KR" else time(9, 30)
+    phase = "pre" if now_local.time() < open_time else "post"
+    return f"{now_local.strftime('%Y-%m-%d')}_{phase}"
 
 
 @st.cache_data(ttl="10m", max_entries=200)
@@ -65,6 +80,11 @@ def render_dashboard(services: AppServices) -> None:
     with st.container(horizontal=True, vertical_alignment="center"):
         st.title("대시보드", icon=":material/dashboard:", anchor=False)
         with st.container(horizontal=True, horizontal_alignment="right", width="content"):
+            refresh_clicked = st.button(
+                "새로고침",
+                icon=":material/refresh:",
+                help="Google Sheet 원장 캐시와 시세 캐시를 비우고 최신 데이터를 다시 불러옵니다.",
+            )
             sync_clicked = st.button(
                 "KIS 잔고 동기화",
                 icon=":material/sync:",
@@ -75,6 +95,16 @@ def render_dashboard(services: AppServices) -> None:
                 icon=":material/add:",
                 help="매수 히스토리가 없는 기존 보유 종목을 원장에 직접 등록합니다.",
             )
+
+    if refresh_clicked:
+        services.sheet.invalidate_cache()
+        st.session_state.pop(_PRICE_CACHE_KEY, None)
+        with _CLOSED_QUOTE_LOCK:
+            _CLOSED_QUOTE_CACHE.clear()
+        st.rerun()
+
+    # Batch-fetch all 5 dashboard tabs in a single Sheets API call when uncached/expired
+    services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
 
     halt_settings = services.sheet.load_user_settings()
     if halt_settings.trading_halted:
@@ -161,7 +191,13 @@ def render_dashboard(services: AppServices) -> None:
         st.badge(f"한국 주식 {len(kr_open)}건", color="blue")
         st.badge(f"미국 주식 {len(us_open)}건", color="violet")
 
-    _render_live_price_section(
+    any_session_open = (
+        is_market_regular_session_open("KR")
+        or (kr_after_hours_phase() is not None)
+        or is_market_regular_session_open("US")
+    )
+    render_price_fn = _render_live_price_section_polling if any_session_open else _render_live_price_section_static
+    render_price_fn(
         services,
         lots,
         fills,
@@ -185,7 +221,7 @@ def _request_dialog(opener: Callable[[], None]) -> None:
 
 
 @st.fragment(run_every=_PRICE_REFRESH_INTERVAL)
-def _render_live_price_section(
+def _render_live_price_section_polling(
     services: AppServices,
     lots: list,
     fills: list,
@@ -194,28 +230,97 @@ def _render_live_price_section(
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
 ) -> None:
-    """Partial rerun every minute: refresh live quotes and re-render only the price-dependent sections."""
+    """Partial rerun every minute while at least one market is open."""
+    _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
+
+
+@st.fragment
+def _render_live_price_section_static(
+    services: AppServices,
+    lots: list,
+    fills: list,
+    kr_open: list,
+    us_open: list,
+    algo_configs: dict,
+    global_hard_stop_loss_pct: float,
+) -> None:
+    """Static fragment (no 60s polling) when both KR and US markets are closed."""
+    _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
+
+
+def _render_live_price_section_body(
+    services: AppServices,
+    lots: list,
+    fills: list,
+    kr_open: list,
+    us_open: list,
+    algo_configs: dict,
+    global_hard_stop_loss_pct: float,
+) -> None:
+    """Refresh live quotes (in parallel when multiple symbols) and render the price-dependent sections."""
     # Fetch live quotes only while each market is trading (KR regular 09:00~15:30 + after-hours
-    # 15:40~20:00 KST, US regular 09:30~16:00 ET, holidays excluded). Outside the session the last fetched price is reused;
-    # a symbol with no cached price yet is fetched once so the cards still show a price.
+    # 15:40~20:00 KST, US regular 09:30~16:00 ET, holidays excluded). Outside the session the last
+    # closing quote is reused (and shared across sessions via _CLOSED_QUOTE_CACHE).
     now = datetime.now(_KST)
     session_open = {
         "KR": is_market_regular_session_open("KR") or kr_after_hours_phase() is not None,
         "US": is_market_regular_session_open("US"),
     }
+    closed_buckets = {
+        mkt: _closed_market_bucket(mkt) for mkt, is_open in session_open.items() if not is_open
+    }
     price_cache: dict[tuple[str, str], dict] = st.session_state.setdefault(_PRICE_CACHE_KEY, {})
     live_quotes: dict[tuple[str, str], dict] = {}
-    failed = 0
+    to_fetch: list[tuple[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
     for lot in [*kr_open, *us_open]:
         key = (lot.market.upper(), lot.symbol)
-        if key in live_quotes:
+        if key in seen_keys:
             continue
+        seen_keys.add(key)
+
         raw_cached = price_cache.get(key)
         cached = raw_cached if isinstance(raw_cached, dict) else None
-        if cached is not None and float(cached.get("price", 0.0) or 0.0) > 0 and not session_open.get(key[0], False):
-            live_quotes[key] = cached
-            continue
-        quote = services.data_provider.get_live_quote(lot.symbol, market=lot.market)
+        is_open = session_open.get(key[0], False)
+
+        if not is_open:
+            if cached is not None and float(cached.get("price", 0.0) or 0.0) > 0:
+                live_quotes[key] = cached
+                continue
+            bucket = closed_buckets.get(key[0], "")
+            with _CLOSED_QUOTE_LOCK:
+                shared_entry = _CLOSED_QUOTE_CACHE.get((key[0], key[1], bucket))
+            if shared_entry is not None and float(shared_entry.get("price", 0.0) or 0.0) > 0:
+                price_cache[key] = shared_entry
+                live_quotes[key] = shared_entry
+                continue
+        to_fetch.append(key)
+
+    fetched_quotes: dict[tuple[str, str], dict | None] = {}
+    if len(to_fetch) > 1:
+        max_workers = min(6, len(to_fetch))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_map = {
+                pool.submit(services.data_provider.get_live_quote, sym, mkt): (mkt, sym)
+                for mkt, sym in to_fetch
+            }
+            for fut in as_completed(fut_map):
+                key = fut_map[fut]
+                try:
+                    fetched_quotes[key] = fut.result()
+                except Exception:
+                    fetched_quotes[key] = None
+    elif len(to_fetch) == 1:
+        mkt, sym = to_fetch[0]
+        try:
+            fetched_quotes[(mkt, sym)] = services.data_provider.get_live_quote(sym, market=mkt)
+        except Exception:
+            fetched_quotes[(mkt, sym)] = None
+
+    failed = 0
+    for key in to_fetch:
+        quote = fetched_quotes.get(key)
         price, day_change, day_change_pct = _extract_quote_info(quote)
         if price > 0:
             entry = {
@@ -226,8 +331,16 @@ def _render_live_price_section(
             }
             price_cache[key] = entry
             live_quotes[key] = entry
+            if not session_open.get(key[0], False):
+                bucket = closed_buckets.get(key[0], "")
+                with _CLOSED_QUOTE_LOCK:
+                    if len(_CLOSED_QUOTE_CACHE) >= _CLOSED_QUOTE_MAX_ENTRIES:
+                        _CLOSED_QUOTE_CACHE.clear()
+                    _CLOSED_QUOTE_CACHE[(key[0], key[1], bucket)] = entry
         else:
             failed += 1
+            raw_cached = price_cache.get(key)
+            cached = raw_cached if isinstance(raw_cached, dict) else None
             if cached is not None:
                 live_quotes[key] = cached
             elif isinstance(raw_cached, tuple) and raw_cached:
