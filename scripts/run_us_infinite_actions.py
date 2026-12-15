@@ -66,6 +66,10 @@ def resolve_target_us_symbols(sheet: UserSheetManager, env_symbols: str | None =
 
 
 def main() -> int:
+    from dotenv import load_dotenv
+
+    load_dotenv(override=False)
+
     if is_us_market_holiday() and os.getenv("FORCE_RUN", "").lower() != "true":
         logger.info("US market holiday/weekend detected. Skipping execution.")
         return 0

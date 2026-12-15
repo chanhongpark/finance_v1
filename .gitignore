@@ -11,6 +11,8 @@ env/
 /data/
 /logs/
 .env
+.env.*
+!.env.example
 .streamlit/secrets.toml
 *.json
 !tests/fixtures/*.json

@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import importlib
 
+from dotenv import load_dotenv
 import streamlit as st
+
+load_dotenv(override=False)
 
 from ui.auth import get_app_services, render_logout_button
 from ui.components.header import render_app_header
