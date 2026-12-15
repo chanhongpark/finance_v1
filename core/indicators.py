@@ -174,6 +174,23 @@ def resample_to_monthly(daily_df: pd.DataFrame) -> pd.DataFrame:
     return monthly[["date", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
 
+def _is_local_peak(values: np.ndarray, idx: int, left: int, right: int) -> bool:
+    """Return True if `idx` is a genuine local maximum over `[idx - left, idx + right]` (not a flat or boundary slope)."""
+    if left < 1 or right < 1 or idx < left or idx + right >= len(values):
+        return False
+    val = float(values[idx])
+    if val <= 0:
+        return False
+    left_slice = values[idx - left:idx]
+    right_slice = values[idx + 1:idx + right + 1]
+    return bool(
+        val >= float(np.max(left_slice))
+        and val >= float(np.max(right_slice))
+        and val > float(np.min(left_slice))
+        and val > float(np.min(right_slice))
+    )
+
+
 def detect_cup_and_handle(
     df: pd.DataFrame,
     min_cup_bars: int = 20,
@@ -185,8 +202,19 @@ def detect_cup_and_handle(
     max_rim_diff: float = 0.08,
     max_handle_depth_ratio: float = 0.50,
     vol_breakout_mult: float = 1.3,
+    peak_order: int = 3,
+    overhead_lookback: int = 25,
+    max_handle_overshoot: float = 0.03,
 ) -> Optional[Dict[str, Any]]:
-    """Detect Cup & Handle chart pattern (migrated from dalpan_kis/core/indicators.py)."""
+    """
+    Detect Cup & Handle chart pattern using true swing-high (local peak) rims.
+
+    Guards against common false-positive failure modes:
+    - Both left rim (p1) and right rim (p2) must be genuine local peaks, never window boundaries.
+    - Left rim (p1) must not sit below higher overhead resistance in the preceding `overhead_lookback` bars.
+    - No bar inside the cup may exceed `max(p1, p2) * 1.02` (prevents cherry-picking a mid-decline point).
+    - Handle highs must stay within `p2 * (1 + max_handle_overshoot)` (handle is a consolidation, not a runaway rally).
+    """
     min_required_len = min_cup_bars + min_handle_bars + 15
     if df is None or len(df) < min_required_len:
         return None
@@ -211,17 +239,35 @@ def detect_cup_and_handle(
     if vol_ma20 <= 0:
         vol_ma20 = 1.0
 
+    order = max(1, int(peak_order))
     best_pattern: Optional[Dict[str, Any]] = None
     best_score = -1
 
-    for h_len in range(min_handle_bars, min_handle_bars + min(15, max_handle_bars - min_handle_bars + 1)):
-        p2_idx = curr_idx - h_len
-        if p2_idx < min_cup_bars + 10:
+    # Candidate right rims (p2): handle occupies [p2_idx + 1 .. curr_idx - 1]
+    # with length in [min_handle_bars, max_handle_bars].
+    p2_min_idx = max(min_cup_bars + max(order, 5), curr_idx - max_handle_bars - 1)
+    p2_max_idx = curr_idx - min_handle_bars - 1
+    if p2_min_idx > p2_max_idx:
+        return None
+
+    # Pre-compute true local peaks for p1 candidates across the chart.
+    p1_peaks = [
+        i for i in range(max(5, order), p2_max_idx - min_cup_bars + 1)
+        if _is_local_peak(high, i, left=order, right=order)
+    ]
+    if not p1_peaks:
+        return None
+
+    for actual_p2_idx in range(p2_max_idx, p2_min_idx - 1, -1):
+        handle_len = curr_idx - actual_p2_idx - 1
+        if not (min_handle_bars <= handle_len <= max_handle_bars):
             continue
 
-        p2_start = max(0, p2_idx - 3)
-        p2_end = min(curr_idx - 1, p2_idx + 3)
-        actual_p2_idx = p2_start + int(np.argmax(high[p2_start:p2_end + 1]))
+        # Right rim (p2) must be a genuine local peak (not a rising-slope boundary).
+        p2_right_span = min(order, handle_len)
+        if not _is_local_peak(high, actual_p2_idx, left=order, right=p2_right_span):
+            continue
+
         p2_price = float(high[actual_p2_idx])
         if p2_price <= 0:
             continue
@@ -234,21 +280,44 @@ def detect_cup_and_handle(
 
         handle_low = float(np.min(handle_lows))
         handle_high = float(np.max(handle_highs))
-        handle_depth = (p2_price - handle_low) / p2_price
+        if handle_high > p2_price * (1.0 + max_handle_overshoot):
+            continue
 
-        for cup_len in range(min_cup_bars, min(max_cup_bars, actual_p2_idx - 5), 3):
-            p1_start = max(5, actual_p2_idx - cup_len)
-            p1_end = max(5, actual_p2_idx - min_cup_bars)
-            if p1_start >= p1_end:
+        handle_depth = (p2_price - handle_low) / p2_price
+        if handle_depth < 0:
+            continue
+
+        p1_lo = max(5, actual_p2_idx - max_cup_bars)
+        p1_hi = actual_p2_idx - min_cup_bars
+
+        for p1_idx in p1_peaks:
+            if p1_idx < p1_lo or p1_idx > p1_hi:
                 continue
 
-            p1_idx = p1_start + int(np.argmax(high[p1_start:p1_end]))
             p1_price = float(high[p1_idx])
             if p1_price <= 0:
                 continue
 
+            # Overhead resistance & prior uptrend check before p1:
+            # p1 must be the top of the preceding advance (no materially higher peak in the lookback window).
+            pre_start = max(0, p1_idx - max(1, int(overhead_lookback)))
+            if p1_idx <= pre_start:
+                continue
+            pre_high = float(np.max(high[pre_start:p1_idx]))
+            if pre_high > p1_price * 1.02:
+                continue
+            pre_low = float(np.min(low[pre_start:p1_idx]))
+            pre_gain = (p1_price - pre_low) / max(1e-5, pre_low)
+            if pre_gain < 0.12:
+                continue
+
             cup_inner_lows = low[p1_idx + 1:actual_p2_idx]
+            cup_inner_highs = high[p1_idx + 1:actual_p2_idx]
             if len(cup_inner_lows) < 8:
+                continue
+
+            # No interior bar may exceed the cup rims (blocks mid-decline cherry-picking).
+            if float(np.max(cup_inner_highs)) > max(p1_price, p2_price) * 1.02:
                 continue
 
             cup_low_rel = int(np.argmin(cup_inner_lows))
@@ -273,14 +342,6 @@ def detect_cup_and_handle(
 
             cup_midpoint = cup_low + (p1_price - cup_low) * (1.0 - max_handle_depth_ratio)
             if handle_low < cup_midpoint:
-                continue
-
-            pre_start = max(0, p1_idx - 25)
-            if p1_idx <= pre_start:
-                continue
-            pre_low = float(np.min(low[pre_start:p1_idx]))
-            pre_gain = (p1_price - pre_low) / max(1e-5, pre_low)
-            if pre_gain < 0.12:
                 continue
 
             pivot_price = max(p2_price, handle_high)

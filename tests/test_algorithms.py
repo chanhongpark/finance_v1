@@ -469,3 +469,84 @@ def test_monthly_trend_quality_filters() -> None:
         assert algo.evaluate_entry(sym, wick_df, extra={"monthly_df": wick_df, "diagnostics": sink}) is None
         assert any(c.name == "월봉 캔들 형태" and not c.passed for c in sink["conditions"])
 
+
+def test_detect_cup_and_handle_structural_guards() -> None:
+    """Verify detect_cup_and_handle enforces true swing-high rims, overhead resistance, cup ceiling, and handle cap."""
+    from core.indicators import calculate_technical_indicators, detect_cup_and_handle
+
+    def _build_cup_df(
+        *,
+        pre_prices: list[float],
+        cup_prices: list[float],
+        handle_prices: list[float],
+        breakout_close: float,
+        breakout_vol: float = 2500.0,
+    ) -> pd.DataFrame:
+        closes = pre_prices + cup_prices + handle_prices + [breakout_close]
+        base = date(2026, 1, 2)
+        rows = []
+        for i, c in enumerate(closes):
+            rows.append(
+                {
+                    "date": (base + timedelta(days=i)).strftime("%Y-%m-%d"),
+                    "open": c,
+                    "high": c,
+                    "low": c,
+                    "close": c,
+                    "volume": breakout_vol if i == len(closes) - 1 else 1000.0,
+                }
+            )
+        return calculate_technical_indicators(pd.DataFrame(rows), min_bars=35)
+
+    # Prior uptrend: 70 -> 100 over 20 bars (p1 at index 19 = 100.0)
+    pre = [70.0 + 30.0 * (i / 19.0) for i in range(20)]
+    # Smooth U-shaped cup over 28 bars: 100 -> 80 -> 100 (p2 at index 47 = 100.0)
+    cup = [
+        98.0, 95.0, 92.0, 89.0, 86.0, 84.0, 82.0, 81.0,
+        80.0, 80.0, 80.5, 80.0, 81.0, 82.0, 83.0, 85.0,
+        87.0, 89.0, 91.0, 93.0, 95.0, 96.5, 97.5, 98.5,
+        99.0, 99.5, 99.8, 100.0,
+    ]
+    # Shallow handle over 6 bars: 98 -> 94 -> 99
+    handle = [98.0, 96.0, 94.0, 95.0, 97.0, 99.0]
+
+    # 1. Clean genuine Cup & Handle -> detected with exact p1 & p2 peaks
+    clean_df = _build_cup_df(pre_prices=pre, cup_prices=cup, handle_prices=handle, breakout_close=102.0)
+    pat = detect_cup_and_handle(clean_df)
+    assert pat is not None and pat["is_pattern"] is True
+    assert pat["is_breakout"] is True
+    assert pat["p1_price"] == 100.0
+    assert pat["p2_price"] == 100.0
+    assert pat["cup_low_price"] == 80.0
+
+    # 2. Mid-decline boundary cherry-picking (real peak 115 drops >40% to 65, so only falling slope ~98 fits rim_diff/depth)
+    deep_pre = [70.0 + 45.0 * (i / 19.0) for i in range(20)]  # peak at 115.0
+    deep_cup = [
+        110.0, 104.0, 98.0, 90.0, 82.0, 75.0, 70.0, 67.0,
+        65.0, 65.0, 66.0, 67.0, 70.0, 73.0, 76.0, 79.0,
+        82.0, 85.0, 88.0, 90.0, 92.0, 94.0, 95.0, 96.0,
+        97.0, 98.0, 99.0, 100.0,
+    ]
+    deep_df = _build_cup_df(pre_prices=deep_pre, cup_prices=deep_cup, handle_prices=handle, breakout_close=102.0)
+    assert detect_cup_and_handle(deep_df, max_cup_depth=0.38) is None
+
+    # 3. Overhead resistance before p1 (higher peak 115 ten bars before a lower local peak 100)
+    overhead_pre = [
+        70.0, 80.0, 90.0, 100.0, 110.0, 115.0, 108.0, 100.0, 92.0, 88.0,
+        85.0, 86.0, 88.0, 90.0, 92.0, 94.0, 96.0, 98.0, 99.0, 100.0,
+    ]
+    overhead_df = _build_cup_df(pre_prices=overhead_pre, cup_prices=cup, handle_prices=handle, breakout_close=102.0)
+    assert detect_cup_and_handle(overhead_df) is None
+
+    # 4. Runaway handle surging >3% above p2 (handle_high=112 vs p2=100) -> rejected
+    runaway_handle = [98.0, 95.0, 96.0, 104.0, 112.0, 108.0]
+    runaway_df = _build_cup_df(pre_prices=pre, cup_prices=cup, handle_prices=runaway_handle, breakout_close=114.0)
+    assert detect_cup_and_handle(runaway_df) is None
+
+    # 5. Cup interior spike exceeding rims (108 inside cup vs p1=p2=100) -> rejected
+    spiky_cup = list(cup)
+    spiky_cup[18] = 108.0
+    spiky_df = _build_cup_df(pre_prices=pre, cup_prices=spiky_cup, handle_prices=handle, breakout_close=102.0)
+    assert detect_cup_and_handle(spiky_df) is None
+
+
