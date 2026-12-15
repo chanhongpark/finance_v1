@@ -11,8 +11,6 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
-logger = logging.getLogger(__name__)
-
 from core.execution.order_service import OrderService
 from core.execution.runner import run_daily_reconciliation
 from core.ledger.calculator import calculate_algorithm_performance, recalculate_lot_from_fills
@@ -22,6 +20,8 @@ from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
 from ui.components.responsive_cards import compute_lot_guidance_with_status, render_lot_card
+
+logger = logging.getLogger(__name__)
 
 
 _KST = ZoneInfo("Asia/Seoul")
@@ -120,7 +120,10 @@ def render_dashboard(services: AppServices) -> None:
         st.rerun()
 
     # Batch-fetch all 5 dashboard tabs in a single Sheets API call when uncached/expired
-    services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
+    try:
+        services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
+    except Exception as exc:
+        logger.warning("Dashboard batch prefetch skipped due to error: %s", exc)
 
     halt_settings = services.sheet.load_user_settings()
     if halt_settings.trading_halted:
@@ -246,7 +249,13 @@ def _render_live_price_section_polling(
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
 ) -> None:
-    """Partial rerun every minute while at least one market is open."""
+    """Partial rerun every minute while at least one market is open; auto-switches back to 5m once all close."""
+    if not (
+        is_market_regular_session_open("KR")
+        or (kr_after_hours_phase() is not None)
+        or is_market_regular_session_open("US")
+    ):
+        st.rerun(scope="app")
     _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
 
 

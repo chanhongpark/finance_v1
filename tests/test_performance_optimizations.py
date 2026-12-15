@@ -199,9 +199,8 @@ def test_kis_client_rate_limits_and_persistent_us_exchange_cache(tmp_path: Path,
     assert calls_second == ["AMS"]
 
 
-def test_kis_client_token_lock_prevents_concurrent_issuance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_kis_client_token_lock_prevents_concurrent_issuance(tmp_path: Path) -> None:
     ctx = UserContext("u_tok", UserCredentials(kis_app_key="K", kis_app_secret="S", is_mock=True), "s1", base_data_dir=tmp_path / "data")
-    client = KISClient(ctx, calls_per_second=100.0)
     post_count = 0
     post_lock = threading.Lock()
 
@@ -212,14 +211,15 @@ def test_kis_client_token_lock_prevents_concurrent_issuance(tmp_path: Path, monk
         def json(self) -> Dict[str, Any]:
             return {"access_token": "shared_tok", "expires_in": 3600}
 
-    def fake_post(*_args: Any, **_kwargs: Any) -> _TokResp:
-        nonlocal post_count
-        time.sleep(0.05)
-        with post_lock:
-            post_count += 1
-        return _TokResp()
+    class _FakeSession:
+        def post(self, *_args: Any, **_kwargs: Any) -> _TokResp:
+            nonlocal post_count
+            time.sleep(0.05)
+            with post_lock:
+                post_count += 1
+            return _TokResp()
 
-    monkeypatch.setattr(client._session, "post", fake_post)
+    client = KISClient(ctx, calls_per_second=100.0, session=_FakeSession())  # type: ignore[arg-type]
 
     results: List[str] = []
     threads = [threading.Thread(target=lambda: results.append(client.get_access_token())) for _ in range(5)]
@@ -289,9 +289,44 @@ def test_duplicate_header_raises_and_ledger_ttl_is_shorter(tmp_path: Path) -> No
 def test_reserved_shared_user_id_is_blocked() -> None:
     from core.context import sanitize_user_id
 
-    for bad in ("shared", "SHARED", " Shared "):
+    for bad in ("shared", "SHARED", " Shared ", "shared.", "shared..", "user."):
         with pytest.raises(ValueError, match="reserved"):
             sanitize_user_id(bad)
+
+
+def test_read_records_batch_isolates_malformed_tab() -> None:
+    tabs = {
+        "Lots": [["lot_id", "symbol"], ["lot_1", "005930"]],
+        "Algorithms": [["algo_id", "note", "note"], ["a1", "x", "y"]],
+    }
+    backend, _ = _make_fake_gspread_backend(tabs)
+    res = backend.read_records_batch(["Lots", "Algorithms"])
+    assert "Lots" in res and res["Lots"] == [{"lot_id": "lot_1", "symbol": "005930"}]
+    assert "Algorithms" not in res
+
+
+def test_live_quote_single_flight_deduplicates_concurrent_calls(tmp_path: Path) -> None:
+    call_count = 0
+    call_lock = threading.Lock()
+
+    class _SlowKIS:
+        def get_current_price(self, symbol: str, market: str = "KR") -> Dict[str, Any]:
+            nonlocal call_count
+            time.sleep(0.05)
+            with call_lock:
+                call_count += 1
+            return {"symbol": symbol, "price": 75000.0}
+
+    provider = HybridMarketDataProvider(kis_client=_SlowKIS(), cache=SharedMarketCache(tmp_path / "shared_cache"))
+    results: List[Any] = []
+    threads = [threading.Thread(target=lambda: results.append(provider.get_live_quote("005930", "KR"))) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert call_count == 1
+    assert len(results) == 5 and all(r and r["price"] == 75000.0 for r in results)
 
 
 def test_kr_closed_market_bucket_separates_mid_gap_from_post_close() -> None:

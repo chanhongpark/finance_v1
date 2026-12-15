@@ -151,7 +151,13 @@ class UserSettings:
 def sanitize_user_id(user_id: str) -> str:
     """Convert user_id (e.g., email or alias) into a safe single directory name."""
     cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", user_id.strip())
-    if not cleaned or cleaned in {".", ".."} or ".." in cleaned or cleaned.lower() == "shared":
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or ".." in cleaned
+        or cleaned.endswith(".")
+        or cleaned.rstrip(". ").lower() == "shared"
+    ):
         raise ValueError(f"Invalid or reserved user_id for directory isolation: {user_id!r}")
     return cleaned
 

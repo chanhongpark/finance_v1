@@ -134,6 +134,7 @@ class HybridMarketDataProvider:
         self.quote_failure_backoff_seconds = quote_failure_backoff_seconds
         self._quote_lock = threading.Lock()
         self._quote_failures: Dict[Tuple[str, str], float] = {}
+        self._inflight_quotes: Dict[Tuple[str, str], threading.Event] = {}
         self.max_workers = max_workers
         self.holiday_recheck_seconds = holiday_recheck_seconds
         self.post_close_recheck_seconds = post_close_recheck_seconds
@@ -523,6 +524,8 @@ class HybridMarketDataProvider:
         norm_sym = self._normalize_symbol(symbol, mkt)
         key = (mkt, norm_sym)
         now = time.monotonic()
+        wait_event: Optional[threading.Event] = None
+        own_event: Optional[threading.Event] = None
         with self._quote_lock:
             if key in self._quote_cache:
                 ts, cached_quote = self._quote_cache[key]
@@ -535,18 +538,39 @@ class HybridMarketDataProvider:
             if failed_at is not None and (now - failed_at) < self.quote_failure_backoff_seconds:
                 return None
 
+            # Single-flight deduplication: if another thread is already fetching this symbol, wait for it
+            wait_event = self._inflight_quotes.get(key)
+            if wait_event is None:
+                own_event = threading.Event()
+                self._inflight_quotes[key] = own_event
+
+        if wait_event is not None:
+            wait_event.wait(timeout=15.0)
+            with self._quote_lock:
+                if key in self._quote_cache:
+                    return dict(self._quote_cache[key][1])
+            return None
+
         try:
-            quote = self.kis_client.get_current_price(norm_sym, market=mkt)
-        except Exception as exc:
-            logger.warning("KIS live quote failed for %s (%s): %s", norm_sym, mkt, exc)
-            quote = None
-        with self._quote_lock:
-            if quote:
-                self._quote_cache[key] = (now, dict(quote))
-                self._quote_failures.pop(key, None)
-            else:
-                self._quote_failures[key] = now
-        return quote
+            try:
+                quote = self.kis_client.get_current_price(norm_sym, market=mkt)
+            except Exception as exc:
+                logger.warning("KIS live quote failed for %s (%s): %s", norm_sym, mkt, exc)
+                quote = None
+            done_now = time.monotonic()
+            with self._quote_lock:
+                if quote:
+                    self._quote_cache[key] = (done_now, dict(quote))
+                    self._quote_failures.pop(key, None)
+                else:
+                    self._quote_failures[key] = done_now
+            return quote
+        finally:
+            if own_event is not None:
+                with self._quote_lock:
+                    if self._inflight_quotes.get(key) is own_event:
+                        self._inflight_quotes.pop(key, None)
+                own_event.set()
 
     @staticmethod
     def _resolve_live_stitch_date(

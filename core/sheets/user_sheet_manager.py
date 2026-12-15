@@ -331,7 +331,10 @@ class GSpreadBackend(SheetBackend):
         for idx, tab_name in enumerate(unique_tabs):
             vr = value_ranges[idx] if idx < len(value_ranges) else {}
             values = vr.get("values", []) if isinstance(vr, dict) else []
-            out[tab_name] = self._values_matrix_to_records(values, tab_name=tab_name)
+            try:
+                out[tab_name] = self._values_matrix_to_records(values, tab_name=tab_name)
+            except ValueError as exc:
+                logger.error("Skipping malformed tab '%s' during batch read: %s", tab_name, exc)
         return out
 
     def get_headers(self, tab_name: str) -> List[str]:
@@ -540,8 +543,8 @@ class UserSheetManager:
         fetched = self._backend.read_records_batch(to_fetch)
         done_ts = time.monotonic()
         for tab in to_fetch:
-            recs = fetched.get(tab, [])
-            self._read_cache[tab] = (done_ts, [dict(r) for r in recs])
+            if tab in fetched:
+                self._read_cache[tab] = (done_ts, [dict(r) for r in fetched[tab]])
 
     def _read_tab(self, tab_name: str, use_cache: bool = True) -> List[Dict[str, Any]]:
         now = time.monotonic()

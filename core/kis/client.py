@@ -70,6 +70,14 @@ class KISOrderNotSentError(RuntimeError):
 class KISClient:
     """Per-user KIS API client with isolated token cache in data/<user_id>/kis_token.json."""
 
+    @staticmethod
+    def _build_session() -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=6, pool_maxsize=6)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        return sess
+
     def __init__(
         self,
         ctx: UserContext,
@@ -78,6 +86,12 @@ class KISClient:
         quote_timeout: float = 5.0,
         session: Optional[requests.Session] = None,
     ) -> None:
+        """
+        Initialize KISClient.
+        When `session` is omitted, each thread gets its own thread-local `requests.Session`
+        for connection reuse without cross-thread Session sharing. If a custom `session` is
+        injected (e.g. for tests), callers are responsible for its thread safety.
+        """
         self.ctx = ctx
         self.base_url = KIS_MOCK_BASE if ctx.is_mock else KIS_REAL_BASE
         self.timeout = timeout
@@ -94,21 +108,29 @@ class KISClient:
         self._token_lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._token_expires_at: Optional[datetime] = None
-        if session is not None:
-            self._session = session
-        else:
-            self._session = requests.Session()
-            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
-            self._session.mount("https://", adapter)
-            self._session.mount("http://", adapter)
+        self._injected_session = session
+        self._owner_thread_id = threading.get_ident()
+        self._session = session if session is not None else self._build_session()
+        self._thread_local = threading.local()
         self._us_exchange_cache_path: Path = ctx.base_data_dir / "shared" / "us_exchange_cache.json"
         self._us_exchange_cache: Dict[str, str] = self._load_us_exchange_cache()
 
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        if threading.get_ident() == self._owner_thread_id:
+            return self._session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = self._build_session()
+            self._thread_local.session = sess
+        return sess
+
     def _http_get(self, url: str, **kwargs: Any) -> Any:
-        return self._session.get(url, **kwargs)
+        return self._get_session().get(url, **kwargs)
 
     def _http_post(self, url: str, **kwargs: Any) -> Any:
-        return self._session.post(url, **kwargs)
+        return self._get_session().post(url, **kwargs)
 
     def _load_us_exchange_cache(self) -> Dict[str, str]:
         with _EXCHANGE_CACHE_LOCK:
