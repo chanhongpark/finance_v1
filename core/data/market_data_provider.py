@@ -514,6 +514,19 @@ class HybridMarketDataProvider:
                     progress_callback(completed, total)
         return results
 
+    def _inflight_wait_budget_seconds(self) -> float:
+        """
+        Upper bound for waiting on another thread's in-flight quote fetch. Covers the owner's worst case:
+        queueing behind the shared per-AppKey rate limiter (e.g. 2 cps on mock with many workers),
+        a token refresh, and up to 3 US exchange probes.
+        """
+        client = self.kis_client
+        q_to = float(getattr(client, "quote_timeout", 5.0) or 5.0)
+        t_to = float(getattr(client, "timeout", 10.0) or 10.0)
+        min_interval = float(getattr(getattr(client, "rate_limiter", None), "min_interval", 0.2) or 0.2)
+        queue_slots = max(8, int(self.max_workers)) * 3
+        return max(15.0, q_to * 3.0 + t_to + min_interval * queue_slots + 5.0)
+
     def get_live_quote(self, symbol: str, market: str = "KR") -> Optional[Dict[str, Any]]:
         """
         Stage 2 live quote lookup via KIS API with short TTL cache.
@@ -545,17 +558,20 @@ class HybridMarketDataProvider:
                 self._inflight_quotes[key] = own_event
 
         if wait_event is not None:
-            q_to = float(getattr(self.kis_client, "quote_timeout", 5.0) or 5.0)
-            t_to = float(getattr(self.kis_client, "timeout", 10.0) or 10.0)
-            wait_timeout = max(15.0, q_to * 3.0 + t_to + 5.0)
-            wait_event.wait(timeout=wait_timeout)
-            after_wait = time.monotonic()
-            with self._quote_lock:
-                if key in self._quote_cache:
-                    ts, cached_quote = self._quote_cache[key]
-                    if (after_wait - ts) < self.quote_ttl_seconds:
-                        return dict(cached_quote)
-            return None
+            deadline = time.monotonic() + self._inflight_wait_budget_seconds()
+            # Wait in short slices: return as soon as the owner finishes OR any fresh quote lands in the cache.
+            # The owner always sets the event in `finally`, so the budget only guards against a wedged thread.
+            while True:
+                remaining = deadline - time.monotonic()
+                finished = wait_event.wait(timeout=max(0.0, min(1.0, remaining)))
+                check_now = time.monotonic()
+                with self._quote_lock:
+                    if key in self._quote_cache:
+                        ts, cached_quote = self._quote_cache[key]
+                        if ts >= now and (check_now - ts) < self.quote_ttl_seconds:
+                            return dict(cached_quote)
+                if finished or remaining <= 0:
+                    return None
 
         try:
             try:

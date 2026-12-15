@@ -62,6 +62,12 @@ _US_ORDER_EXCG_TO_EXCD = {"NASD": "NAS", "NYSE": "NYS", "AMEX": "AMS"}
 
 KIS_MAX_PAGES = 50
 
+# Concurrent KIS callers per client: dashboard quote workers (6) + runner live-quote workers (6) can overlap
+# within one Streamlit session; keep headroom so urllib3 never discards pooled connections ("pool is full").
+# The Session is safe to share: requests only use per-call headers/params, the cookie jar is disabled, and
+# nothing mutates session.headers/auth after construction.
+_KIS_POOL_MAXSIZE = 16
+
 
 class KISOrderNotSentError(RuntimeError):
     """Raised when an order failed BEFORE any HTTP request was sent (e.g. token/credential error).
@@ -76,7 +82,7 @@ class KISClient:
         sess = requests.Session()
         # KIS REST API is stateless (Bearer header per request); disable cookie jar mutations for thread safety
         sess.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
-        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=_KIS_POOL_MAXSIZE)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
         return sess

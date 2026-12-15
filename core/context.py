@@ -155,18 +155,30 @@ _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
 )
 
 
-def sanitize_user_id(user_id: str) -> str:
-    """Convert user_id (e.g., email or alias) into a safe single directory name."""
+def sanitize_user_id(user_id: str, *, windows: Optional[bool] = None) -> str:
+    """
+    Convert user_id (e.g., email or alias) into a safe single directory name.
+
+    - Rejects empty / traversal ids and the reserved process-wide `shared` cache directory
+      (case- and trailing-dot-insensitive, so `Shared.` can never alias `data/shared`).
+    - Windows only (`windows` defaults to `os.name == "nt"`), mapped instead of rejected so existing
+      users keep logging in and POSIX hosts keep their current directory names:
+      * trailing dots become `_` (`trader.` -> `trader_`), because NTFS strips them and
+        `data/trader.` would otherwise share `data/trader/` with another user;
+      * device names (`con`, `nul`, `com1`, `aux.lee` ...) get a `_` prefix (`_nul`).
+    """
+    is_windows = (os.name == "nt") if windows is None else bool(windows)
     cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", user_id.strip())
-    stem = cleaned.split(".", 1)[0].lower() if cleaned else ""
-    if (
-        not cleaned
-        or cleaned in {".", ".."}
-        or ".." in cleaned
-        or cleaned.rstrip(". ").lower() == "shared"
-        or stem in _WINDOWS_RESERVED_DEVICE_NAMES
-    ):
+    if not cleaned or cleaned in {".", ".."} or ".." in cleaned:
+        raise ValueError(f"Invalid user_id for directory isolation: {user_id!r}")
+    if cleaned.rstrip(".").lower() == "shared":
         raise ValueError(f"Invalid or reserved user_id for directory isolation: {user_id!r}")
+    if is_windows:
+        stripped = cleaned.rstrip(".")
+        if stripped != cleaned:
+            cleaned = stripped + "_" * (len(cleaned) - len(stripped))
+        if cleaned.split(".", 1)[0].lower() in _WINDOWS_RESERVED_DEVICE_NAMES:
+            cleaned = f"_{cleaned}"
     return cleaned
 
 

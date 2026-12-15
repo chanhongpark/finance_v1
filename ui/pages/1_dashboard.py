@@ -100,7 +100,8 @@ def render_dashboard(services: AppServices) -> None:
             refresh_clicked = st.button(
                 "새로고침",
                 icon=":material/refresh:",
-                help="Google Sheet 원장 캐시와 시세 캐시를 비우고 최신 데이터를 다시 불러옵니다.",
+                help="Google Sheet 원장 캐시와 시세 캐시를 비우고 최신 데이터를 다시 불러옵니다. "
+                "(Sheets 요청 한도 초과 중에는 마지막 데이터를 유지합니다)",
             )
             sync_clicked = st.button(
                 "KIS 잔고 동기화",
@@ -114,21 +115,39 @@ def render_dashboard(services: AppServices) -> None:
             )
 
     if refresh_clicked:
-        services.sheet.invalidate_cache()
+        if services.sheet.in_quota_backoff:
+            # Clearing the cache during a 429 cooldown would force 5 fresh reads into an exhausted quota
+            st.toast("⚠️ Google Sheets 요청 한도 초과 중이라 원장 캐시는 유지했습니다. 잠시 후 다시 시도해 주세요.")
+        else:
+            services.sheet.invalidate_cache()
         st.session_state.pop(_PRICE_CACHE_KEY, None)
         with _CLOSED_QUOTE_LOCK:
             _CLOSED_QUOTE_CACHE.clear()
         st.rerun()
 
     # Batch-fetch all 5 dashboard tabs in a single Sheets API call when uncached/expired
+    dashboard_tabs = ("Settings", "PendingOrders", "Lots", "Fills", "Algorithms")
     try:
-        services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
+        services.sheet.prefetch_tabs(dashboard_tabs)
     except SheetQuotaError:
-        st.error(
-            "Google Sheets API 요청 한도(429)에 도달했습니다. 잠시 기다린 뒤 우측 상단 **새로고침**을 눌러 주세요.",
-            icon=":material/error:",
-        )
-        st.stop()
+        if services.sheet.has_cached_tabs(dashboard_tabs):
+            # Keep rendering (buttons, live-price fragment) from the last cached ledger instead of stopping
+            st.warning(
+                "Google Sheets API 요청 한도(429)에 도달해 마지막으로 불러온 원장 데이터를 표시합니다. "
+                "약 30초 뒤 화면을 다시 조작하면 최신 데이터를 다시 불러옵니다.",
+                icon=":material/warning:",
+            )
+        else:
+            st.error(
+                "Google Sheets API 요청 한도(429)에 도달해 원장 데이터를 불러오지 못했습니다. "
+                "약 30초~1분 뒤 **다시 시도**를 눌러 주세요. (새로고침은 캐시를 비워 요청이 더 늘어납니다)",
+                icon=":material/error:",
+            )
+            if sync_clicked or add_clicked:
+                st.warning("원장을 불러오지 못해 요청한 작업(잔고 동기화 / 수동 등록)을 실행하지 않았습니다.", icon=":material/info:")
+            if st.button("다시 시도", icon=":material/replay:", key="dashboard_quota_retry"):
+                st.rerun()
+            st.stop()
     except Exception as exc:
         logger.warning("Dashboard batch prefetch skipped due to error: %s", exc)
 
@@ -141,14 +160,23 @@ def render_dashboard(services: AppServices) -> None:
         )
 
     if sync_clicked:
-        report = run_daily_reconciliation(
-            services.ctx,
-            services.sheet,
-            services.kis,
-            markets=("KR", "US"),
-            notifier=services.notifier,
-        )
-        if report.skipped_reason:
+        try:
+            report = run_daily_reconciliation(
+                services.ctx,
+                services.sheet,
+                services.kis,
+                markets=("KR", "US"),
+                notifier=services.notifier,
+            )
+        except SheetQuotaError:
+            report = None
+            st.warning(
+                "Google Sheets API 요청 한도(429)에 도달해 잔고 동기화를 실행하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                icon=":material/warning:",
+            )
+        if report is None:
+            pass
+        elif report.skipped_reason:
             st.warning(report.skipped_reason, icon=":material/warning:")
         elif report.is_matched:
             st.success("KIS 잔고와 Google Sheet 보유 원장이 100% 일치합니다.", icon=":material/check_circle:")

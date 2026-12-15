@@ -23,6 +23,11 @@ class _FakeWorksheet:
         self.title = title
         self.values = values
         self.updates: List[Any] = []
+        self.row_values_calls = 0
+
+    def row_values(self, row: int) -> List[Any]:
+        self.row_values_calls += 1
+        return list(self.values[row - 1]) if len(self.values) >= row else []
 
     def update(self, range_name: str, values: List[List[Any]], **_kwargs: Any) -> None:
         self.updates.append((range_name, values))
@@ -289,12 +294,34 @@ def test_duplicate_header_raises_and_ledger_ttl_is_shorter(tmp_path: Path) -> No
 def test_reserved_shared_user_id_is_blocked() -> None:
     from core.context import sanitize_user_id
 
-    for bad in ("shared", "SHARED", " Shared ", "shared.", "shared..", "nul", "CON", "aux.txt", "com1", "LPT9"):
-        with pytest.raises(ValueError, match="reserved"):
-            sanitize_user_id(bad)
+    for windows in (True, False):
+        for bad in ("shared", "SHARED", " Shared ", "shared."):
+            with pytest.raises(ValueError, match="reserved"):
+                sanitize_user_id(bad, windows=windows)
+        with pytest.raises(ValueError):
+            sanitize_user_id("shared..", windows=windows)
 
-    # Existing non-reserved aliases ending with a dot remain valid
-    assert sanitize_user_id("trader.") == "trader."
+
+def test_user_id_windows_normalization_keeps_users_distinct_and_logged_in() -> None:
+    from core.context import sanitize_user_id
+
+    # Windows: NTFS strips trailing dots, so map them to '_' instead of aliasing another user's folder
+    assert sanitize_user_id("trader.", windows=True) == "trader_"
+    assert sanitize_user_id("trader", windows=True) == "trader"
+    assert sanitize_user_id("trader.", windows=True) != sanitize_user_id("trader", windows=True)
+
+    # Windows: device-name stems are prefixed (mapped, never rejected)
+    assert sanitize_user_id("nul", windows=True) == "_nul"
+    assert sanitize_user_id("CON", windows=True) == "_CON"
+    assert sanitize_user_id("aux.txt", windows=True) == "_aux.txt"
+    assert sanitize_user_id("con.kim@gmail.com", windows=True) == "_con.kim_gmail.com"
+    assert sanitize_user_id("LPT9", windows=True) == "_LPT9"
+    assert sanitize_user_id("console", windows=True) == "console"
+
+    # POSIX: existing directory names are unchanged (no lockout, no migration needed)
+    assert sanitize_user_id("trader.", windows=False) == "trader."
+    assert sanitize_user_id("aux.lee@company.com", windows=False) == "aux.lee_company.com"
+    assert sanitize_user_id("nul", windows=False) == "nul"
 
 
 def test_read_records_batch_isolates_malformed_and_omitted_tabs() -> None:
@@ -370,3 +397,91 @@ def test_kr_closed_market_bucket_separates_mid_gap_from_post_close() -> None:
     assert b_gap == "2026-12-15_mid_gap"
     assert b_post == "2026-12-15_post"
     assert len({b_pre, b_gap, b_post}) == 3
+
+
+def test_ensure_worksheets_batch_never_overwrites_header_omitted_from_short_response() -> None:
+    custom_lots_header = list(SHEET_SCHEMAS["Lots"]) + ["my_custom_col"]
+    tabs = {name: [list(headers)] for name, headers in SHEET_SCHEMAS.items()}
+    tabs["Lots"] = [custom_lots_header, ["lot_1"]]
+    backend, fake_ss = _make_fake_gspread_backend(tabs)
+    # Batch header response omits every tab after the first one
+    real_batch_get = fake_ss.values_batch_get
+    fake_ss.values_batch_get = lambda ranges, **kw: {"valueRanges": real_batch_get(ranges, **kw)["valueRanges"][:1]}  # type: ignore[method-assign]
+
+    backend.ensure_worksheets_batch(SHEET_SCHEMAS)
+
+    lots_ws = fake_ss._tabs["Lots"]
+    assert lots_ws.row_values_calls == 1  # fell back to an individual header read
+    assert lots_ws.updates == []  # real header (with the custom column) was not overwritten
+    assert lots_ws.values[0] == custom_lots_header
+    assert backend._headers_cache["Lots"] == custom_lots_header
+
+
+def test_quota_error_serves_cached_display_reads_without_new_api_calls(tmp_path: Path) -> None:
+    from core.sheets.user_sheet_manager import SheetQuotaError
+
+    ctx = UserContext("u_quota", UserCredentials(), "s_quota", base_data_dir=tmp_path / "data")
+    backend = InMemorySheetBackend("s_quota")
+    mgr = UserSheetManager(ctx, backend=backend, cache_ttl_seconds=0.0, ledger_cache_ttl_seconds=0.0)
+    tabs = ("Settings", "PendingOrders", "Lots", "Fills", "Algorithms")
+    mgr.prefetch_tabs(tabs)
+    assert mgr.has_cached_tabs(tabs)
+
+    calls = {"batch": 0, "single": 0}
+
+    def _quota_batch(_tabs):
+        calls["batch"] += 1
+        raise SheetQuotaError("429")
+
+    def _quota_single(_tab):
+        calls["single"] += 1
+        raise SheetQuotaError("429")
+
+    backend.read_records_batch = _quota_batch  # type: ignore[method-assign]
+    backend.read_records = _quota_single  # type: ignore[method-assign]
+
+    with pytest.raises(SheetQuotaError):
+        mgr.prefetch_tabs(tabs)
+    assert mgr.in_quota_backoff
+    assert calls["batch"] == 1
+
+    # Expired cache entries are served during the cooldown with zero extra API calls
+    assert mgr.load_lots() == []
+    assert isinstance(mgr.load_user_settings().global_hard_stop_loss_pct, float)
+    with pytest.raises(SheetQuotaError):
+        mgr.prefetch_tabs(tabs)
+    assert calls == {"batch": 1, "single": 0}
+
+    # Read-modify-write paths (use_cache=False) still hit the API and raise instead of using stale data
+    with pytest.raises(SheetQuotaError):
+        mgr.load_raw_settings(use_cache=False)
+    assert calls["single"] == 1
+
+
+def test_inflight_quote_waiter_outlasts_rate_limited_owner(tmp_path: Path) -> None:
+    started = threading.Event()
+
+    class _SlowKis:
+        quote_timeout = 0.05
+        timeout = 0.05
+
+        class rate_limiter:  # noqa: N801 - mimics AccountRateLimiter attribute
+            min_interval = 0.1
+
+        def get_current_price(self, symbol: str, market: str = "KR"):
+            started.set()
+            time.sleep(1.5)  # longer than the HTTP timeouts alone would allow
+            return {"price": 70000.0}
+
+    provider = HybridMarketDataProvider(cache=SharedMarketCache(tmp_path / "shared"), kis_client=_SlowKis())
+    assert provider._inflight_wait_budget_seconds() >= 15.0
+
+    results: Dict[str, Any] = {}
+    owner = threading.Thread(target=lambda: results.__setitem__("owner", provider.get_live_quote("005930", "KR")))
+    owner.start()
+    started.wait(2.0)
+    results["waiter"] = provider.get_live_quote("005930", "KR")
+    owner.join()
+
+    assert results["owner"]["price"] == 70000.0
+    assert results["waiter"] is not None and results["waiter"]["price"] == 70000.0

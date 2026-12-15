@@ -271,10 +271,16 @@ class GSpreadBackend(SheetBackend):
 
         for idx, tab_name in enumerate(existing_tabs):
             expected = schemas[tab_name]
-            vr = value_ranges[idx] if idx < len(value_ranges) else {}
-            rows = vr.get("values", []) if isinstance(vr, dict) else []
-            existing = [str(c) for c in rows[0]] if rows else []
             ws = self._ws_cache[tab_name]
+            vr = value_ranges[idx] if idx < len(value_ranges) else None
+            if isinstance(vr, dict):
+                rows = vr.get("values", []) or []
+                existing = [str(c) for c in rows[0]] if rows else []
+            else:
+                # Omitted/malformed range in the batch response: never treat it as "no header" (that would
+                # overwrite a real header row at A1). Re-read this tab's header individually instead.
+                logger.warning("Batch header response omitted tab '%s'; reading its header row individually", tab_name)
+                existing = [str(c) for c in (self._call_with_retry(ws.row_values, 1) or [])]
             if not existing:
                 self._call_with_retry(ws.update, "A1", [expected], value_input_option="RAW")
                 self._headers_cache[tab_name] = list(expected)
@@ -446,6 +452,9 @@ class UserSheetManager:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.ledger_cache_ttl_seconds = min(cache_ttl_seconds, ledger_cache_ttl_seconds)
         self._read_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        # After a 429, cached display reads are served without new API calls for this long
+        self.quota_backoff_seconds = 30.0
+        self._quota_backoff_until = 0.0
         self._pending_queue_path: Path = ctx.resolve_user_path("pending_writes.json")
 
         if backend is not None:
@@ -526,6 +535,13 @@ class UserSheetManager:
         else:
             self._read_cache.clear()
 
+    def _note_quota_error(self) -> None:
+        self._quota_backoff_until = time.monotonic() + self.quota_backoff_seconds
+
+    @property
+    def in_quota_backoff(self) -> bool:
+        return time.monotonic() < self._quota_backoff_until
+
     def _ttl_for_tab(self, tab_name: str) -> float:
         return self.ledger_cache_ttl_seconds if tab_name in self._LEDGER_TABS else self.cache_ttl_seconds
 
@@ -543,11 +559,22 @@ class UserSheetManager:
             to_fetch.append(tab)
         if not to_fetch:
             return
-        fetched = self._backend.read_records_batch(to_fetch)
+        if self.in_quota_backoff and not force:
+            # Do not spend more quota while cooling down; callers fall back to cached copies
+            raise SheetQuotaError("Google Sheets API quota cooldown in effect; skipping batch read")
+        try:
+            fetched = self._backend.read_records_batch(to_fetch)
+        except SheetQuotaError:
+            self._note_quota_error()
+            raise
         done_ts = time.monotonic()
         for tab in to_fetch:
             if tab in fetched:
                 self._read_cache[tab] = (done_ts, [dict(r) for r in fetched[tab]])
+
+    def has_cached_tabs(self, tab_names: List[str] | Tuple[str, ...]) -> bool:
+        """True when every tab has a cached copy (fresh or expired) that reads can fall back to."""
+        return all(tab in self._read_cache for tab in tab_names)
 
     def _read_tab(self, tab_name: str, use_cache: bool = True) -> List[Dict[str, Any]]:
         now = time.monotonic()
@@ -555,7 +582,19 @@ class UserSheetManager:
             ts, cached = self._read_cache[tab_name]
             if (now - ts) < self._ttl_for_tab(tab_name):
                 return [dict(r) for r in cached]
-        records = self._backend.read_records(tab_name)
+        # Display reads (use_cache=True) degrade to the last known copy while the quota recovers.
+        # Read-modify-write paths always pass use_cache=False and still hit the API (and raise on 429),
+        # so they never write back stale data.
+        if use_cache and tab_name in self._read_cache and self.in_quota_backoff:
+            return [dict(r) for r in self._read_cache[tab_name][1]]
+        try:
+            records = self._backend.read_records(tab_name)
+        except SheetQuotaError:
+            self._note_quota_error()
+            if use_cache and tab_name in self._read_cache:
+                logger.warning("Sheets quota exceeded reading '%s'; serving expired cached copy", tab_name)
+                return [dict(r) for r in self._read_cache[tab_name][1]]
+            raise
         self._read_cache[tab_name] = (now, [dict(r) for r in records])
         return records
 
