@@ -199,7 +199,7 @@ class UserContext:
 def _parse_bool(val: Any, default: bool = True) -> bool:
     if isinstance(val, bool):
         return val
-    if val is None:
+    if val is None or str(val).strip() == "":
         return default
     return str(val).strip().lower() in {"1", "true", "yes", "y", "on"}
 

@@ -1,7 +1,8 @@
 """
-GitHub Actions CLI entry point for US Infinite Buying automated execution (R1.5, R11, R15).
+GitHub Actions / local CLI entry point for US Infinite Buying automated execution (R1.5, R11, R15).
 
-- Reads 1-user-1-set credentials strictly from GitHub Repository Secrets (env vars).
+- Reads 1-user-1-set credentials from environment variables (GitHub Repository Secrets,
+  or the repository-root `.env` file as a local fallback without overriding existing env vars).
 - Reads/writes all state exclusively to the user's personal Google Sheet.
 - Performs ZERO git commits.
 """
@@ -68,7 +69,7 @@ def resolve_target_us_symbols(sheet: UserSheetManager, env_symbols: str | None =
 def main() -> int:
     from dotenv import load_dotenv
 
-    load_dotenv(override=False)
+    load_dotenv(ROOT / ".env", override=False)
 
     if is_us_market_holiday() and os.getenv("FORCE_RUN", "").lower() != "true":
         logger.info("US market holiday/weekend detected. Skipping execution.")

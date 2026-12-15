@@ -43,12 +43,17 @@ def _to_plain_obj(obj: Any) -> Any:
 
 
 def _read_secrets_dict() -> Dict[str, Any]:
-    merged: Dict[str, Any] = dict(os.environ)
+    st_dict: Dict[str, Any] = {}
     try:
         for k, v in st.secrets.items():
-            merged[k] = _to_plain_obj(v)
+            st_dict[k] = _to_plain_obj(v)
     except Exception:
         pass
+    # In multi-user mode ([users.*] in st.secrets), never leak host/local .env variables into user accounts
+    if _extract_users_map(st_dict):
+        return st_dict
+    merged: Dict[str, Any] = dict(os.environ)
+    merged.update(st_dict)
     return merged
 
 

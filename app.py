@@ -5,14 +5,15 @@ Pages: 대시보드, 추천, 거래 기록, 예수금, 설정
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 from dotenv import load_dotenv
 import streamlit as st
 
-load_dotenv(override=False)
-
 from ui.auth import get_app_services, render_logout_button
 from ui.components.header import render_app_header
+
+load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 st.set_page_config(
     page_icon=":material/trending_up:",
