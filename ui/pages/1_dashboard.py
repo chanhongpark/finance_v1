@@ -16,6 +16,7 @@ from core.execution.runner import run_daily_reconciliation
 from core.ledger.calculator import calculate_algorithm_performance, recalculate_lot_from_fills
 from core.ledger.models import LotStatus, PendingOrderStatus
 from core.market_calendar import is_market_regular_session_open, kr_after_hours_phase, market_now
+from core.sheets.user_sheet_manager import SheetQuotaError
 from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
@@ -122,6 +123,12 @@ def render_dashboard(services: AppServices) -> None:
     # Batch-fetch all 5 dashboard tabs in a single Sheets API call when uncached/expired
     try:
         services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
+    except SheetQuotaError:
+        st.error(
+            "Google Sheets API 요청 한도(429)에 도달했습니다. 잠시 기다린 뒤 우측 상단 **새로고침**을 눌러 주세요.",
+            icon=":material/error:",
+        )
+        st.stop()
     except Exception as exc:
         logger.warning("Dashboard batch prefetch skipped due to error: %s", exc)
 

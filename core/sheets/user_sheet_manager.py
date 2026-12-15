@@ -329,7 +329,10 @@ class GSpreadBackend(SheetBackend):
         value_ranges = batch_res.get("valueRanges", []) if isinstance(batch_res, dict) else []
         out: Dict[str, List[Dict[str, Any]]] = {}
         for idx, tab_name in enumerate(unique_tabs):
-            vr = value_ranges[idx] if idx < len(value_ranges) else {}
+            if idx >= len(value_ranges):
+                logger.warning("Batch read response omitted tab '%s' (index %d >= %d); skipping cache", tab_name, idx, len(value_ranges))
+                continue
+            vr = value_ranges[idx]
             values = vr.get("values", []) if isinstance(vr, dict) else []
             try:
                 out[tab_name] = self._values_matrix_to_records(values, tab_name=tab_name)

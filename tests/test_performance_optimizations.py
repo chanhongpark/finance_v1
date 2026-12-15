@@ -289,23 +289,32 @@ def test_duplicate_header_raises_and_ledger_ttl_is_shorter(tmp_path: Path) -> No
 def test_reserved_shared_user_id_is_blocked() -> None:
     from core.context import sanitize_user_id
 
-    for bad in ("shared", "SHARED", " Shared ", "shared.", "shared..", "user."):
+    for bad in ("shared", "SHARED", " Shared ", "shared.", "shared..", "nul", "CON", "aux.txt", "com1", "LPT9"):
         with pytest.raises(ValueError, match="reserved"):
             sanitize_user_id(bad)
 
+    # Existing non-reserved aliases ending with a dot remain valid
+    assert sanitize_user_id("trader.") == "trader."
 
-def test_read_records_batch_isolates_malformed_tab() -> None:
+
+def test_read_records_batch_isolates_malformed_and_omitted_tabs() -> None:
     tabs = {
         "Lots": [["lot_id", "symbol"], ["lot_1", "005930"]],
         "Algorithms": [["algo_id", "note", "note"], ["a1", "x", "y"]],
     }
-    backend, _ = _make_fake_gspread_backend(tabs)
+    backend, fake_ss = _make_fake_gspread_backend(tabs)
     res = backend.read_records_batch(["Lots", "Algorithms"])
     assert "Lots" in res and res["Lots"] == [{"lot_id": "lot_1", "symbol": "005930"}]
     assert "Algorithms" not in res
 
+    # If valueRanges is shorter than requested tabs, omitted tabs must NOT be cached as []
+    fake_ss.values_batch_get = lambda ranges, **_kw: {"valueRanges": [{"values": tabs["Lots"]}]}  # type: ignore[method-assign]
+    res_short = backend.read_records_batch(["Lots", "Settings"])
+    assert "Lots" in res_short
+    assert "Settings" not in res_short
 
-def test_live_quote_single_flight_deduplicates_concurrent_calls(tmp_path: Path) -> None:
+
+def test_live_quote_single_flight_deduplicates_and_rejects_expired_cache_on_failure(tmp_path: Path) -> None:
     call_count = 0
     call_lock = threading.Lock()
 
@@ -327,6 +336,22 @@ def test_live_quote_single_flight_deduplicates_concurrent_calls(tmp_path: Path) 
 
     assert call_count == 1
     assert len(results) == 5 and all(r and r["price"] == 75000.0 for r in results)
+
+    # When a stale cache entry exists and the leader fetch fails, waiting threads must get None (not stale data)
+    class _FailKIS:
+        def get_current_price(self, symbol: str, market: str = "KR") -> None:
+            time.sleep(0.05)
+            return None
+
+    provider_fail = HybridMarketDataProvider(kis_client=_FailKIS(), cache=SharedMarketCache(tmp_path / "shared_cache"), quote_ttl_seconds=30.0)
+    provider_fail._quote_cache[("KR", "005930")] = (time.monotonic() - 600.0, {"symbol": "005930", "price": 10000.0})
+    fail_results: List[Any] = []
+    t_fail = [threading.Thread(target=lambda: fail_results.append(provider_fail.get_live_quote("005930", "KR"))) for _ in range(3)]
+    for t in t_fail:
+        t.start()
+    for t in t_fail:
+        t.join()
+    assert fail_results == [None, None, None]
 
 
 def test_kr_closed_market_bucket_separates_mid_gap_from_post_close() -> None:

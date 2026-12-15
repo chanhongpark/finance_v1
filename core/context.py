@@ -148,15 +148,23 @@ class UserSettings:
         return result
 
 
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
 def sanitize_user_id(user_id: str) -> str:
     """Convert user_id (e.g., email or alias) into a safe single directory name."""
     cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", user_id.strip())
+    stem = cleaned.split(".", 1)[0].lower() if cleaned else ""
     if (
         not cleaned
         or cleaned in {".", ".."}
         or ".." in cleaned
-        or cleaned.endswith(".")
         or cleaned.rstrip(". ").lower() == "shared"
+        or stem in _WINDOWS_RESERVED_DEVICE_NAMES
     ):
         raise ValueError(f"Invalid or reserved user_id for directory isolation: {user_id!r}")
     return cleaned

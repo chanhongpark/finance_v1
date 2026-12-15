@@ -545,10 +545,16 @@ class HybridMarketDataProvider:
                 self._inflight_quotes[key] = own_event
 
         if wait_event is not None:
-            wait_event.wait(timeout=15.0)
+            q_to = float(getattr(self.kis_client, "quote_timeout", 5.0) or 5.0)
+            t_to = float(getattr(self.kis_client, "timeout", 10.0) or 10.0)
+            wait_timeout = max(15.0, q_to * 3.0 + t_to + 5.0)
+            wait_event.wait(timeout=wait_timeout)
+            after_wait = time.monotonic()
             with self._quote_lock:
                 if key in self._quote_cache:
-                    return dict(self._quote_cache[key][1])
+                    ts, cached_quote = self._quote_cache[key]
+                    if (after_wait - ts) < self.quote_ttl_seconds:
+                        return dict(cached_quote)
             return None
 
         try:
