@@ -489,7 +489,10 @@ def _build_price_chart(
         p2_dt = pd.to_datetime(cup_pat["p2_date"], errors="coerce")
         cup_low_dt = pd.to_datetime(cup_pat.get("cup_low_date"), errors="coerce")
         handle_low_dt = pd.to_datetime(cup_pat.get("handle_low_date"), errors="coerce")
-        breakout_dt = pd.to_datetime(cup_pat.get("breakout_date"), errors="coerce")
+        # handle_end_date marks the handle's last bar; older persisted lots only carry breakout_date.
+        handle_end_dt = pd.to_datetime(
+            cup_pat.get("handle_end_date") or cup_pat.get("breakout_date"), errors="coerce"
+        )
 
         if pd.notna(p1_dt) and pd.notna(p2_dt):
             cup_depth_lbl = f"컵 (-{cup_pat.get('cup_depth_pct')}%)" if cup_pat.get("cup_depth_pct") is not None else "컵(Cup)"
@@ -504,10 +507,10 @@ def _build_price_chart(
                 row=1,
                 col=1,
             )
-        if pd.notna(p2_dt) and pd.notna(breakout_dt) and breakout_dt > p2_dt:
+        if pd.notna(p2_dt) and pd.notna(handle_end_dt) and handle_end_dt > p2_dt:
             fig.add_vrect(
                 x0=p2_dt,
-                x1=breakout_dt,
+                x1=handle_end_dt,
                 fillcolor="rgba(245, 158, 11, 0.14)",
                 line_width=0,
                 annotation_text="핸들",

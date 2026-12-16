@@ -499,7 +499,12 @@ def detect_cup_and_handle(
                     "cup_low_date": str(dates_arr[cup_low_idx])[:10] if dates_arr is not None else None,
                     "p2_date": str(dates_arr[actual_p2_idx])[:10] if dates_arr is not None else None,
                     "handle_low_date": str(dates_arr[handle_low_idx])[:10] if dates_arr is not None else None,
-                    "breakout_date": str(dates_arr[curr_idx])[:10] if dates_arr is not None else None,
+                    # Last evaluated bar (end of the handle zone), whatever the status.
+                    "handle_end_date": str(dates_arr[curr_idx])[:10] if dates_arr is not None else None,
+                    # Set only when the last bar actually broke out; None for near_pivot / forming_handle.
+                    "breakout_date": (
+                        str(dates_arr[curr_idx])[:10] if (dates_arr is not None and is_breakout) else None
+                    ),
                 }
 
         if not has_p1_in_range:

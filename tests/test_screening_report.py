@@ -342,11 +342,13 @@ def test_screening_detail_chart_overlays_cup_and_handle_key_values(tmp_path: Pat
     ]
     handle = [98000.0, 96000.0, 94000.0, 95000.0, 97000.0, 99000.0]  # near_pivot (NO_SIGNAL)
     closes = pre + cup + handle
-    start = date(2026, 9, 1)
+    # Business days only, like real daily data: the chart hides weekends via rangebreaks,
+    # so a weekend-dated pattern point would be invisible while the test still passed.
+    bdays = pd.bdate_range(start=date(2026, 9, 1), periods=len(closes))
     cup_df = pd.DataFrame(
         [
-            {"date": (start + timedelta(days=i)).strftime("%Y-%m-%d"), "open": c, "high": c, "low": c, "close": c, "volume": 1000}
-            for i, c in enumerate(closes)
+            {"date": d.strftime("%Y-%m-%d"), "open": c, "high": c, "low": c, "close": c, "volume": 1000}
+            for d, c in zip(bdays, closes)
         ]
     )
 
@@ -381,4 +383,34 @@ def test_screening_detail_chart_overlays_cup_and_handle_key_values(tmp_path: Pat
     assert any("피봇선" in t and "100,000" in t for t in ann_texts)
     assert any("목표가" in t for t in ann_texts)
     assert any("손절가" in t for t in ann_texts)
+
+    # Every overlay point is a visible trading day inside the loaded candles
+    cup_x = pd.to_datetime(list(cup_traces[0].x))
+    assert all(x.weekday() < 5 for x in cup_x)
+    assert cup_x.min() >= bdays[0] and cup_x.max() <= bdays[-1]
+
+    # near_pivot: the handle zone still ends at the last bar, but no breakout date is claimed
+    assert pat["status"] == "near_pivot"
+    assert pat["handle_end_date"] == bdays[-1].strftime("%Y-%m-%d")
+    assert pat["breakout_date"] is None
+
+    # Target (120,000) sits a full cup depth above the bars (70,000~100,000): listed off-scale, axis not stretched
+    assert pat["target_price"] == 120000.0
+    assert any("목표가" in t and "차트 범위 밖" in t for t in ann_texts)
+    y_lo, y_hi = fig.layout.yaxis.range
+    assert y_hi < 110000.0 and y_lo > 60000.0
+    hline_ys = [s.y0 for s in (fig.layout.shapes or []) if s.type == "line" and s.yref in ("y", "y domain") and s.y0 == s.y1]
+    assert 120000.0 not in hline_ys
+
+    # Chart cache shorter than the screening history: shapes/points are clipped to the loaded bars
+    short_df = cup_df.tail(20).reset_index(drop=True)
+    short_fig = build_screening_daily_chart(short_df, "KR", cup_pattern=pat)
+    assert short_fig is not None
+    first_short = pd.to_datetime(short_df["date"].iloc[0])
+    for shape in short_fig.layout.shapes or []:
+        if shape.type == "rect":
+            assert pd.to_datetime(shape.x0) >= first_short
+    for tr in short_fig.data:
+        if getattr(tr, "name", "") == "컵앤핸들 패턴":
+            assert pd.to_datetime(list(tr.x)).min() >= first_short
 

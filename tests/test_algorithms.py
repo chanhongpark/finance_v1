@@ -659,8 +659,14 @@ def test_cup_and_handle_bare_breakout_score_stays_below_threshold() -> None:
 def test_cup_and_handle_entry_blocks_chase_and_downtrend() -> None:
     algo = default_registry.require("kr_cup_and_handle")
 
-    ok = algo.evaluate_entry("005930", _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]))
+    ok_sink = {"conditions": [], "notes": []}
+    ok = algo.evaluate_entry(
+        "005930", _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]), extra={"diagnostics": ok_sink}
+    )
     assert ok is not None and ok.metadata["target_price"] > ok.price
+    # Screening chart (diagnostics) and order-dialog overlay (signal metadata) share one payload
+    assert ok.metadata["cup_pattern"] == ok_sink["cup_pattern"]
+    assert ok.metadata["cup_pattern"]["breakout_date"] == ok.metadata["cup_pattern"]["handle_end_date"]
 
     # +25% gap above the pivot: chase cap and target-below-price guards fail
     sink = {"conditions": [], "notes": []}

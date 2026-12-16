@@ -18,6 +18,9 @@ from core.indicators import calculate_technical_indicators, normalize_ohlcv, res
 DETAIL_COL = "상세"
 DETAIL_LABEL = "🔍 상세 ▸"
 _DAILY_CHART_BARS = 120
+# Cup & Handle level lines within this fraction of the candle range beyond the bars are drawn (and widen
+# the price axis); levels farther away are shown as an off-scale corner label instead.
+_CUP_LEVEL_SLACK = 0.10
 _MONTHLY_CHART_BARS = 24
 _DEFAULT_MONTHLY_SMA = 10
 
@@ -292,20 +295,33 @@ def build_screening_daily_chart(
 
     # Cup & Handle pattern overlay (cup zone, handle zone, key points, pivot/target/stop lines)
     if isinstance(cup_pattern, dict) and cup_pattern.get("p1_date") and cup_pattern.get("p2_date"):
+        # Pattern dates come from the screening run's history; the chart's cache may be shorter or rebuilt.
+        # Clip every date-based shape/point to the loaded bars so nothing is drawn in candle-less space.
+        first_bar_dt = data["date"].iloc[0]
+        last_bar_dt = data["date"].iloc[-1]
+
+        def _in_range(dt: Any) -> bool:
+            return pd.notna(dt) and first_bar_dt <= dt <= last_bar_dt
+
         p1_dt = pd.to_datetime(cup_pattern["p1_date"], errors="coerce")
         p2_dt = pd.to_datetime(cup_pattern["p2_date"], errors="coerce")
         cup_low_dt = pd.to_datetime(cup_pattern.get("cup_low_date"), errors="coerce")
         handle_low_dt = pd.to_datetime(cup_pattern.get("handle_low_date"), errors="coerce")
-        breakout_dt = pd.to_datetime(cup_pattern.get("breakout_date"), errors="coerce")
+        # handle_end_date marks the handle's last bar; older payloads only carry breakout_date.
+        handle_end_dt = pd.to_datetime(
+            cup_pattern.get("handle_end_date") or cup_pattern.get("breakout_date"), errors="coerce"
+        )
+        if pd.notna(handle_end_dt) and handle_end_dt > last_bar_dt:
+            handle_end_dt = last_bar_dt
 
-        if pd.notna(p1_dt) and pd.notna(p2_dt):
+        if pd.notna(p1_dt) and _in_range(p2_dt):
             cup_depth_lbl = (
                 f"컵 (-{cup_pattern.get('cup_depth_pct')}%)"
                 if cup_pattern.get("cup_depth_pct") is not None
                 else "컵(Cup)"
             )
             fig.add_vrect(
-                x0=p1_dt,
+                x0=max(p1_dt, first_bar_dt),
                 x1=p2_dt,
                 fillcolor="rgba(59, 130, 246, 0.10)",
                 line_width=0,
@@ -315,7 +331,7 @@ def build_screening_daily_chart(
                 row=1,
                 col=1,
             )
-        if pd.notna(p2_dt) and pd.notna(breakout_dt) and breakout_dt > p2_dt:
+        if _in_range(p2_dt) and pd.notna(handle_end_dt) and handle_end_dt > p2_dt:
             handle_lbl = (
                 f"핸들 (-{cup_pattern.get('handle_depth_pct')}%)"
                 if cup_pattern.get("handle_depth_pct") is not None
@@ -323,7 +339,7 @@ def build_screening_daily_chart(
             )
             fig.add_vrect(
                 x0=p2_dt,
-                x1=breakout_dt,
+                x1=handle_end_dt,
                 fillcolor="rgba(245, 158, 11, 0.14)",
                 line_width=0,
                 annotation_text=handle_lbl,
@@ -339,7 +355,7 @@ def build_screening_daily_chart(
             (p2_dt, cup_pattern.get("p2_price"), "우측고점"),
             (handle_low_dt, cup_pattern.get("handle_low_price"), "핸들저점"),
         ]
-        valid_pts = [(dt, float(pr), lbl) for dt, pr, lbl in contour_pts if pd.notna(dt) and pr is not None]
+        valid_pts = [(dt, float(pr), lbl) for dt, pr, lbl in contour_pts if _in_range(dt) and pr is not None]
         if len(valid_pts) >= 3:
             fig.add_trace(
                 go.Scatter(
@@ -356,13 +372,32 @@ def build_screening_daily_chart(
                 col=1,
             )
 
+        # Keep the price panel scaled to the candles: a level far outside the visible bars (typically the
+        # target, which sits a full cup depth above the pivot) would otherwise stretch the y-axis and squash
+        # the price action. Off-scale levels are listed as a corner label instead of a line.
+        bar_lo = float(data["low"].min())
+        bar_hi = float(data["high"].max())
+        span = max(bar_hi - bar_lo, bar_hi * 0.01)
+        view_lo = bar_lo - span * _CUP_LEVEL_SLACK
+        view_hi = bar_hi + span * _CUP_LEVEL_SLACK
+        drawn_levels: List[float] = []
+        off_scale: Dict[str, List[str]] = {"above": [], "below": []}
+
         def _cup_hline(y: Any, label: str, color: str, dash: str) -> None:
             if not (isinstance(y, (int, float)) and y > 0 and math.isfinite(float(y))):
                 return
+            text = f"{label} {_fmt_chart_price(float(y), market)}"
+            if float(y) > view_hi:
+                off_scale["above"].append(f"<span style='color:{color}'>{text} ↑ (차트 범위 밖)</span>")
+                return
+            if float(y) < view_lo:
+                off_scale["below"].append(f"<span style='color:{color}'>{text} ↓ (차트 범위 밖)</span>")
+                return
+            drawn_levels.append(float(y))
             fig.add_hline(
                 y=float(y),
                 line=dict(color=color, width=1.3, dash=dash),
-                annotation_text=f"{label} {_fmt_chart_price(float(y), market)}",
+                annotation_text=text,
                 annotation_position="top left",
                 annotation_font_color=color,
                 row=1,
@@ -372,6 +407,20 @@ def build_screening_daily_chart(
         _cup_hline(cup_pattern.get("pivot_price"), "피봇선", "#0ea5e9", "dashdot")
         _cup_hline(cup_pattern.get("target_price"), "목표가", "#1a9e5c", "dash")
         _cup_hline(cup_pattern.get("stop_loss_price"), "손절가", "#d6334c", "dash")
+
+        for side, y_pos, y_anchor in (("above", 0.99, "top"), ("below", 0.01, "bottom")):
+            if off_scale[side]:
+                fig.add_annotation(
+                    xref="x domain", yref="y domain", x=0.99, y=y_pos,
+                    xanchor="right", yanchor=y_anchor, showarrow=False, align="right",
+                    text="<br>".join(off_scale[side]),
+                    bgcolor="rgba(255, 255, 255, 0.75)",
+                )
+
+        y_lo = min([bar_lo] + drawn_levels)
+        y_hi = max([bar_hi] + drawn_levels)
+        y_pad = max(y_hi - y_lo, y_hi * 0.01) * 0.05
+        fig.update_yaxes(range=[y_lo - y_pad, y_hi + y_pad], row=1, col=1)
 
     # Row 2: Volume + 20-day avg volume
     vol_colors = ["#d6334c" if c >= o else "#2f6fdb" for o, c in zip(data["open"], data["close"])]
