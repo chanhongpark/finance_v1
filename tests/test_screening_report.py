@@ -446,17 +446,17 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
                 raise self.raise_exc
             return self.quote_result
 
-    # 1. Real HybridMarketDataProvider during regular session (2026-12-16 10:00 KST) -> stitches full OHLCV
+    # 1. Real HybridMarketDataProvider during regular session (2026-12-16 10:00 KST) -> stitches full OHLCV ("intraday")
     kis_ok = _FakeKIS({"price": 11500.0, "open": 11000.0, "high": 11600.0, "low": 10900.0, "volume": 54321})
     provider = HybridMarketDataProvider(cache=cache, kis_client=kis_ok)
-    loaded, stitched = _load_symbol_ohlcv_on_demand(
+    loaded, mode = _load_symbol_ohlcv_on_demand(
         provider,
         "005930",
         "KR",
         {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
         now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
     )
-    assert stitched is True
+    assert mode == "intraday"
     assert calls == ["005930"]
     assert str(loaded["date"].iloc[-1])[:10] == "2026-12-16"
     assert float(loaded["open"].iloc[-1]) == 11000.0
@@ -465,23 +465,34 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     assert float(loaded["close"].iloc[-1]) == 11500.0
     assert float(loaded["volume"].iloc[-1]) == 54321.0
 
-    # 2. Real HybridMarketDataProvider post-close gap fill (16:00 KST): volume > 0 stitches; volume == 0 skipped
-    calls.clear()
-    provider_post = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 11400.0, "volume": 0}))
-    loaded_zero, stitched_zero = _load_symbol_ohlcv_on_demand(
-        provider_post,
+    # 2a. Post-close gap fill (16:00 KST) with volume > 0 -> stitches ("post_close")
+    provider_post_ok = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 11400.0, "volume": 12000}))
+    loaded_post, mode_post = _load_symbol_ohlcv_on_demand(
+        provider_post_ok,
         "005930",
         "KR",
         {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
         now=datetime(2026, 12, 16, 16, 0, tzinfo=KST),
     )
-    assert stitched_zero is False
+    assert mode_post == "post_close"
+    assert str(loaded_post["date"].iloc[-1])[:10] == "2026-12-16"
+
+    # 2b. Post-close gap fill with volume == 0 (halted) -> skipped AND fallback must NOT re-attach a fake bar even if item.live=True
+    provider_post_zero = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 11400.0, "volume": 0}))
+    loaded_zero, mode_zero = _load_symbol_ohlcv_on_demand(
+        provider_post_zero,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 11400.0},
+        now=datetime(2026, 12, 16, 16, 0, tzinfo=KST),
+    )
+    assert mode_zero == ""
     assert str(loaded_zero["date"].iloc[-1])[:10] == "2026-12-10"
 
     # 3. Weekend (Saturday 2026-12-19): 0 KIS API calls
     calls.clear()
     provider_wknd = HybridMarketDataProvider(cache=cache, kis_client=kis_ok)
-    loaded_wknd, stitched_wknd = _load_symbol_ohlcv_on_demand(
+    loaded_wknd, mode_wknd = _load_symbol_ohlcv_on_demand(
         provider_wknd,
         "005930",
         "KR",
@@ -489,31 +500,31 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
         now=datetime(2026, 12, 19, 10, 0, tzinfo=KST),
     )
     assert calls == []
-    assert stitched_wknd is False
+    assert mode_wknd == ""
     assert str(loaded_wknd["date"].iloc[-1])[:10] == "2026-12-10"
 
-    # 4. Quote returns None & item.live is True -> falls back to item["last_close"]
+    # 4. Quote returns None & item.live is True (newer date) -> falls back to item["last_close"]
     provider_none = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS(None))
-    loaded_fb, stitched_fb = _load_symbol_ohlcv_on_demand(
+    loaded_fb, mode_fb = _load_symbol_ohlcv_on_demand(
         provider_none,
         "005930",
         "KR",
         {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 11200.0},
         now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
     )
-    assert stitched_fb is False
+    assert mode_fb == ""
     assert str(loaded_fb["date"].iloc[-1])[:10] == "2026-12-16"
     assert float(loaded_fb["close"].iloc[-1]) == 11200.0
 
     # 5. Non-numeric last_close ("N/A") in fallback path must NOT raise ValueError
-    loaded_bad, stitched_bad = _load_symbol_ohlcv_on_demand(
+    loaded_bad, mode_bad = _load_symbol_ohlcv_on_demand(
         provider_none,
         "005930",
         "KR",
         {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": "N/A"},
         now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
     )
-    assert stitched_bad is False
+    assert mode_bad == ""
     assert str(loaded_bad["date"].iloc[-1])[:10] == "2026-12-10"
 
     # 6. Slow/blocked in-flight single-flight quote -> popup respects timeout without freezing 15s
@@ -521,7 +532,7 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     blocker = threading.Event()
     provider_slow._inflight_quotes[("KR", "005930")] = blocker
     t0 = time.monotonic()
-    loaded_to, stitched_to = _load_symbol_ohlcv_on_demand(
+    loaded_to, mode_to = _load_symbol_ohlcv_on_demand(
         provider_slow,
         "005930",
         "KR",
@@ -531,32 +542,34 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     )
     elapsed = time.monotonic() - t0
     blocker.set()
-    assert stitched_to is False
+    assert mode_to == ""
     assert elapsed < 1.5
     assert str(loaded_to["date"].iloc[-1])[:10] == "2026-12-10"
 
-    # 7. Halted/untraded stock during regular session (volume == 0) -> no synthetic bar stitched
-    provider_halted = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 10900.0, "volume": 0}))
-    loaded_halted, stitched_halted = _load_symbol_ohlcv_on_demand(
-        provider_halted,
+    # 7. Regular session right after open (09:00:05, volume == 0) -> unified rule allows stitching ("intraday")
+    provider_open_zero = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 10950.0, "volume": 0}))
+    loaded_open, mode_open = _load_symbol_ohlcv_on_demand(
+        provider_open_zero,
         "005930",
         "KR",
         {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
-        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+        now=datetime(2026, 12, 16, 9, 0, 5, tzinfo=KST),
     )
-    assert stitched_halted is False
-    assert str(loaded_halted["date"].iloc[-1])[:10] == "2026-12-10"
+    assert mode_open == "intraday"
+    assert str(loaded_open["date"].iloc[-1])[:10] == "2026-12-16"
 
-    # 8. Stale item.last_date older than cache's last bar -> fallback must NOT append out-of-order row
-    loaded_older, stitched_older = _load_symbol_ohlcv_on_demand(
-        provider_none,
-        "005930",
-        "KR",
-        {"symbol": "005930", "live": True, "last_date": "2026-12-08", "last_close": 10700.0},
-        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
-    )
-    assert stitched_older is False
-    assert str(loaded_older["date"].iloc[-1])[:10] == "2026-12-10"
-    assert len(loaded_older) == len(hist)
+    # 8. Stale OR same-date item.last_date -> fallback must NOT overwrite cached official close
+    for stale_dt in ("2026-12-08", "2026-12-10"):
+        loaded_older, mode_older = _load_symbol_ohlcv_on_demand(
+            provider_none,
+            "005930",
+            "KR",
+            {"symbol": "005930", "live": True, "last_date": stale_dt, "last_close": 10700.0},
+            now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+        )
+        assert mode_older == ""
+        assert str(loaded_older["date"].iloc[-1])[:10] == "2026-12-10"
+        assert float(loaded_older["close"].iloc[-1]) == 10900.0
+        assert len(loaded_older) == len(hist)
 
 

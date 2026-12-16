@@ -4,7 +4,7 @@ for each screened symbol, including symbols that produced no recommendation.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import logging
 import math
 import re
@@ -17,7 +17,6 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from core.indicators import calculate_technical_indicators, normalize_ohlcv, resample_to_monthly
-from core.market_calendar import is_market_regular_session_open
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +30,16 @@ _MONTHLY_CHART_BARS = 24
 _DEFAULT_MONTHLY_SMA = 10
 _POPUP_LIVE_QUOTE_TIMEOUT_SEC = 3.0
 
-# Bounded shared executor & per-symbol dedup guard so timed-out popup fetches never accumulate threads.
+# Bounded shared executor & per-symbol in-flight future map so timed-out popup fetches never accumulate threads.
 _POPUP_QUOTE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="popup-quote")
 _POPUP_INFLIGHT_LOCK = threading.Lock()
-_POPUP_INFLIGHT_KEYS: set[Tuple[str, str]] = set()
+_POPUP_INFLIGHT_FUTURES: Dict[Tuple[str, str], Future] = {}
+
+
+def _clear_popup_inflight(key: Tuple[str, str], fut: Future) -> None:
+    with _POPUP_INFLIGHT_LOCK:
+        if _POPUP_INFLIGHT_FUTURES.get(key) is fut:
+            _POPUP_INFLIGHT_FUTURES.pop(key, None)
 
 # Progress notes that describe *what* was evaluated rather than *why* it failed
 _CONTEXT_NOTE_MARKERS = ("진입 조건 평가", "패턴 검출:")
@@ -192,13 +197,13 @@ def _load_symbol_ohlcv_on_demand(
     *,
     now: Optional[Any] = None,
     quote_timeout_sec: float = _POPUP_LIVE_QUOTE_TIMEOUT_SEC,
-) -> Tuple[pd.DataFrame, bool]:
+) -> Tuple[pd.DataFrame, str]:
     """
     Load OHLCV for a single symbol ONLY when the user opens the detail popup.
     Reads the local disk cache first (0 network calls for history); when a regular session is open
     (or today's closing bar is not yet in cache), invokes `stitch_live_quote_on_demand` with a hard
     UI timeout so a slow KIS response or in-flight background refresh can never freeze the popup.
-    Returns `(ohlcv_df, live_stitched_on_demand)`.
+    Returns `(ohlcv_df, stitch_mode)` where `stitch_mode` is `"intraday"`, `"post_close"`, or `""`.
     """
     df: Optional[pd.DataFrame] = None
     cache = getattr(data_provider, "cache", None)
@@ -215,65 +220,66 @@ def _load_symbol_ohlcv_on_demand(
             logger.warning("Detail popup OHLCV fetch failed for %s (%s): %s", symbol, market, exc)
             df = None
     if df is None or df.empty:
-        return pd.DataFrame(), False
+        return pd.DataFrame(), ""
 
     norm = normalize_ohlcv(df)
-    stitched_live = False
+    stitch_mode = ""
+    rejected_zero_vol = False
     on_demand_fn = getattr(data_provider, "stitch_live_quote_on_demand", None)
     if getattr(data_provider, "kis_client", None) is not None:
         if callable(on_demand_fn):
             key = (market.upper(), str(symbol).strip().upper())
-            acquired = False
-            with _POPUP_INFLIGHT_LOCK:
-                if key not in _POPUP_INFLIGHT_KEYS:
-                    _POPUP_INFLIGHT_KEYS.add(key)
-                    acquired = True
-            if not acquired:
-                logger.debug("Detail popup live quote already in-flight for %s (%s); skipping duplicate submit", symbol, market)
-            else:
-                def _run_on_demand() -> Tuple[pd.DataFrame, bool]:
-                    try:
-                        return on_demand_fn(
+            fut: Optional[Future] = None
+            try:
+                with _POPUP_INFLIGHT_LOCK:
+                    existing = _POPUP_INFLIGHT_FUTURES.get(key)
+                    if existing is not None and not existing.done():
+                        fut = existing
+                    else:
+                        submitted = _POPUP_QUOTE_EXECUTOR.submit(
+                            on_demand_fn,
                             norm,
                             symbol,
                             market=market,
                             now=now,
                             max_wait_seconds=min(1.5, max(0.0, float(quote_timeout_sec) * 0.5)),
                         )
-                    finally:
-                        with _POPUP_INFLIGHT_LOCK:
-                            _POPUP_INFLIGHT_KEYS.discard(key)
-
-                try:
-                    fut = _POPUP_QUOTE_EXECUTOR.submit(_run_on_demand)
-                    stitched, did_stitch = fut.result(timeout=max(0.05, float(quote_timeout_sec)))
-                    if did_stitch and stitched is not None and not stitched.empty:
-                        norm = stitched
-                        stitched_live = True
-                except FuturesTimeoutError:
-                    logger.warning(
-                        "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
-                        quote_timeout_sec,
-                        symbol,
-                        market,
-                    )
-                except Exception as exc:
-                    logger.warning("Detail popup live quote stitch failed for %s (%s): %s", symbol, market, exc)
+                        _POPUP_INFLIGHT_FUTURES[key] = submitted
+                        submitted.add_done_callback(lambda done_f, k=key: _clear_popup_inflight(k, done_f))
+                        fut = submitted
+                stitched, mode = fut.result(timeout=max(0.05, float(quote_timeout_sec)))
+                if mode == "rejected_zero_vol":
+                    rejected_zero_vol = True
+                elif mode in ("intraday", "post_close") and stitched is not None and not stitched.empty:
+                    norm = stitched
+                    stitch_mode = mode
+            except FuturesTimeoutError:
+                if fut is not None and fut.cancel():
+                    _clear_popup_inflight(key, fut)
+                logger.warning(
+                    "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
+                    quote_timeout_sec,
+                    symbol,
+                    market,
+                )
+            except Exception as exc:
+                logger.warning("Detail popup live quote stitch failed for %s (%s): %s", symbol, market, exc)
         else:
             logger.debug("Data provider %s does not expose stitch_live_quote_on_demand", type(data_provider).__name__)
 
-    if not stitched_live:
+    if not stitch_mode and not rejected_zero_vol:
         last_close = _safe_positive_float(item.get("last_close"))
         last_date = str(item.get("last_date") or "").strip()[:10]
         cache_last_date = str(norm["date"].iloc[-1])[:10] if (not norm.empty and "date" in norm.columns) else ""
-        if item.get("live") and last_close is not None and last_date and (not cache_last_date or last_date >= cache_last_date):
+        # Strict `>`: never overwrite an already-cached official bar of the same date with an earlier screening snapshot.
+        if item.get("live") and last_close is not None and last_date and (not cache_last_date or last_date > cache_last_date):
             stitch_fn = getattr(data_provider, "stitch_live_quote", None)
             if callable(stitch_fn):
                 try:
                     norm = stitch_fn(norm, {"price": last_close}, today_str=last_date)
                 except Exception as exc:
                     logger.warning("Detail popup fallback stitch failed for %s (%s): %s", symbol, market, exc)
-    return norm, stitched_live
+    return norm, stitch_mode
 
 
 def _extract_cup_pattern(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -604,15 +610,15 @@ def _render_symbol_charts(item: Dict[str, Any], market: str, data_provider: Any)
     """Render on-demand indicator summary + daily/monthly Plotly charts for a single symbol."""
     if data_provider is None:
         return
-    df, live_on_demand = _load_symbol_ohlcv_on_demand(data_provider, item["symbol"], market, item)
+    df, stitch_mode = _load_symbol_ohlcv_on_demand(data_provider, item["symbol"], market, item)
     if df.empty:
         st.caption("차트를 표시할 주가 데이터가 없습니다.")
         return
 
-    if live_on_demand and not item.get("live"):
+    if stitch_mode in ("intraday", "post_close") and not item.get("live"):
         live_price = _fmt_price(df["close"].iloc[-1], market)
         live_dt = str(df["date"].iloc[-1])[:10] if "date" in df.columns else ""
-        quote_label = "금일 실시간 시세" if is_market_regular_session_open(market) else "금일 마감 시세"
+        quote_label = "금일 실시간 시세" if stitch_mode == "intraday" else "금일 마감 시세"
         st.caption(
             _md(
                 f"ℹ️ 차트·기술지표에는 {quote_label}(**{live_price}**, {live_dt})가 반영되었습니다. "
