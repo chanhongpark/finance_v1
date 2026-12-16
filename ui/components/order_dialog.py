@@ -983,9 +983,11 @@ def open_order_confirmation_dialog(
     # while blocking order submission on the exact rerun where a phase transition occurs
     # so a boundary crossing never silently submits a different order type.
     is_infinite_algo = signal.algo_id == INFINITE_ALGO_ID
+    is_live_mock_kis = services.ctx.is_mock and not isinstance(services.kis, MockKISClient)
+    us_daytime_allowed = (not is_kr) and (not is_infinite_algo) and (not is_live_mock_kis)
     if is_kr:
         live_phase = kr_after_hours_phase()
-    elif not is_infinite_algo:
+    elif us_daytime_allowed:
         live_phase = us_daytime_phase()
     else:
         live_phase = None
@@ -1005,7 +1007,7 @@ def open_order_confirmation_dialog(
         market,
         action.value,
         kr_after_hours=opened_phase if is_kr else None,
-        us_daytime=opened_phase if (not is_kr and not is_infinite_algo) else None,
+        us_daytime=opened_phase if us_daytime_allowed else None,
     )
     if phase_switched:
         st.warning("🕒 장 운영 시간대가 변경되어 주문유형을 현재 시간대에 맞게 갱신했습니다. 확인 후 다시 주문해 주세요.")
@@ -1017,6 +1019,8 @@ def open_order_confirmation_dialog(
             st.caption("🕒 현재 미국 주간거래 시간입니다 (KST 10:00~18:00 · 서머타임 09:00~17:00). 주간거래 지정가 주문으로 접수됩니다.")
     else:
         default_type = signal.price_type if signal.price_type in supported else supported[0]
+        if (not is_kr) and (not is_infinite_algo) and is_live_mock_kis and us_daytime_phase() == "DAYTIME":
+            st.caption("ℹ️ 현재 미국 주간거래 시간이나 KIS 모의투자 계좌는 주간거래를 지원하지 않아 일반 미국 주문 유형으로 표시됩니다.")
     base_price = float(signal.price or 0.0)
     price_key = f"price_{k}"
     qty_key = f"qty_{k}_{action.value}"
@@ -1197,7 +1201,7 @@ def open_order_confirmation_dialog(
             return
         if is_kr:
             phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=kr_after_hours_phase())
-        elif not is_infinite_algo:
+        elif us_daytime_allowed:
             phase_err = validate_price_type_for_phase(market, action.value, price_type, us_daytime=us_daytime_phase())
         else:
             phase_err = None

@@ -716,3 +716,160 @@ def test_order_dialog_us_daytime_enabled_for_non_infinite_and_skipped_for_infini
     assert not at_inf.exception
     assert at_inf.selectbox[0].value == PriceType.LOC
     assert PriceType.US_DAYTIME_LIMIT not in at_inf.selectbox[0].options
+
+    # 3. Live mock KISClient (is_mock=True, not MockKISClient) during DAYTIME
+    #    -> keeps regular US order types so mock users are not blocked from ordering
+    from core.kis.client import KISClient
+
+    ctx_live_mock = UserContext(
+        "u_us_live_mock",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=True),
+        "sheet_us_live_mock",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data_live_mock",
+    )
+    live_mock_kis = KISClient(ctx_live_mock, calls_per_second=100.0)
+    services_live_mock = AppServices(
+        ctx=ctx_live_mock,
+        sheet=sheet,
+        kis=live_mock_kis,
+        data_provider=provider,
+        notifier=TelegramNotifier(ctx_live_mock, dry_run=True),
+    )
+    at_lm = AppTest.from_function(_app_script, default_timeout=30)
+    at_lm.session_state["_test_services"] = services_live_mock
+    at_lm.session_state["_test_sig"] = us_sig
+    at_lm.run()
+    assert not at_lm.exception
+    assert at_lm.selectbox[0].value == PriceType.LIMIT
+    assert PriceType.US_DAYTIME_LIMIT not in at_lm.selectbox[0].options
+    assert any("모의투자" in c.value for c in at_lm.caption)
+
+
+def test_us_pending_order_session_date_holidays_and_daytime_0400_et_expiry(tmp_path, monkeypatch):
+    from datetime import date, datetime
+    from core.algorithms.base import Signal
+    from core.execution.order_service import (
+        _is_us_daytime_pending_order,
+        _is_us_pending_session_closed,
+        _us_order_session_date,
+    )
+    from core.ledger.models import PendingOrder, PendingOrderStatus
+    from core.market_calendar import US_EASTERN
+
+    # 1. Thanksgiving Eve 2026-11-25 (Wed) 21:00 ET -> skips Thanksgiving 11-26 (Thu) -> session date 2026-11-27 (Fri)
+    thx_eve_po = PendingOrder(
+        order_no="10001",
+        symbol="AAPL",
+        market="US",
+        algo_id="us_monthly_trend",
+        algo_version="1.0.0",
+        side="BUY",
+        req_qty=2,
+        limit_price=210.0,
+        status=PendingOrderStatus.SUBMITTED,
+        order_date="2026-11-26",
+        created_at=datetime(2026, 11, 25, 21, 0, tzinfo=US_EASTERN).isoformat(),
+        metadata={"price_type": PriceType.LIMIT.value},
+    )
+    assert _is_us_daytime_pending_order(thx_eve_po) is False
+    assert _us_order_session_date(thx_eve_po) == date(2026, 11, 27)
+    assert _is_us_pending_session_closed(thx_eve_po, us_now=datetime(2026, 11, 26, 16, 30, tzinfo=US_EASTERN)) is False
+    assert _is_us_pending_session_closed(thx_eve_po, us_now=datetime(2026, 11, 27, 16, 29, tzinfo=US_EASTERN)) is False
+    assert _is_us_pending_session_closed(thx_eve_po, us_now=datetime(2026, 11, 27, 16, 30, tzinfo=US_EASTERN)) is True
+
+    # Friday night 2026-12-18 21:00 ET -> skips weekend -> Monday 2026-12-21
+    fri_po = PendingOrder(
+        order_no="10002",
+        symbol="AAPL",
+        market="US",
+        algo_id="us_monthly_trend",
+        algo_version="1.0.0",
+        side="BUY",
+        req_qty=1,
+        limit_price=210.0,
+        status=PendingOrderStatus.SUBMITTED,
+        order_date="2026-12-19",
+        created_at=datetime(2026, 12, 18, 21, 0, tzinfo=US_EASTERN).isoformat(),
+        metadata={"price_type": PriceType.LOC.value},
+    )
+    assert _us_order_session_date(fri_po) == date(2026, 12, 21)
+
+    # 2. US daytime order created at KST 11:00 (2026-12-15 21:00 ET -> session 2026-12-16) expires at 04:00 ET
+    dt_po = PendingOrder(
+        order_no="20001",
+        symbol="AAPL",
+        market="US",
+        algo_id="us_fujimoto_126",
+        algo_version="1.0.0",
+        side="BUY",
+        req_qty=5,
+        recorded_filled_qty=0,
+        limit_price=200.0,
+        status=PendingOrderStatus.SUBMITTED,
+        order_date="2026-12-16",
+        created_at=datetime(2026, 12, 15, 21, 0, tzinfo=US_EASTERN).isoformat(),
+        metadata={"price_type": PriceType.US_DAYTIME_LIMIT.value, "next_entry_stage": 1},
+    )
+    assert _is_us_daytime_pending_order(dt_po) is True
+    assert _us_order_session_date(dt_po) == date(2026, 12, 16)
+    assert _is_us_pending_session_closed(dt_po, us_now=datetime(2026, 12, 16, 3, 59, tzinfo=US_EASTERN)) is False
+    assert _is_us_pending_session_closed(dt_po, us_now=datetime(2026, 12, 16, 4, 0, tzinfo=US_EASTERN)) is True
+
+    # 3. At 09:30 ET (regular open), expired daytime PendingOrder must NOT block stage guard or inflate today_bought_amount
+    ctx = UserContext(
+        "u_dt_exp",
+        UserCredentials(is_mock=True),
+        "sheet_dt_exp",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data_dt_exp",
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    sheet.upsert_pending_orders([dt_po])
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis)
+
+    from core.market_calendar import KST
+
+    monkeypatch.setattr(
+        "core.execution.order_service.market_now",
+        lambda m, dt=None: (
+            datetime(2026, 12, 16, 9, 30, tzinfo=US_EASTERN)
+            if dt is None and m.upper() == "US"
+            else (
+                datetime(2026, 12, 16, 23, 30, tzinfo=KST)
+                if dt is None
+                else dt.astimezone(US_EASTERN if m.upper() == "US" else KST)
+            )
+        ),
+    )
+
+    staged_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="us_fujimoto_126",
+        algo_version="1.0.0",
+        symbol="AAPL",
+        market=Market.US,
+        price_type=PriceType.LIMIT,
+        price=200.0,
+        qty=5,
+        metadata={"next_entry_stage": 1},
+    )
+    assert svc._check_stage_guard(staged_sig, open_lots=[]) is None
+    assert svc._today_bought_amount(Market.US) == 0.0
+
+    # 4. sync_pending_orders at 04:05 ET marks unfilled daytime order as EXPIRED
+    kis.confirmed_fills["20001"] = {
+        "order_no": "20001",
+        "ord_dt": "2026-12-16",
+        "symbol": "AAPL",
+        "side": "BUY",
+        "ord_qty": 5,
+        "filled_qty": 0,
+        "unfilled_qty": 5,
+        "avg_price": 0.0,
+    }
+    svc.sync_pending_orders(markets=["US"])
+    refreshed = next(p for p in sheet.load_pending_orders(use_cache=False) if p.order_no == "20001")
+    assert refreshed.status == PendingOrderStatus.EXPIRED

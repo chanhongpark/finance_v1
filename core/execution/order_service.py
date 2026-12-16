@@ -23,7 +23,7 @@ from core.context import ExecutionMode, UserContext
 from core.execution.fees import SegmentResolver, estimate_fee_and_tax
 from core.kis.client import KISOrderNotSentError, MockKISClient
 from core.ledger.calculator import allocate_sell_across_lots, apply_fills_to_lot
-from core.market_calendar import kr_after_hours_phase, market_now, us_daytime_phase
+from core.market_calendar import is_us_market_holiday, kr_after_hours_phase, market_now, us_daytime_phase
 from core.ledger.models import (
     AuditRecord,
     Fill,
@@ -138,20 +138,57 @@ def _market_today_str(market: Market) -> str:
     return market_now("KR").date().strftime("%Y-%m-%d")
 
 
+def _next_us_trading_day(d: date) -> date:
+    """Return `d` if it is a US trading day, else the next non-holiday weekday."""
+    cand = d
+    while is_us_market_holiday(cand):
+        cand += timedelta(days=1)
+    return cand
+
+
+def _is_us_daytime_pending_order(po: PendingOrder) -> bool:
+    """True when a US PendingOrder was submitted as a US daytime-trading order."""
+    if po.market.upper() != "US":
+        return False
+    ptype = str((po.metadata or {}).get("price_type", "") or "").strip()
+    if ptype:
+        return ptype == PriceType.US_DAYTIME_LIMIT.value
+    # Fallback for legacy rows persisted before metadata["price_type"] was recorded
+    if po.algo_id == "us_infinite_buying":
+        return False
+    raw_ts = str(po.created_at or "").strip()
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            return us_daytime_phase(dt) == "DAYTIME"
+        except ValueError:
+            pass
+    return False
+
+
 def _us_order_session_date(po: PendingOrder) -> Optional[date]:
-    """Determine the US Eastern session date of a PendingOrder (prefer UTC created_at to avoid KST/UTC skew)."""
+    """Determine the US Eastern trading session date of a PendingOrder (prefer UTC created_at).
+    Orders created at/after 20:00 ET (or on a weekend/NYSE holiday) map to the next US trading day."""
     raw_ts = str(po.created_at or "").strip()
     if raw_ts:
         try:
             dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
             et = market_now("US", dt)
-            # US daytime trading starts at 20:00 ET for the next US trading session
-            if et.time() >= time(20, 0):
-                return et.date() + timedelta(days=1)
-            return et.date()
+            base_day = (et.date() + timedelta(days=1)) if et.time() >= time(20, 0) else et.date()
+            return _next_us_trading_day(base_day)
         except ValueError:
             pass
     return parse_date_str(po.order_date)
+
+
+def _is_us_pending_session_closed(po: PendingOrder, us_now: Optional[datetime] = None) -> bool:
+    """True when a US PendingOrder's trading session has ended (04:00 ET for daytime, 16:30 ET for regular)."""
+    now_et = us_now if us_now is not None else market_now("US")
+    us_order_dt = _us_order_session_date(po)
+    if us_order_dt is None:
+        return False
+    close_cutoff = time(4, 0) if _is_us_daytime_pending_order(po) else time(16, 30)
+    return (us_order_dt < now_et.date()) or (us_order_dt == now_et.date() and now_et.time() >= close_cutoff)
 
 
 @dataclass
@@ -530,14 +567,9 @@ class OrderService:
                 us_now = market_now("US") if po.market.upper() == "US" else None
                 today = us_now.date() if us_now is not None else today_kst
                 if us_now is not None:
-                    # Day orders (LOC/limit) do not roll over across sessions.
-                    # Check US Eastern time (16:30 ET = 30m after regular close for LOC settlement)
-                    # against the order's US Eastern session date (derived from UTC created_at when available).
-                    us_order_dt = _us_order_session_date(po)
-                    is_session_closed = us_order_dt is not None and (
-                        (us_order_dt < us_now.date())
-                        or (us_order_dt == us_now.date() and us_now.time() >= time(16, 30))
-                    )
+                    # Day orders do not roll over across sessions:
+                    # US daytime orders expire at 04:00 ET; regular LOC/limit orders at 16:30 ET.
+                    is_session_closed = _is_us_pending_session_closed(po, us_now=us_now)
                 elif order_dt is not None:
                     is_session_closed = order_dt < today_kst
                 else:
@@ -635,6 +667,7 @@ class OrderService:
     ) -> None:
         meta = dict(signal.metadata)
         meta["state_applied"] = state_applied
+        meta["price_type"] = signal.price_type.value
         po = PendingOrder(
             order_no=order_no,
             symbol=signal.symbol,
@@ -913,6 +946,8 @@ class OrderService:
                 and po.market.upper() == market.value
                 and normalize_date_str(po.order_date) == today
             ):
+                if _is_us_daytime_pending_order(po) and _is_us_pending_session_closed(po):
+                    continue
                 total += max(0, int(po.req_qty) - int(po.recorded_filled_qty)) * float(po.limit_price)
         return total
 
@@ -998,12 +1033,17 @@ class OrderService:
 
     @staticmethod
     def _is_session_closed(po: PendingOrder, today_kst: date) -> bool:
+        if po.market.upper() == "US":
+            if _is_us_daytime_pending_order(po):
+                return _is_us_pending_session_closed(po)
+            order_dt = parse_date_str(po.order_date)
+            if order_dt is None:
+                return False
+            # US order_date is a KST date; +1 day covers the US session that spans the KST date change.
+            return (order_dt + timedelta(days=1)) < today_kst
         order_dt = parse_date_str(po.order_date)
         if order_dt is None:
             return False
-        if po.market.upper() == "US":
-            # US order_date is a KST date; +1 day covers the US session that spans the KST date change.
-            return (order_dt + timedelta(days=1)) < today_kst
         return order_dt < today_kst
 
     def _resolve_unconfirmed_order(
@@ -1111,6 +1151,8 @@ class OrderService:
                 and po.market.upper() == market
                 and _norm_symbol(po.symbol, market) == sym
             ):
+                if _is_us_daytime_pending_order(po) and _is_us_pending_session_closed(po):
+                    continue
                 return f"같은 종목·알고리즘의 미체결 {signal.action.value} 주문이 있습니다 (order_no={po.order_no}). 체결/만료 후 다시 시도하세요."
 
         if has_entry_stage:
