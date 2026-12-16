@@ -416,6 +416,11 @@ def test_screening_detail_chart_overlays_cup_and_handle_key_values(tmp_path: Pat
 
 
 def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_path: Path) -> None:
+    from datetime import datetime
+    import threading
+    import time
+
+    from core.market_calendar import KST
     from ui.components.screening_report import _load_symbol_ohlcv_on_demand
 
     hist = _df([10000.0 + i * 100 for i in range(10)], start=date(2026, 12, 1))
@@ -424,29 +429,34 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
 
     calls: list[str] = []
 
-    class _OpenSessionProvider:
-        kis_client = object()
+    class _FakeKIS:
+        quote_timeout = 5.0
+        timeout = 10.0
 
-        def __init__(self):
-            self.cache = cache
+        def __init__(self, quote_result=None, *, delay: float = 0.0, raise_exc: Optional[Exception] = None):
+            self.quote_result = quote_result
+            self.delay = delay
+            self.raise_exc = raise_exc
 
-        def _resolve_live_stitch_date(self, df, market="KR"):
-            return "2026-12-16", False
-
-        def get_live_quote(self, symbol, market="KR"):
+        def get_current_price(self, symbol: str, market: str = "KR"):
             calls.append(symbol)
-            return {"price": 11500.0, "open": 11000.0, "high": 11600.0, "low": 10900.0, "volume": 54321}
+            if self.delay > 0:
+                time.sleep(self.delay)
+            if self.raise_exc is not None:
+                raise self.raise_exc
+            return self.quote_result
 
-        def stitch_live_quote_if_applicable(self, df, quote, market="KR"):
-            return HybridMarketDataProvider.stitch_live_quote(df, quote, today_str="2026-12-16")
-
-    # Even for a non-live Stage 1 item, opening detail during an open session stitches today's full live candle
-    loaded = _load_symbol_ohlcv_on_demand(
-        _OpenSessionProvider(),
+    # 1. Real HybridMarketDataProvider during regular session (2026-12-16 10:00 KST) -> stitches full OHLCV
+    kis_ok = _FakeKIS({"price": 11500.0, "open": 11000.0, "high": 11600.0, "low": 10900.0, "volume": 54321})
+    provider = HybridMarketDataProvider(cache=cache, kis_client=kis_ok)
+    loaded, stitched = _load_symbol_ohlcv_on_demand(
+        provider,
         "005930",
         "KR",
         {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
     )
+    assert stitched is True
     assert calls == ["005930"]
     assert str(loaded["date"].iloc[-1])[:10] == "2026-12-16"
     assert float(loaded["open"].iloc[-1]) == 11000.0
@@ -455,20 +465,74 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     assert float(loaded["close"].iloc[-1]) == 11500.0
     assert float(loaded["volume"].iloc[-1]) == 54321.0
 
-    # Off-hours (_resolve_live_stitch_date returns None): 0 KIS API calls
+    # 2. Real HybridMarketDataProvider post-close gap fill (16:00 KST): volume > 0 stitches; volume == 0 skipped
     calls.clear()
-
-    class _ClosedSessionProvider(_OpenSessionProvider):
-        def _resolve_live_stitch_date(self, df, market="KR"):
-            return None, False
-
-    loaded_closed = _load_symbol_ohlcv_on_demand(
-        _ClosedSessionProvider(),
+    provider_post = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 11400.0, "volume": 0}))
+    loaded_zero, stitched_zero = _load_symbol_ohlcv_on_demand(
+        provider_post,
         "005930",
         "KR",
         {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+        now=datetime(2026, 12, 16, 16, 0, tzinfo=KST),
+    )
+    assert stitched_zero is False
+    assert str(loaded_zero["date"].iloc[-1])[:10] == "2026-12-10"
+
+    # 3. Weekend (Saturday 2026-12-19): 0 KIS API calls
+    calls.clear()
+    provider_wknd = HybridMarketDataProvider(cache=cache, kis_client=kis_ok)
+    loaded_wknd, stitched_wknd = _load_symbol_ohlcv_on_demand(
+        provider_wknd,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+        now=datetime(2026, 12, 19, 10, 0, tzinfo=KST),
     )
     assert calls == []
-    assert str(loaded_closed["date"].iloc[-1])[:10] == "2026-12-10"
+    assert stitched_wknd is False
+    assert str(loaded_wknd["date"].iloc[-1])[:10] == "2026-12-10"
+
+    # 4. Quote returns None & item.live is True -> falls back to item["last_close"]
+    provider_none = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS(None))
+    loaded_fb, stitched_fb = _load_symbol_ohlcv_on_demand(
+        provider_none,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 11200.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+    )
+    assert stitched_fb is False
+    assert str(loaded_fb["date"].iloc[-1])[:10] == "2026-12-16"
+    assert float(loaded_fb["close"].iloc[-1]) == 11200.0
+
+    # 5. Non-numeric last_close ("N/A") in fallback path must NOT raise ValueError
+    loaded_bad, stitched_bad = _load_symbol_ohlcv_on_demand(
+        provider_none,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": "N/A"},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+    )
+    assert stitched_bad is False
+    assert str(loaded_bad["date"].iloc[-1])[:10] == "2026-12-10"
+
+    # 6. Slow/blocked in-flight single-flight quote -> popup respects timeout without freezing 15s
+    provider_slow = HybridMarketDataProvider(cache=cache, kis_client=kis_ok)
+    blocker = threading.Event()
+    provider_slow._inflight_quotes[("KR", "005930")] = blocker
+    t0 = time.monotonic()
+    loaded_to, stitched_to = _load_symbol_ohlcv_on_demand(
+        provider_slow,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+        quote_timeout_sec=0.15,
+    )
+    elapsed = time.monotonic() - t0
+    blocker.set()
+    assert stitched_to is False
+    assert elapsed < 1.5
+    assert str(loaded_to["date"].iloc[-1])[:10] == "2026-12-10"
 
 

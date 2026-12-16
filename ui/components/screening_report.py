@@ -4,9 +4,11 @@ for each screened symbol, including symbols that produced no recommendation.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import logging
 import math
 import re
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -14,6 +16,8 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from core.indicators import calculate_technical_indicators, normalize_ohlcv, resample_to_monthly
+
+logger = logging.getLogger(__name__)
 
 DETAIL_COL = "상세"
 DETAIL_LABEL = "🔍 상세 ▸"
@@ -23,6 +27,7 @@ _DAILY_CHART_BARS = 120
 _CUP_LEVEL_SLACK = 0.10
 _MONTHLY_CHART_BARS = 24
 _DEFAULT_MONTHLY_SMA = 10
+_POPUP_LIVE_QUOTE_TIMEOUT_SEC = 3.0
 
 # Progress notes that describe *what* was evaluated rather than *why* it failed
 _CONTEXT_NOTE_MARKERS = ("진입 조건 평가", "패턴 검출:")
@@ -162,67 +167,90 @@ def _extract_monthly_sma_period(item: Dict[str, Any]) -> int:
     return _DEFAULT_MONTHLY_SMA
 
 
+def _safe_positive_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if (math.isfinite(num) and num > 0) else None
+
+
 def _load_symbol_ohlcv_on_demand(
     data_provider: Any,
     symbol: str,
     market: str,
     item: Dict[str, Any],
-) -> pd.DataFrame:
+    *,
+    now: Optional[Any] = None,
+    quote_timeout_sec: float = _POPUP_LIVE_QUOTE_TIMEOUT_SEC,
+) -> Tuple[pd.DataFrame, bool]:
     """
     Load OHLCV for a single symbol ONLY when the user opens the detail popup.
     Reads the local disk cache first (0 network calls for history); when a regular session is open
-    (or today's closing bar is not yet in cache), fetches a single KIS live quote (TTL-cached)
-    and stitches today's full OHLCV candle onto the chart.
+    (or today's closing bar is not yet in cache), invokes `stitch_live_quote_on_demand` with a hard
+    UI timeout so a slow KIS response or in-flight background refresh can never freeze the popup.
+    Returns `(ohlcv_df, live_stitched_on_demand)`.
     """
     df: Optional[pd.DataFrame] = None
     cache = getattr(data_provider, "cache", None)
     if cache is not None and hasattr(cache, "load_ohlcv"):
         try:
             df = cache.load_ohlcv(market, symbol)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Detail popup cache load failed for %s (%s): %s", symbol, market, exc)
             df = None
     if (df is None or df.empty) and hasattr(data_provider, "get_daily_ohlcv"):
         try:
             df = data_provider.get_daily_ohlcv(symbol, market=market, lookback_days=750, include_live_quote=False)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Detail popup OHLCV fetch failed for %s (%s): %s", symbol, market, exc)
             df = None
     if df is None or df.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), False
 
     norm = normalize_ohlcv(df)
     stitched_live = False
-    if (
-        getattr(data_provider, "kis_client", None) is not None
-        and callable(getattr(data_provider, "get_live_quote", None))
-        and callable(getattr(data_provider, "stitch_live_quote_if_applicable", None))
-    ):
-        should_query = True
-        resolve_fn = getattr(data_provider, "_resolve_live_stitch_date", None)
-        if callable(resolve_fn):
-            try:
-                stitch_day, _ = resolve_fn(norm, market=market)
-                should_query = stitch_day is not None
-            except Exception:
-                should_query = False
-        if should_query:
-            try:
-                quote = data_provider.get_live_quote(symbol, market=market)
-                if quote:
-                    stitched = data_provider.stitch_live_quote_if_applicable(norm, quote, market=market)
-                    if stitched is not None and not stitched.empty and stitched is not norm:
-                        norm = stitched
-                        stitched_live = True
-            except Exception:
-                pass
+    on_demand_fn = getattr(data_provider, "stitch_live_quote_on_demand", None)
+    if callable(on_demand_fn) and getattr(data_provider, "kis_client", None) is not None:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            fut = pool.submit(
+                on_demand_fn,
+                norm,
+                symbol,
+                market=market,
+                now=now,
+                max_wait_seconds=min(1.5, max(0.0, float(quote_timeout_sec) * 0.5)),
+            )
+            stitched, did_stitch = fut.result(timeout=max(0.05, float(quote_timeout_sec)))
+            if did_stitch and stitched is not None and not stitched.empty:
+                norm = stitched
+                stitched_live = True
+        except FuturesTimeoutError:
+            logger.warning(
+                "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
+                quote_timeout_sec,
+                symbol,
+                market,
+            )
+        except Exception as exc:
+            logger.warning("Detail popup live quote stitch failed for %s (%s): %s", symbol, market, exc)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     if not stitched_live:
-        last_close = item.get("last_close")
+        last_close = _safe_positive_float(item.get("last_close"))
         last_date = str(item.get("last_date") or "").strip()[:10]
-        if item.get("live") and last_close is not None and float(last_close) > 0 and last_date:
+        if item.get("live") and last_close is not None and last_date:
             stitch_fn = getattr(data_provider, "stitch_live_quote", None)
             if callable(stitch_fn):
-                norm = stitch_fn(norm, {"price": float(last_close)}, today_str=last_date)
-    return norm
+                try:
+                    norm = stitch_fn(norm, {"price": last_close}, today_str=last_date)
+                except Exception as exc:
+                    logger.warning("Detail popup fallback stitch failed for %s (%s): %s", symbol, market, exc)
+    return norm, stitched_live
 
 
 def _extract_cup_pattern(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -553,10 +581,20 @@ def _render_symbol_charts(item: Dict[str, Any], market: str, data_provider: Any)
     """Render on-demand indicator summary + daily/monthly Plotly charts for a single symbol."""
     if data_provider is None:
         return
-    df = _load_symbol_ohlcv_on_demand(data_provider, item["symbol"], market, item)
+    df, live_on_demand = _load_symbol_ohlcv_on_demand(data_provider, item["symbol"], market, item)
     if df.empty:
         st.caption("차트를 표시할 주가 데이터가 없습니다.")
         return
+
+    if live_on_demand and not item.get("live"):
+        live_price = _fmt_price(df["close"].iloc[-1], market)
+        live_dt = str(df["date"].iloc[-1])[:10] if "date" in df.columns else ""
+        st.caption(
+            _md(
+                f"ℹ️ 차트·기술지표에는 금일 실시간 시세(**{live_price}**, {live_dt})가 반영되었습니다. "
+                f"아래 알고리즘 판정은 스크리닝 기준일({item.get('last_date') or '-'}) 데이터 기준입니다."
+            )
+        )
 
     sma_period = _extract_monthly_sma_period(item)
     ind = calculate_technical_indicators(df, min_bars=5)

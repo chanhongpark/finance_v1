@@ -514,9 +514,16 @@ class HybridMarketDataProvider:
                     progress_callback(completed, total)
         return results
 
-    def get_live_quote(self, symbol: str, market: str = "KR") -> Optional[Dict[str, Any]]:
+    def get_live_quote(
+        self,
+        symbol: str,
+        market: str = "KR",
+        *,
+        max_wait_seconds: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Stage 2 live quote lookup via KIS API with short TTL cache.
+        When `max_wait_seconds` is set, single-flight waiting for an in-flight fetch is capped at that duration.
         """
         if self.kis_client is None:
             return None
@@ -548,7 +555,10 @@ class HybridMarketDataProvider:
             q_to = float(getattr(self.kis_client, "quote_timeout", 5.0) or 5.0)
             t_to = float(getattr(self.kis_client, "timeout", 10.0) or 10.0)
             wait_timeout = max(15.0, q_to * 3.0 + t_to + 5.0)
-            wait_event.wait(timeout=wait_timeout)
+            if max_wait_seconds is not None:
+                wait_timeout = min(wait_timeout, max(0.0, float(max_wait_seconds)))
+            if wait_timeout > 0:
+                wait_event.wait(timeout=wait_timeout)
             after_wait = time.monotonic()
             with self._quote_lock:
                 if key in self._quote_cache:
@@ -633,6 +643,33 @@ class HybridMarketDataProvider:
         if require_vol and float(live_quote.get("volume", 0.0) or 0.0) <= 0:
             return df
         return self.stitch_live_quote(df, live_quote, today_str=stitch_day)
+
+    def stitch_live_quote_on_demand(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        market: str = "KR",
+        *,
+        now: Optional[datetime] = None,
+        max_wait_seconds: float = 2.0,
+    ) -> Tuple[pd.DataFrame, bool]:
+        """
+        Public single-decision helper for interactive UI popups:
+        resolves the session stitch date once, fetches a live quote with a bounded single-flight wait
+        only when applicable, and stitches today's full OHLCV candle using that same resolved date.
+        Returns `(result_df, stitched_bool)`.
+        """
+        if self.kis_client is None or df is None or df.empty:
+            return df, False
+        stitch_day, require_vol = self._resolve_live_stitch_date(df, market=market, now=now)
+        if stitch_day is None:
+            return df, False
+        quote = self.get_live_quote(symbol, market=market, max_wait_seconds=max_wait_seconds)
+        if not quote or float(quote.get("price", 0.0) or 0.0) <= 0:
+            return df, False
+        if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
+            return df, False
+        return self.stitch_live_quote(df, quote, today_str=stitch_day), True
 
     @staticmethod
     def stitch_live_quote(
