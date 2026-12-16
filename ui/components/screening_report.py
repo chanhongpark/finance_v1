@@ -314,7 +314,7 @@ def build_screening_daily_chart(
         if pd.notna(handle_end_dt) and handle_end_dt > last_bar_dt:
             handle_end_dt = last_bar_dt
 
-        if pd.notna(p1_dt) and _in_range(p2_dt):
+        if pd.notna(p1_dt) and _in_range(p2_dt) and p2_dt > max(p1_dt, first_bar_dt):
             cup_depth_lbl = (
                 f"컵 (-{cup_pattern.get('cup_depth_pct')}%)"
                 if cup_pattern.get("cup_depth_pct") is not None
@@ -414,7 +414,7 @@ def build_screening_daily_chart(
                     xref="x domain", yref="y domain", x=0.99, y=y_pos,
                     xanchor="right", yanchor=y_anchor, showarrow=False, align="right",
                     text="<br>".join(off_scale[side]),
-                    bgcolor="rgba(255, 255, 255, 0.75)",
+                    bgcolor="rgba(128, 128, 128, 0.15)",
                 )
 
         y_lo = min([bar_lo] + drawn_levels)
