@@ -595,4 +595,16 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
         assert float(loaded_older["close"].iloc[-1]) == 10900.0
         assert len(loaded_older) == len(hist)
 
+    # 9. Price-only dashboard stitch (no "volume" key) at 10:00 KST still stitches, while explicit volume=0 is rejected
+    price_only = provider.stitch_live_quote_if_applicable(
+        hist, {"price": 11300.0}, market="KR", now=datetime(2026, 12, 16, 10, 0, tzinfo=KST)
+    )
+    assert str(price_only["date"].iloc[-1])[:10] == "2026-12-16"
+    assert float(price_only["close"].iloc[-1]) == 11300.0
+
+    explicit_zero = provider.stitch_live_quote_if_applicable(
+        hist, {"price": 11300.0, "volume": 0}, market="KR", now=datetime(2026, 12, 16, 10, 0, tzinfo=KST)
+    )
+    assert str(explicit_zero["date"].iloc[-1])[:10] == "2026-12-10"
+
 

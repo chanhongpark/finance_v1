@@ -10,6 +10,7 @@ import math
 import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import weakref
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -30,17 +31,34 @@ _MONTHLY_CHART_BARS = 24
 _DEFAULT_MONTHLY_SMA = 10
 _POPUP_LIVE_QUOTE_TIMEOUT_SEC = 3.0
 
-# Bounded shared executor & per-(provider, market, symbol) in-flight quote future map.
-# Note: in-flight futures fetch ONLY the raw quote dict (never a caller's DataFrame), so reusing
+class _InflightPopupQuote:
+    """Tracks one in-flight quote Future, its originating provider weakref, and active waiter count."""
+
+    __slots__ = ("future", "provider_ref", "waiters")
+
+    def __init__(self, future: Future, provider: Any) -> None:
+        self.future = future
+        try:
+            self.provider_ref: Optional[Callable[[], Any]] = weakref.ref(provider)
+        except TypeError:
+            self.provider_ref = None
+        self.waiters = 0
+
+    def matches_provider(self, provider: Any) -> bool:
+        return self.provider_ref is not None and self.provider_ref() is provider
+
+
+# Bounded shared executor & per-(provider, market, symbol) in-flight quote map.
+# In-flight futures fetch ONLY the raw quote dict (never a caller's DataFrame), so reusing
 # a future always stitches onto the current caller's fresh cached bars.
 _POPUP_QUOTE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="popup-quote")
 _POPUP_INFLIGHT_LOCK = threading.RLock()
-_POPUP_INFLIGHT_FUTURES: Dict[Tuple[int, str, str], Future] = {}
+_POPUP_INFLIGHT_FUTURES: Dict[Tuple[int, str, str], _InflightPopupQuote] = {}
 
 
-def _clear_popup_inflight(key: Tuple[int, str, str], fut: Future) -> None:
+def _clear_popup_inflight(key: Tuple[int, str, str], entry: _InflightPopupQuote) -> None:
     with _POPUP_INFLIGHT_LOCK:
-        if _POPUP_INFLIGHT_FUTURES.get(key) is fut:
+        if _POPUP_INFLIGHT_FUTURES.get(key) is entry:
             _POPUP_INFLIGHT_FUTURES.pop(key, None)
 
 # Progress notes that describe *what* was evaluated rather than *why* it failed
@@ -202,9 +220,9 @@ def _load_symbol_ohlcv_on_demand(
 ) -> Tuple[pd.DataFrame, str]:
     """
     Load OHLCV for a single symbol ONLY when the user opens the detail popup.
-    Reads the local disk cache first (0 network calls for history); when a regular session is open
-    (or today's closing bar is not yet in cache), invokes `stitch_live_quote_on_demand` with a hard
-    UI timeout so a slow KIS response or in-flight background refresh can never freeze the popup.
+    Reads the local disk cache first (0 network calls for history); when `resolve_live_stitch_plan`
+    indicates an active regular session or un-cached post-close bar, fetches a single KIS quote via
+    `get_live_quote` with a hard UI timeout and stitches it onto this caller's fresh bars.
     Returns `(ohlcv_df, stitch_mode)` where `stitch_mode` is `"intraday"`, `"post_close"`, or `""`.
     """
     df: Optional[pd.DataFrame] = None
@@ -243,28 +261,36 @@ def _load_symbol_ohlcv_on_demand(
 
             if stitch_day is not None:
                 key = (id(data_provider), market.upper(), str(symbol).strip().upper())
-                fut: Optional[Future] = None
-                newly_submitted: Optional[Future] = None
+                entry: Optional[_InflightPopupQuote] = None
+                newly_created: Optional[_InflightPopupQuote] = None
                 try:
                     with _POPUP_INFLIGHT_LOCK:
                         existing = _POPUP_INFLIGHT_FUTURES.get(key)
-                        if existing is not None and not existing.done():
-                            fut = existing
+                        if (
+                            existing is not None
+                            and not existing.future.done()
+                            and existing.matches_provider(data_provider)
+                        ):
+                            entry = existing
                         else:
-                            newly_submitted = _POPUP_QUOTE_EXECUTOR.submit(
+                            submitted = _POPUP_QUOTE_EXECUTOR.submit(
                                 quote_fn,
                                 symbol,
                                 market=market,
                                 max_wait_seconds=min(1.5, max(0.0, float(quote_timeout_sec) * 0.5)),
                             )
-                            _POPUP_INFLIGHT_FUTURES[key] = newly_submitted
-                            fut = newly_submitted
+                            newly_created = _InflightPopupQuote(submitted, data_provider)
+                            _POPUP_INFLIGHT_FUTURES[key] = newly_created
+                            entry = newly_created
+                        entry.waiters += 1
                     # Register done callback OUTSIDE the lock so immediate synchronous execution
                     # on an already-completed future can never re-enter the lock.
-                    if newly_submitted is not None:
-                        newly_submitted.add_done_callback(lambda done_f, k=key: _clear_popup_inflight(k, done_f))
+                    if newly_created is not None:
+                        newly_created.future.add_done_callback(
+                            lambda _f, k=key, e=newly_created: _clear_popup_inflight(k, e)
+                        )
 
-                    quote = fut.result(timeout=max(0.05, float(quote_timeout_sec)))
+                    quote = entry.future.result(timeout=max(0.05, float(quote_timeout_sec)))
                     if quote and float(quote.get("price", 0.0) or 0.0) > 0:
                         if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
                             rejected_zero_vol = True
@@ -272,9 +298,15 @@ def _load_symbol_ohlcv_on_demand(
                             norm = stitch_fn(norm, quote, today_str=stitch_day)
                             stitch_mode = plan_mode
                 except FuturesTimeoutError:
-                    if fut is not None:
-                        # Cancels queued work before it starts (done callback cleans up the map entry).
-                        fut.cancel()
+                    should_cancel = False
+                    if entry is not None:
+                        with _POPUP_INFLIGHT_LOCK:
+                            entry.waiters = max(0, entry.waiters - 1)
+                            should_cancel = entry.waiters == 0
+                            entry = None  # already decremented
+                    if should_cancel and newly_created is not None:
+                        # Cancel queued work ONLY when no other popup is waiting on it.
+                        newly_created.future.cancel()
                     logger.warning(
                         "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
                         quote_timeout_sec,
@@ -283,6 +315,10 @@ def _load_symbol_ohlcv_on_demand(
                     )
                 except Exception as exc:
                     logger.warning("Detail popup live quote stitch failed for %s (%s): %s", symbol, market, exc)
+                finally:
+                    if entry is not None:
+                        with _POPUP_INFLIGHT_LOCK:
+                            entry.waiters = max(0, entry.waiters - 1)
         else:
             logger.debug("Data provider %s does not expose resolve_live_stitch_plan/get_live_quote", type(data_provider).__name__)
 
