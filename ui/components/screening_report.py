@@ -32,20 +32,27 @@ _DEFAULT_MONTHLY_SMA = 10
 _POPUP_LIVE_QUOTE_TIMEOUT_SEC = 3.0
 
 class _InflightPopupQuote:
-    """Tracks one in-flight quote Future, its originating provider weakref, and active waiter count."""
+    """Tracks one in-flight quote Future, its originating provider identity, and active waiter count."""
 
-    __slots__ = ("future", "provider_ref", "waiters")
+    __slots__ = ("future", "provider_ref", "_strong_provider", "waiters")
 
     def __init__(self, future: Future, provider: Any) -> None:
         self.future = future
+        self._strong_provider: Any = None
         try:
             self.provider_ref: Optional[Callable[[], Any]] = weakref.ref(provider)
         except TypeError:
             self.provider_ref = None
+            self._strong_provider = provider
         self.waiters = 0
 
     def matches_provider(self, provider: Any) -> bool:
-        return self.provider_ref is not None and self.provider_ref() is provider
+        if self.provider_ref is not None:
+            return self.provider_ref() is provider
+        return self._strong_provider is provider
+
+    def release_provider(self) -> None:
+        self._strong_provider = None
 
 
 # Bounded shared executor & per-(provider, market, symbol) in-flight quote map.
@@ -60,6 +67,7 @@ def _clear_popup_inflight(key: Tuple[int, str, str], entry: _InflightPopupQuote)
     with _POPUP_INFLIGHT_LOCK:
         if _POPUP_INFLIGHT_FUTURES.get(key) is entry:
             _POPUP_INFLIGHT_FUTURES.pop(key, None)
+        entry.release_provider()
 
 # Progress notes that describe *what* was evaluated rather than *why* it failed
 _CONTEXT_NOTE_MARKERS = ("진입 조건 평가", "패턴 검출:")
@@ -223,6 +231,8 @@ def _load_symbol_ohlcv_on_demand(
     Reads the local disk cache first (0 network calls for history); when `resolve_live_stitch_plan`
     indicates an active regular session or un-cached post-close bar, fetches a single KIS quote via
     `get_live_quote` with a hard UI timeout and stitches it onto this caller's fresh bars.
+    When an in-flight quote future for the same provider/symbol is reused, it inherits the initiating
+    caller's `max_wait_seconds`.
     Returns `(ohlcv_df, stitch_mode)` where `stitch_mode` is `"intraday"`, `"post_close"`, or `""`.
     """
     df: Optional[pd.DataFrame] = None
@@ -292,21 +302,25 @@ def _load_symbol_ohlcv_on_demand(
 
                     quote = entry.future.result(timeout=max(0.05, float(quote_timeout_sec)))
                     if quote and float(quote.get("price", 0.0) or 0.0) > 0:
-                        if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
+                        vol_rule_fn = getattr(data_provider, "quote_passes_volume_rule", None)
+                        vol_ok = (
+                            vol_rule_fn(quote, require_vol, plan_mode)
+                            if callable(vol_rule_fn)
+                            else (not require_vol or float(quote.get("volume", 0.0) or 0.0) > 0)
+                        )
+                        if not vol_ok:
                             rejected_zero_vol = True
                         else:
                             norm = stitch_fn(norm, quote, today_str=stitch_day)
                             stitch_mode = plan_mode
                 except FuturesTimeoutError:
-                    should_cancel = False
                     if entry is not None:
                         with _POPUP_INFLIGHT_LOCK:
                             entry.waiters = max(0, entry.waiters - 1)
-                            should_cancel = entry.waiters == 0
+                            # Atomic check-and-cancel inside RLock: whoever drops waiters to 0 cancels queued work.
+                            if entry.waiters == 0:
+                                entry.future.cancel()
                             entry = None  # already decremented
-                    if should_cancel and newly_created is not None:
-                        # Cancel queued work ONLY when no other popup is waiting on it.
-                        newly_created.future.cancel()
                     logger.warning(
                         "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
                         quote_timeout_sec,

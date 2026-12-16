@@ -370,6 +370,7 @@ def _render_live_price_section_body(
             bucket = closed_buckets.get(key[0], "") if not session_open.get(key[0], False) else ""
             entry = {
                 "price": price,
+                "volume": quote.get("volume") if isinstance(quote, dict) else None,
                 "day_change": day_change,
                 "day_change_pct": day_change_pct,
                 "fetched_at": now,
@@ -495,6 +496,7 @@ def _render_market_section(
                 algo_configs=algo_configs,
                 global_hard_stop_loss_pct=global_hard_stop_loss_pct,
                 cached_df=cached_df,
+                current_volume=q_info.get("volume"),
             )
 
             def _open_lot_order(target_lot, target_metrics=metrics, target_price=curr_price) -> None:

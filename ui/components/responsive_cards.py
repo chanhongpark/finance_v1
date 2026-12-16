@@ -54,16 +54,23 @@ def _stitch_live_price_for_indicators(
     cached_df: Optional[pd.DataFrame],
     current_price: Optional[float],
     market: str,
+    current_volume: Optional[float] = None,
 ) -> Optional[pd.DataFrame]:
-    """Attach live price onto cached OHLCV only during an active/un-cached session (0 API calls)."""
+    """Attach live price (and KIS volume when available) onto cached OHLCV during active/un-cached sessions (0 API calls)."""
     if cached_df is None or cached_df.empty:
         return cached_df
     if current_price is None or current_price <= 0:
         return cached_df
+    quote: Dict[str, Any] = {"price": float(current_price)}
+    if current_volume is not None:
+        try:
+            quote["volume"] = float(current_volume)
+        except (TypeError, ValueError):
+            pass
     return HybridMarketDataProvider.stitch_live_quote_if_applicable(
         HybridMarketDataProvider.__new__(HybridMarketDataProvider),
         cached_df,
-        {"price": float(current_price)},
+        quote,
         market=market,
     )
 
@@ -75,6 +82,7 @@ def compute_lot_guidance_with_status(
     algo_configs: Dict[str, Dict[str, Any]],
     global_hard_stop_loss_pct: float = -0.15,
     cached_df: Optional[pd.DataFrame] = None,
+    current_volume: Optional[float] = None,
 ) -> Tuple[List[str], Optional[Tuple[str, str]]]:
     """
     Compute compact, algorithm-specific sell / add-buy price guidance items AND a real-time
@@ -160,7 +168,7 @@ def compute_lot_guidance_with_status(
         cloud_top = cloud_bottom = None
         ind = None
         if cached_df is not None and not cached_df.empty:
-            work_df = _stitch_live_price_for_indicators(cached_df, current_price, lot.market)
+            work_df = _stitch_live_price_for_indicators(cached_df, current_price, lot.market, current_volume=current_volume)
             ind = calculate_technical_indicators(work_df, min_bars=5)
             if ind is not None and not ind.empty:
                 ct = float(ind["cloud_top"].iloc[-1])

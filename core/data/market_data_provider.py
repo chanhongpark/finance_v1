@@ -466,10 +466,13 @@ class HybridMarketDataProvider:
         df = df[(df["date"] >= start_dt_str) & (df["date"] <= target_end_str)].reset_index(drop=True)
 
         if include_live_quote:
-            stitch_day, require_vol = self._resolve_live_stitch_date(df, mkt, as_of=as_of, now=now)
+            if as_of is not None:
+                stitch_day, require_vol, mode = as_of.strftime("%Y-%m-%d"), False, "intraday"
+            else:
+                stitch_day, require_vol, mode = self.resolve_live_stitch_plan(df, market=mkt, now=local_now)
             if stitch_day is not None:
                 live_quote = self.get_live_quote(fetch_sym, market=mkt)
-                if live_quote and (not require_vol or float(live_quote.get("volume", 0.0) or 0.0) > 0):
+                if live_quote and self.quote_passes_volume_rule(live_quote, require_vol, mode):
                     df = self.stitch_live_quote(df, live_quote, today_str=stitch_day)
 
         return df
@@ -651,6 +654,23 @@ class HybridMarketDataProvider:
         mode = "intraday" if is_market_regular_session_open(mkt, dt=effective_now) else "post_close"
         return stitch_day, require_vol, mode
 
+    @staticmethod
+    def quote_passes_volume_rule(live_quote: Dict[str, Any], require_vol: bool, mode: str) -> bool:
+        """
+        Single source of truth for the live-stitch volume guard across all paths
+        (`get_daily_ohlcv`, `stitch_live_quote_if_applicable`, `stitch_live_quote_on_demand`, and UI popups):
+        - When `require_vol` is False (e.g. first 5 minutes of regular session): always passes.
+        - On `post_close` gap fills: strictly requires `volume > 0`.
+        - On `intraday` (>= 5 min elapsed): rejects explicit `volume <= 0` (halted stocks), while allowing
+          price-only dicts that omit the `"volume"` key.
+        """
+        if not require_vol:
+            return True
+        vol = float(live_quote.get("volume", 0.0) or 0.0)
+        if mode == "post_close":
+            return vol > 0
+        return ("volume" not in live_quote) or (vol > 0)
+
     def stitch_live_quote_if_applicable(
         self,
         df: pd.DataFrame,
@@ -663,9 +683,7 @@ class HybridMarketDataProvider:
         """
         Stitch a KIS live quote onto `df` ONLY when it represents a valid session candle.
         Never adds a fake candle on pre-market, weekends, or market holidays.
-        Price-only callers (e.g. dashboard indicator refresh passing `{"price": p}` without `"volume"`)
-        are allowed during regular sessions, whereas quotes carrying `volume == 0` are rejected once
-        >= 5 minutes have elapsed (and always on post-close gap fills).
+        Uses `quote_passes_volume_rule` for consistent volume enforcement across all paths.
         """
         if not live_quote or float(live_quote.get("price", 0.0) or 0.0) <= 0:
             return df
@@ -675,13 +693,8 @@ class HybridMarketDataProvider:
             stitch_day, require_vol, mode = self.resolve_live_stitch_plan(df, market=market, now=now)
         if stitch_day is None:
             return df
-        if require_vol:
-            vol = float(live_quote.get("volume", 0.0) or 0.0)
-            if mode == "post_close":
-                if vol <= 0:
-                    return df
-            elif "volume" in live_quote and vol <= 0:
-                return df
+        if not self.quote_passes_volume_rule(live_quote, require_vol, mode):
+            return df
         return self.stitch_live_quote(df, live_quote, today_str=stitch_day)
 
     def stitch_live_quote_on_demand(
@@ -696,8 +709,8 @@ class HybridMarketDataProvider:
         """
         Public single-decision helper: resolves the session stitch plan once, fetches a live quote
         only when applicable, and stitches today's full OHLCV candle using that same resolved date.
-        Enforces `volume > 0` on post-close gap fills and once >= 5 minutes have elapsed in the
-        regular session (quotes in the opening 5 minutes before first print are allowed).
+        Enforces `quote_passes_volume_rule` (volume > 0 on post-close gap fills and once >= 5 minutes
+        have elapsed in the regular session; opening 5 minutes before first print are allowed).
 
         Note: `max_wait_seconds` caps single-flight waiting for another thread's in-flight request;
         an actual HTTP call initiated by this thread still uses `kis_client.quote_timeout`.
@@ -712,7 +725,7 @@ class HybridMarketDataProvider:
         quote = self.get_live_quote(symbol, market=market, max_wait_seconds=max_wait_seconds)
         if not quote or float(quote.get("price", 0.0) or 0.0) <= 0:
             return df, ""
-        if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
+        if not self.quote_passes_volume_rule(quote, require_vol, mode):
             return df, "rejected_zero_vol"
         return self.stitch_live_quote(df, quote, today_str=stitch_day), mode
 
