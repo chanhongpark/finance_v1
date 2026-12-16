@@ -30,13 +30,15 @@ _MONTHLY_CHART_BARS = 24
 _DEFAULT_MONTHLY_SMA = 10
 _POPUP_LIVE_QUOTE_TIMEOUT_SEC = 3.0
 
-# Bounded shared executor & per-symbol in-flight future map so timed-out popup fetches never accumulate threads.
-_POPUP_QUOTE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="popup-quote")
-_POPUP_INFLIGHT_LOCK = threading.Lock()
-_POPUP_INFLIGHT_FUTURES: Dict[Tuple[str, str], Future] = {}
+# Bounded shared executor & per-(provider, market, symbol) in-flight quote future map.
+# Note: in-flight futures fetch ONLY the raw quote dict (never a caller's DataFrame), so reusing
+# a future always stitches onto the current caller's fresh cached bars.
+_POPUP_QUOTE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="popup-quote")
+_POPUP_INFLIGHT_LOCK = threading.RLock()
+_POPUP_INFLIGHT_FUTURES: Dict[Tuple[int, str, str], Future] = {}
 
 
-def _clear_popup_inflight(key: Tuple[str, str], fut: Future) -> None:
+def _clear_popup_inflight(key: Tuple[int, str, str], fut: Future) -> None:
     with _POPUP_INFLIGHT_LOCK:
         if _POPUP_INFLIGHT_FUTURES.get(key) is fut:
             _POPUP_INFLIGHT_FUTURES.pop(key, None)
@@ -224,56 +226,72 @@ def _load_symbol_ohlcv_on_demand(
 
     norm = normalize_ohlcv(df)
     stitch_mode = ""
+    plan_mode = ""
     rejected_zero_vol = False
-    on_demand_fn = getattr(data_provider, "stitch_live_quote_on_demand", None)
+    plan_fn = getattr(data_provider, "resolve_live_stitch_plan", None)
+    quote_fn = getattr(data_provider, "get_live_quote", None)
+    stitch_fn = getattr(data_provider, "stitch_live_quote", None)
     if getattr(data_provider, "kis_client", None) is not None:
-        if callable(on_demand_fn):
-            key = (market.upper(), str(symbol).strip().upper())
-            fut: Optional[Future] = None
+        if callable(plan_fn) and callable(quote_fn) and callable(stitch_fn):
+            stitch_day: Optional[str] = None
+            require_vol = False
             try:
-                with _POPUP_INFLIGHT_LOCK:
-                    existing = _POPUP_INFLIGHT_FUTURES.get(key)
-                    if existing is not None and not existing.done():
-                        fut = existing
-                    else:
-                        submitted = _POPUP_QUOTE_EXECUTOR.submit(
-                            on_demand_fn,
-                            norm,
-                            symbol,
-                            market=market,
-                            now=now,
-                            max_wait_seconds=min(1.5, max(0.0, float(quote_timeout_sec) * 0.5)),
-                        )
-                        _POPUP_INFLIGHT_FUTURES[key] = submitted
-                        submitted.add_done_callback(lambda done_f, k=key: _clear_popup_inflight(k, done_f))
-                        fut = submitted
-                stitched, mode = fut.result(timeout=max(0.05, float(quote_timeout_sec)))
-                if mode == "rejected_zero_vol":
-                    rejected_zero_vol = True
-                elif mode in ("intraday", "post_close") and stitched is not None and not stitched.empty:
-                    norm = stitched
-                    stitch_mode = mode
-            except FuturesTimeoutError:
-                if fut is not None and fut.cancel():
-                    _clear_popup_inflight(key, fut)
-                logger.warning(
-                    "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
-                    quote_timeout_sec,
-                    symbol,
-                    market,
-                )
+                stitch_day, require_vol, plan_mode = plan_fn(norm, market=market, now=now)
             except Exception as exc:
-                logger.warning("Detail popup live quote stitch failed for %s (%s): %s", symbol, market, exc)
-        else:
-            logger.debug("Data provider %s does not expose stitch_live_quote_on_demand", type(data_provider).__name__)
+                logger.warning("Detail popup stitch plan failed for %s (%s): %s", symbol, market, exc)
+                stitch_day = None
 
-    if not stitch_mode and not rejected_zero_vol:
+            if stitch_day is not None:
+                key = (id(data_provider), market.upper(), str(symbol).strip().upper())
+                fut: Optional[Future] = None
+                newly_submitted: Optional[Future] = None
+                try:
+                    with _POPUP_INFLIGHT_LOCK:
+                        existing = _POPUP_INFLIGHT_FUTURES.get(key)
+                        if existing is not None and not existing.done():
+                            fut = existing
+                        else:
+                            newly_submitted = _POPUP_QUOTE_EXECUTOR.submit(
+                                quote_fn,
+                                symbol,
+                                market=market,
+                                max_wait_seconds=min(1.5, max(0.0, float(quote_timeout_sec) * 0.5)),
+                            )
+                            _POPUP_INFLIGHT_FUTURES[key] = newly_submitted
+                            fut = newly_submitted
+                    # Register done callback OUTSIDE the lock so immediate synchronous execution
+                    # on an already-completed future can never re-enter the lock.
+                    if newly_submitted is not None:
+                        newly_submitted.add_done_callback(lambda done_f, k=key: _clear_popup_inflight(k, done_f))
+
+                    quote = fut.result(timeout=max(0.05, float(quote_timeout_sec)))
+                    if quote and float(quote.get("price", 0.0) or 0.0) > 0:
+                        if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
+                            rejected_zero_vol = True
+                        else:
+                            norm = stitch_fn(norm, quote, today_str=stitch_day)
+                            stitch_mode = plan_mode
+                except FuturesTimeoutError:
+                    if fut is not None:
+                        # Cancels queued work before it starts (done callback cleans up the map entry).
+                        fut.cancel()
+                    logger.warning(
+                        "Detail popup live quote timed out after %.1fs for %s (%s); showing cached bars",
+                        quote_timeout_sec,
+                        symbol,
+                        market,
+                    )
+                except Exception as exc:
+                    logger.warning("Detail popup live quote stitch failed for %s (%s): %s", symbol, market, exc)
+        else:
+            logger.debug("Data provider %s does not expose resolve_live_stitch_plan/get_live_quote", type(data_provider).__name__)
+
+    if not stitch_mode and not rejected_zero_vol and plan_mode != "post_close":
         last_close = _safe_positive_float(item.get("last_close"))
         last_date = str(item.get("last_date") or "").strip()[:10]
         cache_last_date = str(norm["date"].iloc[-1])[:10] if (not norm.empty and "date" in norm.columns) else ""
         # Strict `>`: never overwrite an already-cached official bar of the same date with an earlier screening snapshot.
         if item.get("live") and last_close is not None and last_date and (not cache_last_date or last_date > cache_last_date):
-            stitch_fn = getattr(data_provider, "stitch_live_quote", None)
             if callable(stitch_fn):
                 try:
                     norm = stitch_fn(norm, {"price": last_close}, today_str=last_date)

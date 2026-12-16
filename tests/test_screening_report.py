@@ -546,7 +546,7 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     assert elapsed < 1.5
     assert str(loaded_to["date"].iloc[-1])[:10] == "2026-12-10"
 
-    # 7. Regular session right after open (09:00:05, volume == 0) -> unified rule allows stitching ("intraday")
+    # 7a. Regular session right after open (09:00:05, < 5 min, volume == 0) -> allowed ("intraday")
     provider_open_zero = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 10950.0, "volume": 0}))
     loaded_open, mode_open = _load_symbol_ohlcv_on_demand(
         provider_open_zero,
@@ -557,6 +557,29 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     )
     assert mode_open == "intraday"
     assert str(loaded_open["date"].iloc[-1])[:10] == "2026-12-16"
+
+    # 7b. Halted/untraded stock at 10:00 KST (>= 5 min after open, volume == 0) -> rejected even if item.live=True
+    provider_halted = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 10900.0, "volume": 0}))
+    loaded_halted, mode_halted = _load_symbol_ohlcv_on_demand(
+        provider_halted,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 10900.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+    )
+    assert mode_halted == ""
+    assert str(loaded_halted["date"].iloc[-1])[:10] == "2026-12-10"
+
+    # 7c. Post-close when get_live_quote returns None (backoff/error) & item.live=True -> fallback skipped (no unverified closing bar)
+    loaded_post_none, mode_post_none = _load_symbol_ohlcv_on_demand(
+        provider_none,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 11200.0},
+        now=datetime(2026, 12, 16, 16, 0, tzinfo=KST),
+    )
+    assert mode_post_none == ""
+    assert str(loaded_post_none["date"].iloc[-1])[:10] == "2026-12-10"
 
     # 8. Stale OR same-date item.last_date -> fallback must NOT overwrite cached official close
     for stale_dt in ("2026-12-08", "2026-12-10"):

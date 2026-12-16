@@ -21,7 +21,12 @@ import pandas as pd
 
 from core.data.cache_store import SharedMarketCache, has_overlap_price_divergence
 from core.indicators import normalize_ohlcv
-from core.market_calendar import is_market_regular_session_open, last_closed_session, market_now
+from core.market_calendar import (
+    is_market_regular_session_open,
+    last_closed_session,
+    market_now,
+    regular_session_elapsed_minutes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -599,8 +604,9 @@ class HybridMarketDataProvider:
         """
         Return `(stitch_day, require_positive_volume)`:
         - `stitch_day`: YYYY-MM-DD session date to stitch, or None if stitching should be skipped.
-        - `require_positive_volume`: True on post-close gap fills so suspended stocks (volume == 0)
-          do not get a fake candle at yesterday's close.
+        - `require_positive_volume`: True on post-close gap fills AND once >= 5 minutes have elapsed
+          in the regular session, so halted/untraded stocks (volume == 0) do not get a flat synthetic
+          candle while quotes in the opening 5 minutes (before first print) are still accepted.
         """
         if as_of is not None:
             return as_of.strftime("%Y-%m-%d"), False
@@ -610,7 +616,9 @@ class HybridMarketDataProvider:
         local_today_str = local_today.strftime("%Y-%m-%d")
 
         if is_market_regular_session_open(mkt, dt=now):
-            return local_today_str, False
+            session = regular_session_elapsed_minutes(mkt, dt=now)
+            elapsed = session[0] if session is not None else 0.0
+            return local_today_str, (elapsed >= 5.0)
 
         # Post-close gap fill: today was a real trading day and regular session has closed,
         # but cached FDR data doesn't have today's bar yet -> KIS quote has today's closing price.
@@ -621,6 +629,23 @@ class HybridMarketDataProvider:
                 return local_today_str, True
 
         return None, False
+
+    def resolve_live_stitch_plan(
+        self,
+        df: Optional[pd.DataFrame],
+        market: str = "KR",
+        *,
+        now: Optional[datetime] = None,
+    ) -> Tuple[Optional[str], bool, str]:
+        """
+        Public helper returning `(stitch_day, require_positive_volume, mode)` where `mode` is
+        `"intraday"`, `"post_close"`, or `""` when no live stitch applies.
+        """
+        stitch_day, require_vol = self._resolve_live_stitch_date(df, market=market, now=now)
+        if stitch_day is None:
+            return None, False, ""
+        mode = "intraday" if is_market_regular_session_open(market.upper(), dt=now) else "post_close"
+        return stitch_day, require_vol, mode
 
     def stitch_live_quote_if_applicable(
         self,
@@ -667,7 +692,7 @@ class HybridMarketDataProvider:
         """
         if self.kis_client is None or df is None or df.empty:
             return df, ""
-        stitch_day, require_vol = self._resolve_live_stitch_date(df, market=market, now=now)
+        stitch_day, require_vol, mode = self.resolve_live_stitch_plan(df, market=market, now=now)
         if stitch_day is None:
             return df, ""
         quote = self.get_live_quote(symbol, market=market, max_wait_seconds=max_wait_seconds)
@@ -675,7 +700,6 @@ class HybridMarketDataProvider:
             return df, ""
         if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
             return df, "rejected_zero_vol"
-        mode = "post_close" if require_vol else "intraday"
         return self.stitch_live_quote(df, quote, today_str=stitch_day), mode
 
     @staticmethod
