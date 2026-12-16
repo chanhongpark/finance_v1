@@ -327,3 +327,58 @@ def test_screening_progress_callback_and_throttling(tmp_path: Path) -> None:
         "2/3 단계 · 단계 전환 즉시 반영",
         "스크리닝 완료",
     ]
+
+
+def test_screening_detail_chart_overlays_cup_and_handle_key_values(tmp_path: Path) -> None:
+    from ui.components.screening_report import _extract_cup_pattern, build_screening_daily_chart
+
+    ctx, sheet = _setup(tmp_path, "rep_cup")
+    pre = [70000.0 + 30000.0 * (i / 19.0) for i in range(20)]
+    cup = [
+        98000.0, 95000.0, 92000.0, 89000.0, 86000.0, 84000.0, 82000.0, 81000.0,
+        80000.0, 80000.0, 80500.0, 80000.0, 81000.0, 82000.0, 83000.0, 85000.0,
+        87000.0, 89000.0, 91000.0, 93000.0, 95000.0, 96500.0, 97500.0, 98500.0,
+        99000.0, 99500.0, 99800.0, 100000.0,
+    ]
+    handle = [98000.0, 96000.0, 94000.0, 95000.0, 97000.0, 99000.0]  # near_pivot (NO_SIGNAL)
+    closes = pre + cup + handle
+    start = date(2026, 9, 1)
+    cup_df = pd.DataFrame(
+        [
+            {"date": (start + timedelta(days=i)).strftime("%Y-%m-%d"), "open": c, "high": c, "low": c, "close": c, "volume": 1000}
+            for i, c in enumerate(closes)
+        ]
+    )
+
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path / "c"), kis_client=None, fdr_reader=lambda *a: cup_df
+    )
+    res = run_kr_screening(
+        ctx, sheet, provider, ["005930"],
+        include_live_quotes_for_candidates=False,
+        selected_algo_ids=["kr_cup_and_handle"],
+    )
+    item = res["diagnostics"][0]
+    assert item["algos"][0]["verdict"] == "NO_SIGNAL"
+    pat = _extract_cup_pattern(item)
+    assert pat is not None
+    assert pat["pivot_price"] == 100000.0
+    assert pat["p1_price"] == 100000.0
+    assert pat["cup_low_price"] == 80000.0
+    assert pat["handle_low_price"] == 94000.0
+
+    fig = build_screening_daily_chart(cup_df, "KR", cup_pattern=pat)
+    assert fig is not None
+    cup_traces = [tr for tr in fig.data if getattr(tr, "name", "") == "컵앤핸들 패턴"]
+    assert len(cup_traces) == 1
+    labels = list(cup_traces[0].text)
+    assert any("좌측고점" in lbl and "100,000" in lbl for lbl in labels)
+    assert any("컵바닥" in lbl and "80,000" in lbl for lbl in labels)
+    assert any("우측고점" in lbl and "100,000" in lbl for lbl in labels)
+    assert any("핸들저점" in lbl and "94,000" in lbl for lbl in labels)
+
+    ann_texts = [str(a.text) for a in (fig.layout.annotations or [])]
+    assert any("피봇선" in t and "100,000" in t for t in ann_texts)
+    assert any("목표가" in t for t in ann_texts)
+    assert any("손절가" in t for t in ann_texts)
+

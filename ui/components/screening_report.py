@@ -4,6 +4,7 @@ for each screened symbol, including symbols that produced no recommendation.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Callable, Dict, List, Optional
 
@@ -193,17 +194,45 @@ def _load_symbol_ohlcv_on_demand(
     return norm
 
 
-def build_screening_daily_chart(df: pd.DataFrame, market: str) -> Optional[go.Figure]:
-    """Build a 4-panel daily chart (Candles+MA+Ichimoku, Volume, RSI14, MACD) for screening evidence."""
+def _extract_cup_pattern(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return detected Cup & Handle pattern payload from an item's algorithm diagnostics, if any."""
+    for algo_row in item.get("algos", []):
+        pat = algo_row.get("cup_pattern")
+        if isinstance(pat, dict) and pat.get("p1_date") and pat.get("p2_date"):
+            return pat
+    return None
+
+
+def _fmt_chart_price(price: float, market: str) -> str:
+    return f"{price:,.2f}" if market.upper() == "US" else f"{price:,.0f}"
+
+
+def build_screening_daily_chart(
+    df: pd.DataFrame,
+    market: str,
+    cup_pattern: Optional[Dict[str, Any]] = None,
+) -> Optional[go.Figure]:
+    """Build a 4-panel daily chart (Candles+MA+Ichimoku+Cup&Handle, Volume, RSI14, MACD) for screening evidence."""
     ind = calculate_technical_indicators(df, min_bars=5)
     if ind is None or ind.empty:
         return None
 
     data = ind.copy()
     data["date"] = pd.to_datetime(data["date"].astype(str).str[:10], errors="coerce")
-    data = data.dropna(subset=["date"]).sort_values("date").tail(_DAILY_CHART_BARS)
+    data = data.dropna(subset=["date"]).sort_values("date")
     if data.empty:
         return None
+
+    tail_df = data.tail(_DAILY_CHART_BARS)
+    if isinstance(cup_pattern, dict) and cup_pattern.get("p1_date"):
+        p1_dt = pd.to_datetime(cup_pattern["p1_date"], errors="coerce")
+        if pd.notna(p1_dt) and p1_dt < tail_df["date"].iloc[0]:
+            sliced = data[data["date"] >= p1_dt - pd.Timedelta(days=14)]
+            data = sliced if not sliced.empty else tail_df
+        else:
+            data = tail_df
+    else:
+        data = tail_df
 
     fig = make_subplots(
         rows=4,
@@ -260,6 +289,89 @@ def build_screening_daily_chart(df: pd.DataFrame, market: str) -> Optional[go.Fi
         ),
         row=1, col=1,
     )
+
+    # Cup & Handle pattern overlay (cup zone, handle zone, key points, pivot/target/stop lines)
+    if isinstance(cup_pattern, dict) and cup_pattern.get("p1_date") and cup_pattern.get("p2_date"):
+        p1_dt = pd.to_datetime(cup_pattern["p1_date"], errors="coerce")
+        p2_dt = pd.to_datetime(cup_pattern["p2_date"], errors="coerce")
+        cup_low_dt = pd.to_datetime(cup_pattern.get("cup_low_date"), errors="coerce")
+        handle_low_dt = pd.to_datetime(cup_pattern.get("handle_low_date"), errors="coerce")
+        breakout_dt = pd.to_datetime(cup_pattern.get("breakout_date"), errors="coerce")
+
+        if pd.notna(p1_dt) and pd.notna(p2_dt):
+            cup_depth_lbl = (
+                f"컵 (-{cup_pattern.get('cup_depth_pct')}%)"
+                if cup_pattern.get("cup_depth_pct") is not None
+                else "컵(Cup)"
+            )
+            fig.add_vrect(
+                x0=p1_dt,
+                x1=p2_dt,
+                fillcolor="rgba(59, 130, 246, 0.10)",
+                line_width=0,
+                annotation_text=cup_depth_lbl,
+                annotation_position="top left",
+                annotation_font_color="#2563eb",
+                row=1,
+                col=1,
+            )
+        if pd.notna(p2_dt) and pd.notna(breakout_dt) and breakout_dt > p2_dt:
+            handle_lbl = (
+                f"핸들 (-{cup_pattern.get('handle_depth_pct')}%)"
+                if cup_pattern.get("handle_depth_pct") is not None
+                else "핸들"
+            )
+            fig.add_vrect(
+                x0=p2_dt,
+                x1=breakout_dt,
+                fillcolor="rgba(245, 158, 11, 0.14)",
+                line_width=0,
+                annotation_text=handle_lbl,
+                annotation_position="top left",
+                annotation_font_color="#d97706",
+                row=1,
+                col=1,
+            )
+
+        contour_pts = [
+            (p1_dt, cup_pattern.get("p1_price"), "좌측고점"),
+            (cup_low_dt, cup_pattern.get("cup_low_price"), "컵바닥"),
+            (p2_dt, cup_pattern.get("p2_price"), "우측고점"),
+            (handle_low_dt, cup_pattern.get("handle_low_price"), "핸들저점"),
+        ]
+        valid_pts = [(dt, float(pr), lbl) for dt, pr, lbl in contour_pts if pd.notna(dt) and pr is not None]
+        if len(valid_pts) >= 3:
+            fig.add_trace(
+                go.Scatter(
+                    x=[pt[0] for pt in valid_pts],
+                    y=[pt[1] for pt in valid_pts],
+                    text=[f"{pt[2]} {_fmt_chart_price(pt[1], market)}" for pt in valid_pts],
+                    textposition="top center",
+                    mode="lines+markers+text",
+                    name="컵앤핸들 패턴",
+                    line=dict(color="#0ea5e9", width=2.0, dash="dash"),
+                    marker=dict(size=7, color="#0ea5e9"),
+                ),
+                row=1,
+                col=1,
+            )
+
+        def _cup_hline(y: Any, label: str, color: str, dash: str) -> None:
+            if not (isinstance(y, (int, float)) and y > 0 and math.isfinite(float(y))):
+                return
+            fig.add_hline(
+                y=float(y),
+                line=dict(color=color, width=1.3, dash=dash),
+                annotation_text=f"{label} {_fmt_chart_price(float(y), market)}",
+                annotation_position="top left",
+                annotation_font_color=color,
+                row=1,
+                col=1,
+            )
+
+        _cup_hline(cup_pattern.get("pivot_price"), "피봇선", "#0ea5e9", "dashdot")
+        _cup_hline(cup_pattern.get("target_price"), "목표가", "#1a9e5c", "dash")
+        _cup_hline(cup_pattern.get("stop_loss_price"), "손절가", "#d6334c", "dash")
 
     # Row 2: Volume + 20-day avg volume
     vol_colors = ["#d6334c" if c >= o else "#2f6fdb" for o, c in zip(data["open"], data["close"])]
@@ -394,11 +506,24 @@ def _render_symbol_charts(item: Dict[str, Any], market: str, data_provider: Any)
     if summary_parts:
         st.caption(_md(" · ".join(summary_parts)))
 
+    cup_pat = _extract_cup_pattern(item)
+    if cup_pat is not None:
+        cup_parts: List[str] = [
+            f"피봇 **{_fmt_price(cup_pat.get('pivot_price'), market)}**",
+            f"목표가 **{_fmt_price(cup_pat.get('target_price'), market)}**",
+            f"손절가 **{_fmt_price(cup_pat.get('stop_loss_price'), market)}**",
+            f"좌측고점 **{_fmt_price(cup_pat.get('p1_price'), market)}** ({cup_pat.get('p1_date')})",
+            f"컵바닥 **{_fmt_price(cup_pat.get('cup_low_price'), market)}** ({cup_pat.get('cup_low_date')})",
+            f"우측고점 **{_fmt_price(cup_pat.get('p2_price'), market)}** ({cup_pat.get('p2_date')})",
+            f"핸들저점 **{_fmt_price(cup_pat.get('handle_low_price'), market)}** ({cup_pat.get('handle_low_date')})",
+        ]
+        st.caption(_md("☕ 컵앤핸들 주요 값: " + " · ".join(cup_parts)))
+
     tab_daily, tab_monthly = st.tabs(
         ["📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)", f"📅 월봉 · SMA({sma_period}) 추세"]
     )
     with tab_daily:
-        daily_fig = build_screening_daily_chart(df, market)
+        daily_fig = build_screening_daily_chart(df, market, cup_pattern=cup_pat)
         if daily_fig is not None:
             st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
         else:

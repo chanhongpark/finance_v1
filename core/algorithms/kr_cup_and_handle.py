@@ -169,6 +169,26 @@ class KRCupAndHandleAlgorithm(Algorithm):
             return None
         bottom_pct = pattern.get("bottom_ratio_pct")
         bottom_part = f" · U자 바닥 {bottom_pct}%" if bottom_pct is not None else ""
+        cup_pattern_payload: Dict[str, Any] = {
+            "p1_date": pattern.get("p1_date"),
+            "p1_price": self._round_price(float(pattern["p1_price"])),
+            "cup_low_date": pattern.get("cup_low_date"),
+            "cup_low_price": self._round_price(float(pattern["cup_low_price"])),
+            "p2_date": pattern.get("p2_date"),
+            "p2_price": self._round_price(float(pattern["p2_price"])),
+            "handle_low_date": pattern.get("handle_low_date"),
+            "handle_low_price": self._round_price(float(pattern["handle_low_price"])),
+            "breakout_date": pattern.get("breakout_date"),
+            "pivot_price": self._round_price(float(pattern["pivot_price"])),
+            "target_price": self._round_price(float(pattern["target_price"])),
+            "stop_loss_price": self._round_price(float(pattern["stop_loss_price"])),
+            "cup_depth_pct": pattern.get("cup_depth_pct"),
+            "handle_depth_pct": pattern.get("handle_depth_pct"),
+            "bottom_ratio_pct": bottom_pct,
+            "status": pattern.get("status"),
+        }
+        if isinstance((extra or {}).get("diagnostics"), dict):
+            extra["diagnostics"]["cup_pattern"] = dict(cup_pattern_payload)
         self._diag(
             extra,
             note=(

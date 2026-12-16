@@ -193,7 +193,7 @@ def _run_market_screening(
             logger.exception("evaluate_entry failed for %s / %s", sym, algo.id)
             sig, error = None, f"{type(exc).__name__}: {exc}"
         lot = extra.get("existing_lot")
-        diag_map[(sym, algo.id)] = {
+        diag_entry: Dict[str, Any] = {
             "algo_id": algo.id,
             "algo_name": algo.name,
             "verdict": "ERROR" if error else ("SIGNAL" if sig is not None else "NO_SIGNAL"),
@@ -207,6 +207,9 @@ def _run_market_screening(
                 {"price": sig.price, "qty": sig.qty, "score": sig.score, "reason": sig.reason_text} if sig is not None else None
             ),
         }
+        if isinstance(sink.get("cup_pattern"), dict):
+            diag_entry["cup_pattern"] = dict(sink["cup_pattern"])
+        diag_map[(sym, algo.id)] = diag_entry
         return sig, bool(extra.get("stage2_candidate", False)), float(extra.get("stage2_pivot_gap", 1.0))
 
     total_universe = len(norm_universe)
