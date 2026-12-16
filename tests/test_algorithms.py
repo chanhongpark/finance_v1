@@ -550,3 +550,160 @@ def test_detect_cup_and_handle_structural_guards() -> None:
     assert detect_cup_and_handle(spiky_df) is None
 
 
+
+
+# ---------------------------------------------------------------------------
+# Cup & Handle entry guards (chase cap, trend filters, U-bottom, handle rules, score, intraday volume)
+# ---------------------------------------------------------------------------
+_CUP_PRE = [70.0 + 30.0 * (i / 19.0) for i in range(20)]  # 70 -> 100 prior advance (+43%)
+_CUP_BODY = [
+    98.0, 95.0, 92.0, 89.0, 86.0, 84.0, 82.0, 81.0,
+    80.0, 80.0, 80.5, 80.0, 81.0, 82.0, 83.0, 85.0,
+    87.0, 89.0, 91.0, 93.0, 95.0, 96.5, 97.5, 98.5,
+    99.0, 99.5, 99.8, 100.0,
+]
+_CUP_HANDLE = [98.0, 96.0, 94.0, 95.0, 97.0, 99.0]
+
+
+def _cup_raw_df(closes: list, *, last_vol: float = 2500.0, end_date: date = date(2026, 3, 31)) -> pd.DataFrame:
+    start = end_date - timedelta(days=len(closes) - 1)
+    return pd.DataFrame(
+        [
+            {
+                "date": (start + timedelta(days=i)).strftime("%Y-%m-%d"),
+                "open": c, "high": c, "low": c, "close": c,
+                "volume": last_vol if i == len(closes) - 1 else 1000.0,
+            }
+            for i, c in enumerate(closes)
+        ]
+    )
+
+
+def _cup_detect(closes: list, **kw):
+    from core.indicators import calculate_technical_indicators, detect_cup_and_handle
+
+    return detect_cup_and_handle(calculate_technical_indicators(_cup_raw_df(closes), min_bars=35), **kw)
+
+
+def test_cup_and_handle_detector_rejects_v_bottom_flat_handle_and_follow_through() -> None:
+    clean = _cup_detect(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0])
+    assert clean is not None and clean["status"] == "breakout"
+
+    # Straight-line V bottom (only ~35% of bars in the lower third) -> rejected
+    v_cup = [98, 96, 94, 92, 90, 88, 86, 84, 82, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 99, 99.5, 100]
+    assert _cup_detect(_CUP_PRE + [float(x) for x in v_cup] + _CUP_HANDLE + [102.0]) is None
+
+    # Flat "handle" with no pullback (0.1%) -> rejected
+    assert _cup_detect(_CUP_PRE + _CUP_BODY + [99.9] * 4 + [102.0]) is None
+
+    # Day after a breakout: the breakout bar must not be absorbed into the handle as a new pivot
+    assert _cup_detect(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0, 103.0]) is None
+
+    # Prior advance below min_prior_gain -> rejected
+    weak_pre = [88.0 + 12.0 * (i / 19.0) for i in range(20)]  # +13.6%
+    assert _cup_detect(weak_pre + _CUP_BODY + _CUP_HANDLE + [102.0]) is None
+    assert _cup_detect(weak_pre + _CUP_BODY + _CUP_HANDLE + [102.0], min_prior_gain=0.12) is not None
+
+
+def test_cup_and_handle_bare_breakout_score_stays_below_threshold() -> None:
+    pat = _cup_detect(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0])
+    assert pat is not None
+    # 45 base + 10 tight rims + 15 vol-confirmed breakout = 70 (no dry-up, bottom ratio < 55%)
+    assert pat["score"] == 70
+
+    # Right rim 6% below the left rim, no handle volume dry-up: bare breakout only = 45 + 15 = 60 < 65
+    wide_body = [
+        98.0, 95.0, 92.0, 89.0, 86.0, 84.0, 82.0, 81.0,
+        80.0, 80.0, 80.5, 80.0, 81.0, 82.0, 83.0, 84.0,
+        85.0, 86.0, 87.0, 88.0, 89.0, 90.0, 91.0, 92.0,
+        92.5, 93.0, 93.5, 94.0,
+    ]
+    wide_handle = [93.0, 92.0, 91.0, 91.5, 92.5, 93.5]
+    wide = _cup_detect(_CUP_PRE + wide_body + wide_handle + [95.0])
+    assert wide is not None and wide["status"] == "breakout"
+    assert wide["score"] == 60
+    # Algorithm layer: 1.4x volume (confirmed, but below the 1.5x bonus tier) keeps the total at 60 -> no BUY
+    sink = {"conditions": [], "notes": []}
+    assert default_registry.require("kr_cup_and_handle").evaluate_entry(
+        "005930",
+        _cup_raw_df(_CUP_PRE + wide_body + wide_handle + [95.0], last_vol=1400.0),
+        extra={"diagnostics": sink},
+    ) is None
+    score_cond = next(c for c in sink["conditions"] if c.name == "종합점수")
+    assert score_cond.value == 60.0 and not score_cond.passed
+
+
+def test_cup_and_handle_entry_blocks_chase_and_downtrend() -> None:
+    algo = default_registry.require("kr_cup_and_handle")
+
+    ok = algo.evaluate_entry("005930", _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]))
+    assert ok is not None and ok.metadata["target_price"] > ok.price
+
+    # +25% gap above the pivot: chase cap and target-below-price guards fail
+    sink = {"conditions": [], "notes": []}
+    gap_df = _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [125.0])
+    assert algo.evaluate_entry("005930", gap_df, extra={"diagnostics": sink}) is None
+    failed = {c.name for c in sink["conditions"] if not c.passed}
+    assert {"돌파 추격 상한(%)", "목표가 여유"} <= failed
+
+    # Cup formed as a bounce inside a -50% long-term downtrend -> 52-week-high / MA60 filters fail
+    down = [200.0 - 130.0 * (i / 59.0) for i in range(60)]
+    sink = {"conditions": [], "notes": []}
+    down_df = _cup_raw_df(down + _CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0])
+    assert algo.evaluate_entry("005930", down_df, extra={"diagnostics": sink}) is None
+    assert any(c.name == "52주 고점 대비 하락률(%)" and not c.passed for c in sink["conditions"])
+
+
+def test_cup_and_handle_intraday_volume_projection() -> None:
+    from datetime import datetime
+
+    from core.indicators import expected_intraday_volume_fraction
+    from core.market_calendar import KST, US_EASTERN, regular_session_elapsed_minutes
+
+    # Session clock helpers
+    assert regular_session_elapsed_minutes("KR", dt=datetime(2026, 12, 15, 10, 0, tzinfo=KST)) == (60.0, 390.0)
+    assert regular_session_elapsed_minutes("US", dt=datetime(2026, 12, 15, 10, 0, tzinfo=US_EASTERN)) == (30.0, 390.0)
+    assert regular_session_elapsed_minutes("KR", dt=datetime(2026, 12, 15, 16, 0, tzinfo=KST)) is None
+    assert regular_session_elapsed_minutes("KR", dt=datetime(2026, 12, 19, 10, 0, tzinfo=KST)) is None  # Saturday
+    # U-shaped profile: front-loaded (more than the linear share early on), monotonic, full at close
+    assert expected_intraday_volume_fraction(0.10) > 0.10
+    assert expected_intraday_volume_fraction(0.5) < expected_intraday_volume_fraction(0.75)
+    assert expected_intraday_volume_fraction(1.0) == 1.0
+
+    algo = default_registry.require("kr_cup_and_handle")
+    today = date(2026, 12, 15)
+    closes = _CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]
+    # 500 shares traded by 10:00 KST (half of the 20-day average full-day volume)
+    live_df = _cup_raw_df(closes, last_vol=500.0, end_date=today)
+
+    # 10:00 KST: 500 / ~26.5% expected share ≈ 1.9x projected -> breakout volume confirmed
+    sink = {"conditions": [], "notes": []}
+    sig = algo.evaluate_entry(
+        "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST)}
+    )
+    assert sig is not None
+    assert any("장중 거래량 보정" in n for n in sink["notes"])
+    vol_cond = next(c for c in sink["conditions"] if c.name == "거래량 배수")
+    assert vol_cond.passed and 1.8 <= vol_cond.value <= 2.0
+
+    # Same 500 shares as a completed daily candle (after close) -> 0.5x, not confirmed
+    sink = {"conditions": [], "notes": []}
+    assert algo.evaluate_entry(
+        "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 17, 0, tzinfo=KST)}
+    ) is None
+    assert not any("장중 거래량 보정" in n for n in sink["notes"])
+
+    # 09:10 KST: inside the opening grace window -> volume verdict withheld
+    sink = {"conditions": [], "notes": []}
+    assert algo.evaluate_entry(
+        "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 9, 10, tzinfo=KST)}
+    ) is None
+    assert any(c.name == "거래량 배수" and not c.passed and "판정 보류" in c.desc for c in sink["conditions"])
+
+    # Last bar is yesterday's completed candle during today's session -> no projection applied
+    sink = {"conditions": [], "notes": []}
+    algo.evaluate_entry(
+        "005930", _cup_raw_df(closes, last_vol=500.0, end_date=date(2026, 12, 14)),
+        extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST)},
+    )
+    assert not any("장중 거래량 보정" in n for n in sink["notes"])

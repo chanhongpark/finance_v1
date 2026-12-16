@@ -4,6 +4,7 @@ Migrated from dalpan_kis/core/strategy/cup_and_handle.py into unified Algorithm 
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -18,37 +19,79 @@ from core.algorithms.base import (
     SignalAction,
 )
 from core.algorithms.registry import register_algorithm
-from core.indicators import calculate_technical_indicators, detect_cup_and_handle
+from core.indicators import (
+    calculate_technical_indicators,
+    detect_cup_and_handle,
+    expected_intraday_volume_fraction,
+)
 from core.ledger.models import Lot
+from core.market_calendar import market_now, regular_session_elapsed_minutes
+
+_HIGH_52W_BARS = 250
 
 
-@register_algorithm
-class KRCupAndHandleAlgorithm(Algorithm):
-    id = "kr_cup_and_handle"
-    version = "1.0.0"
-    name = "컵앤핸들 돌파 (Cup & Handle)"
-    description = (
-        "U자형 바닥(컵)과 얕은 조정(핸들) 이후 거래량 증가와 함께 피봇 저항선을 돌파할 때 매수하고, "
-        "목표 익절·손절·핸들 저점 이탈 시 청산합니다."
-    )
-    market = Market.KR
-    _budget_param_key: str = "budget_per_stock_krw"
-    _price_decimals: int = 0
-    _currency_symbol: str = "원"
-    params_schema = [
+def _shared_param_specs() -> List[ParamSpec]:
+    """Market-independent Cup & Handle parameters (budget spec is appended per market)."""
+    return [
         ParamSpec("min_cup_bars", "컵 최소 봉수", "int", 20, "컵 패턴 최소 거래일수", 10, 60, 1),
         ParamSpec("max_cup_bars", "컵 최대 봉수", "int", 80, "컵 패턴 최대 거래일수", 30, 150, 5),
         ParamSpec("min_handle_bars", "핸들 최소 봉수", "int", 3, "핸들 최소 거래일수", 2, 10, 1),
         ParamSpec("max_handle_bars", "핸들 최대 봉수", "int", 20, "핸들 최대 거래일수", 5, 30, 1),
         ParamSpec("min_cup_depth", "컵 최소 깊이", "float", 0.08, "좌측 고점 대비 최소 하락률", 0.03, 0.20, 0.01),
         ParamSpec("max_cup_depth", "컵 최대 깊이", "float", 0.38, "좌측 고점 대비 최대 하락률", 0.15, 0.60, 0.01),
+        ParamSpec("min_handle_depth", "핸들 최소 조정폭", "float", 0.02, "우측 고점 대비 핸들 최소 하락률 (평평한 횡보 제외)", 0.0, 0.10, 0.005),
+        ParamSpec("min_bottom_ratio", "U자 바닥 비율", "float", 0.40, "컵 하단 1/3 구간에 머문 봉 비율 하한 (직선 V자 ≈ 0.33)", 0.20, 0.70, 0.05),
+        ParamSpec("min_prior_gain", "선행 상승률", "float", 0.20, "좌측 고점 이전 25봉 내 최소 상승률", 0.05, 0.60, 0.01),
         ParamSpec("vol_breakout_mult", "돌파 거래량 배수", "float", 1.3, "20일 평균 거래량 대비 돌파 최소 배수", 1.0, 4.0, 0.1),
+        ParamSpec("intraday_grace_minutes", "장 초반 거래량 판정 유예(분)", "int", 30, "정규장 시작 후 이 시간 전에는 장중 예상 거래량이 불안정하므로 돌파 판정 보류", 0, 120, 5),
+        ParamSpec("max_chase_pct", "돌파 추격 상한", "float", 0.05, "피봇 대비 현재가 최대 상승률 (초과 시 추격 매수 제외)", 0.01, 0.15, 0.005),
+        ParamSpec("require_trend_filter", "추세 필터 (종가 > MA60)", "bool", True, "현재가가 60일 이동평균 위일 때만 매수"),
+        ParamSpec("max_drawdown_from_52w_high", "52주 고점 대비 최대 하락률", "float", 0.25, "현재가가 52주 고점 대비 이 비율 이상 낮으면 하락 추세 반등으로 보고 제외", 0.05, 0.60, 0.01),
         ParamSpec("allow_near_pivot", "피봇 근접 선제 진입", "bool", False, "피봇선 -2% 이내 근접 시 조기 진입 허용"),
         ParamSpec("target_profit_rate", "기본 목표 익절률", "float", 0.10, "기본 목표 익절 수익률", 0.03, 0.50, 0.01),
         ParamSpec("stop_loss_rate", "손절 기준 수익률", "float", -0.05, "손절 기준 수익률", -0.20, -0.01, 0.005),
         ParamSpec("buy_score_threshold", "최소 매수 점수", "int", 65, "매수 추천 최소 종합 점수", 0, 100, 5),
+    ]
+
+
+@register_algorithm
+class KRCupAndHandleAlgorithm(Algorithm):
+    id = "kr_cup_and_handle"
+    version = "1.1.0"
+    name = "컵앤핸들 돌파 (Cup & Handle)"
+    description = (
+        "U자형 바닥(컵)과 얕은 조정(핸들) 이후 거래량 증가와 함께 피봇 저항선을 돌파할 때 매수하고, "
+        "목표 익절·손절·핸들 저점 이탈 시 청산합니다. 장중에는 경과 시간 기준 예상 일 거래량으로 돌파를 확인합니다."
+    )
+    market = Market.KR
+    _budget_param_key: str = "budget_per_stock_krw"
+    _price_decimals: int = 0
+    _currency_symbol: str = "원"
+    params_schema = _shared_param_specs() + [
         ParamSpec("budget_per_stock_krw", "종목당 기본 예산(원)", "float", 500_000.0, "1회 진입 시 배정 예산", 100_000.0, 20_000_000.0, 100_000.0),
     ]
+
+    def _intraday_volume_state(self, df: pd.DataFrame, now: Optional[datetime]) -> Optional[Dict[str, float]]:
+        """
+        If the last bar is today's still-forming regular-session candle, return
+        `{elapsed_min, total_min, fraction}` (fraction = expected share of full-day volume traded so far).
+        Returns None for a completed daily candle (history, post-close, or holidays).
+        """
+        if df is None or df.empty or "date" not in df.columns:
+            return None
+        mkt = self.market.value
+        session = regular_session_elapsed_minutes(mkt, dt=now)
+        if session is None:
+            return None
+        today_str = market_now(mkt, now).strftime("%Y-%m-%d")
+        if str(df["date"].iloc[-1])[:10] != today_str:
+            return None
+        elapsed, total = session
+        return {
+            "elapsed_min": elapsed,
+            "total_min": total,
+            "fraction": expected_intraday_volume_fraction(elapsed / max(1.0, total)),
+        }
 
     def _round_price(self, price: float) -> float:
         return round(price, self._price_decimals)
@@ -75,6 +118,21 @@ class KRCupAndHandleAlgorithm(Algorithm):
             self._diag(extra, note=f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < 35봉)")
             return None
 
+        # Time-of-day volume correction: a live (stitched) candle carries only the volume traded so far,
+        # so project it to a full-session estimate before comparing with the 20-day average.
+        intraday = self._intraday_volume_state(df, (extra or {}).get("now"))
+        grace_min = max(0, int(p["intraday_grace_minutes"]))
+        in_grace = intraday is not None and intraday["elapsed_min"] < grace_min
+        vol_fraction = intraday["fraction"] if intraday is not None else 1.0
+        if intraday is not None:
+            self._diag(
+                extra,
+                note=(
+                    f"장중 거래량 보정: 정규장 {intraday['elapsed_min']:.0f}/{intraday['total_min']:.0f}분 경과 · "
+                    f"예상 누적 비율 {vol_fraction * 100:.0f}% → 예상 일 거래량 기준 판정"
+                ),
+            )
+
         pattern = detect_cup_and_handle(
             df=df,
             min_cup_bars=int(p["min_cup_bars"]),
@@ -84,6 +142,10 @@ class KRCupAndHandleAlgorithm(Algorithm):
             min_cup_depth=float(p["min_cup_depth"]),
             max_cup_depth=float(p["max_cup_depth"]),
             vol_breakout_mult=float(p["vol_breakout_mult"]),
+            min_prior_gain=float(p["min_prior_gain"]),
+            min_handle_depth=float(p["min_handle_depth"]),
+            min_bottom_ratio=float(p["min_bottom_ratio"]),
+            curr_vol_fraction=vol_fraction,
         )
         if not pattern or not pattern.get("is_pattern"):
             self._diag(extra, note="컵앤핸들 패턴 미검출 (컵 깊이·대칭·핸들 조건 불충족)")
@@ -104,6 +166,7 @@ class KRCupAndHandleAlgorithm(Algorithm):
 
         curr_price = float(df["close"].iloc[-1])
         pivot_price = float(pattern["pivot_price"])
+        target_price = float(pattern["target_price"])
 
         cond_pivot = Condition(
             name="피봇 돌파",
@@ -113,15 +176,64 @@ class KRCupAndHandleAlgorithm(Algorithm):
             passed=is_breakout or (allow_near and status == "near_pivot"),
             desc="피봇 저항선 돌파 또는 허용된 근접 구간",
         )
+        max_chase = float(p["max_chase_pct"])
+        chase_pct = (curr_price / pivot_price - 1.0) if pivot_price > 0 else 0.0
+        cond_chase = Condition(
+            name="돌파 추격 상한(%)",
+            value=round(chase_pct * 100.0, 2),
+            threshold=round(max_chase * 100.0, 2),
+            op="<=",
+            passed=chase_pct <= max_chase,
+            desc="피봇 대비 과도하게 오른 갭상승·급등 추격 매수 방지",
+        )
+        cond_target = Condition(
+            name="목표가 여유",
+            value=self._round_price(target_price),
+            threshold=self._round_price(curr_price),
+            op=">",
+            passed=target_price > curr_price,
+            desc="패턴 목표가가 현재가보다 높아야 함 (매수 직후 즉시 익절 방지)",
+        )
+        vol_desc = "20일 평균 대비 돌파 거래량 확인"
+        if intraday is not None:
+            vol_desc += f" (장중 예상 일 거래량 기준, 누적 비율 {vol_fraction * 100:.0f}%)"
+        if in_grace:
+            vol_desc = f"정규장 시작 {grace_min}분 전에는 장중 거래량 추정이 불안정하여 판정 보류"
         cond_vol = Condition(
             name="거래량 배수",
             value=round(vol_ratio, 2),
             threshold=round(vol_mult, 2),
             op=">=",
-            passed=(vol_ratio >= 1.0) if not is_breakout else (vol_ratio >= vol_mult),
-            desc="20일 평균 대비 돌파 거래량 확인",
+            passed=(not in_grace) and ((vol_ratio >= 1.0) if not is_breakout else (vol_ratio >= vol_mult)),
+            desc=vol_desc,
         )
-        conditions: List[Condition] = [cond_pivot, cond_vol]
+        conditions: List[Condition] = [cond_pivot, cond_chase, cond_target, cond_vol]
+
+        if bool(p["require_trend_filter"]):
+            ma60_now = float(df["ma60"].iloc[-1])
+            conditions.append(
+                Condition(
+                    "추세 (종가 > MA60)",
+                    self._round_price(curr_price),
+                    self._round_price(ma60_now),
+                    ">",
+                    ma60_now > 0 and curr_price > ma60_now,
+                    "60일 이동평균 위에서 형성된 상승 추세 내 컵만 매수",
+                )
+            )
+        high_52w = float(df["high"].iloc[-_HIGH_52W_BARS:].max())
+        max_dd = float(p["max_drawdown_from_52w_high"])
+        dd_from_high = (1.0 - curr_price / high_52w) if high_52w > 0 else 0.0
+        conditions.append(
+            Condition(
+                "52주 고점 대비 하락률(%)",
+                round(dd_from_high * 100.0, 2),
+                round(max_dd * 100.0, 2),
+                "<=",
+                dd_from_high <= max_dd,
+                "장기 하락 추세 중 반등으로 만들어진 컵 제외",
+            )
+        )
         self._diag(extra, *conditions)
         if not all(c.passed for c in conditions):
             return None
@@ -131,10 +243,8 @@ class KRCupAndHandleAlgorithm(Algorithm):
             score += 10.0
         elif vol_ratio >= 1.5:
             score += 5.0
-        ma20 = float(df["ma20"].iloc[-1])
-        ma60 = float(df["ma60"].iloc[-1])
-        if ma20 > ma60 > 0:
-            score += 5.0
+        # Trend (close > MA60) is a hard filter above, so it earns no score bonus: a bonus that nearly every
+        # trend-passing stock receives would push bare breakouts back over the threshold.
         score = min(100.0, score)
 
         threshold_score = float(p["buy_score_threshold"])
@@ -163,10 +273,11 @@ class KRCupAndHandleAlgorithm(Algorithm):
             score=score,
             reason_text=(
                 f"컵앤핸들 피봇({self._fmt_price(pivot_price)}) {'돌파' if is_breakout else '근접'} "
-                f"(컵 깊이 -{pattern['cup_depth_pct']}%, 거래량 {vol_ratio:.1f}x)"
+                f"(컵 깊이 -{pattern['cup_depth_pct']}%, 거래량 {vol_ratio:.1f}x"
+                f"{' 장중 예상' if intraday is not None else ''})"
             ),
             metadata={
-                "target_price": self._round_price(float(pattern["target_price"])),
+                "target_price": self._round_price(target_price),
                 "stop_loss_price": self._round_price(float(pattern["stop_loss_price"])),
                 "pivot_price": self._round_price(pivot_price),
                 "cup_pattern": {
@@ -257,27 +368,16 @@ class KRCupAndHandleAlgorithm(Algorithm):
 @register_algorithm
 class USCupAndHandleAlgorithm(KRCupAndHandleAlgorithm):
     id = "us_cup_and_handle"
-    version = "1.0.0"
+    version = "1.1.0"
     name = "컵앤핸들 돌파 (Cup & Handle)"
     description = (
         "미국 주식/ETF 대상 U자형 바닥(컵)과 얕은 조정(핸들) 이후 거래량 증가와 함께 피봇 저항선을 돌파할 때 매수하고, "
-        "목표 익절·손절·핸들 저점 이탈 시 청산합니다."
+        "목표 익절·손절·핸들 저점 이탈 시 청산합니다. 장중에는 경과 시간 기준 예상 일 거래량으로 돌파를 확인합니다."
     )
     market = Market.US
     _budget_param_key = "budget_per_stock_usd"
     _price_decimals = 2
     _currency_symbol = "$"
-    params_schema = [
-        ParamSpec("min_cup_bars", "컵 최소 봉수", "int", 20, "컵 패턴 최소 거래일수", 10, 60, 1),
-        ParamSpec("max_cup_bars", "컵 최대 봉수", "int", 80, "컵 패턴 최대 거래일수", 30, 150, 5),
-        ParamSpec("min_handle_bars", "핸들 최소 봉수", "int", 3, "핸들 최소 거래일수", 2, 10, 1),
-        ParamSpec("max_handle_bars", "핸들 최대 봉수", "int", 20, "핸들 최대 거래일수", 5, 30, 1),
-        ParamSpec("min_cup_depth", "컵 최소 깊이", "float", 0.08, "좌측 고점 대비 최소 하락률", 0.03, 0.20, 0.01),
-        ParamSpec("max_cup_depth", "컵 최대 깊이", "float", 0.38, "좌측 고점 대비 최대 하락률", 0.15, 0.60, 0.01),
-        ParamSpec("vol_breakout_mult", "돌파 거래량 배수", "float", 1.3, "20일 평균 거래량 대비 돌파 최소 배수", 1.0, 4.0, 0.1),
-        ParamSpec("allow_near_pivot", "피봇 근접 선제 진입", "bool", False, "피봇선 -2% 이내 근접 시 조기 진입 허용"),
-        ParamSpec("target_profit_rate", "기본 목표 익절률", "float", 0.10, "기본 목표 익절 수익률", 0.03, 0.50, 0.01),
-        ParamSpec("stop_loss_rate", "손절 기준 수익률", "float", -0.05, "손절 기준 수익률", -0.20, -0.01, 0.005),
-        ParamSpec("buy_score_threshold", "최소 매수 점수", "int", 65, "매수 추천 최소 종합 점수", 0, 100, 5),
+    params_schema = _shared_param_specs() + [
         ParamSpec("budget_per_stock_usd", "종목당 기본 예산(USD)", "float", 500.0, "1회 진입 시 배정 예산 ($)", 100.0, 50_000.0, 100.0),
     ]

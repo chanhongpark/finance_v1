@@ -172,6 +172,33 @@ def is_market_regular_session_open(
     return time(9, 0) <= local_dt.time() <= time(15, 30)
 
 
+def regular_session_bounds(market: str) -> tuple[time, time]:
+    """Return (open, close) local times of the market's regular session."""
+    return (time(9, 30), time(16, 0)) if market.upper() == "US" else (time(9, 0), time(15, 30))
+
+
+def regular_session_elapsed_minutes(
+    market: str,
+    dt: Optional[datetime] = None,
+    extra_holidays: Optional[Set[str]] = None,
+) -> Optional[tuple[float, float]]:
+    """
+    Return `(elapsed_minutes, total_minutes)` of the in-progress regular session, or None when the
+    regular session is not open (pre-market, after close, weekend, holiday).
+    """
+    mkt = market.upper()
+    if not is_market_regular_session_open(mkt, dt=dt, extra_holidays=extra_holidays):
+        return None
+    local_dt = market_now(mkt, dt)
+    open_t, close_t = regular_session_bounds(mkt)
+    day = local_dt.date()
+    start = datetime.combine(day, open_t, tzinfo=local_dt.tzinfo)
+    end = datetime.combine(day, close_t, tzinfo=local_dt.tzinfo)
+    total = (end - start).total_seconds() / 60.0
+    elapsed = min(total, max(0.0, (local_dt - start).total_seconds() / 60.0))
+    return elapsed, total
+
+
 def last_closed_session(
     market: str,
     dt: Optional[datetime] = None,
