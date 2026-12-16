@@ -170,7 +170,9 @@ def _load_symbol_ohlcv_on_demand(
 ) -> pd.DataFrame:
     """
     Load OHLCV for a single symbol ONLY when the user opens the detail popup.
-    Reads the local disk cache first (0 network calls); falls back to provider fetch only if empty.
+    Reads the local disk cache first (0 network calls for history); when a regular session is open
+    (or today's closing bar is not yet in cache), fetches a single KIS live quote (TTL-cached)
+    and stitches today's full OHLCV candle onto the chart.
     """
     df: Optional[pd.DataFrame] = None
     cache = getattr(data_provider, "cache", None)
@@ -188,12 +190,38 @@ def _load_symbol_ohlcv_on_demand(
         return pd.DataFrame()
 
     norm = normalize_ohlcv(df)
-    last_close = item.get("last_close")
-    last_date = str(item.get("last_date") or "").strip()[:10]
-    if item.get("live") and last_close is not None and float(last_close) > 0 and last_date:
-        stitch_fn = getattr(data_provider, "stitch_live_quote", None)
-        if callable(stitch_fn):
-            norm = stitch_fn(norm, {"price": float(last_close)}, today_str=last_date)
+    stitched_live = False
+    if (
+        getattr(data_provider, "kis_client", None) is not None
+        and callable(getattr(data_provider, "get_live_quote", None))
+        and callable(getattr(data_provider, "stitch_live_quote_if_applicable", None))
+    ):
+        should_query = True
+        resolve_fn = getattr(data_provider, "_resolve_live_stitch_date", None)
+        if callable(resolve_fn):
+            try:
+                stitch_day, _ = resolve_fn(norm, market=market)
+                should_query = stitch_day is not None
+            except Exception:
+                should_query = False
+        if should_query:
+            try:
+                quote = data_provider.get_live_quote(symbol, market=market)
+                if quote:
+                    stitched = data_provider.stitch_live_quote_if_applicable(norm, quote, market=market)
+                    if stitched is not None and not stitched.empty and stitched is not norm:
+                        norm = stitched
+                        stitched_live = True
+            except Exception:
+                pass
+
+    if not stitched_live:
+        last_close = item.get("last_close")
+        last_date = str(item.get("last_date") or "").strip()[:10]
+        if item.get("live") and last_close is not None and float(last_close) > 0 and last_date:
+            stitch_fn = getattr(data_provider, "stitch_live_quote", None)
+            if callable(stitch_fn):
+                norm = stitch_fn(norm, {"price": float(last_close)}, today_str=last_date)
     return norm
 
 

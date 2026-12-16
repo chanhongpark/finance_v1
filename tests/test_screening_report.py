@@ -414,3 +414,61 @@ def test_screening_detail_chart_overlays_cup_and_handle_key_values(tmp_path: Pat
         if getattr(tr, "name", "") == "컵앤핸들 패턴":
             assert pd.to_datetime(list(tr.x)).min() >= first_short
 
+
+def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_path: Path) -> None:
+    from ui.components.screening_report import _load_symbol_ohlcv_on_demand
+
+    hist = _df([10000.0 + i * 100 for i in range(10)], start=date(2026, 12, 1))
+    cache = SharedMarketCache(shared_dir=tmp_path / "c")
+    cache.save_ohlcv("KR", "005930", hist)
+
+    calls: list[str] = []
+
+    class _OpenSessionProvider:
+        kis_client = object()
+
+        def __init__(self):
+            self.cache = cache
+
+        def _resolve_live_stitch_date(self, df, market="KR"):
+            return "2026-12-16", False
+
+        def get_live_quote(self, symbol, market="KR"):
+            calls.append(symbol)
+            return {"price": 11500.0, "open": 11000.0, "high": 11600.0, "low": 10900.0, "volume": 54321}
+
+        def stitch_live_quote_if_applicable(self, df, quote, market="KR"):
+            return HybridMarketDataProvider.stitch_live_quote(df, quote, today_str="2026-12-16")
+
+    # Even for a non-live Stage 1 item, opening detail during an open session stitches today's full live candle
+    loaded = _load_symbol_ohlcv_on_demand(
+        _OpenSessionProvider(),
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+    )
+    assert calls == ["005930"]
+    assert str(loaded["date"].iloc[-1])[:10] == "2026-12-16"
+    assert float(loaded["open"].iloc[-1]) == 11000.0
+    assert float(loaded["high"].iloc[-1]) == 11600.0
+    assert float(loaded["low"].iloc[-1]) == 10900.0
+    assert float(loaded["close"].iloc[-1]) == 11500.0
+    assert float(loaded["volume"].iloc[-1]) == 54321.0
+
+    # Off-hours (_resolve_live_stitch_date returns None): 0 KIS API calls
+    calls.clear()
+
+    class _ClosedSessionProvider(_OpenSessionProvider):
+        def _resolve_live_stitch_date(self, df, market="KR"):
+            return None, False
+
+    loaded_closed = _load_symbol_ohlcv_on_demand(
+        _ClosedSessionProvider(),
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+    )
+    assert calls == []
+    assert str(loaded_closed["date"].iloc[-1])[:10] == "2026-12-10"
+
+
