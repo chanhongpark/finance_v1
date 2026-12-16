@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -22,6 +22,7 @@ import pandas as pd
 from core.data.cache_store import SharedMarketCache, has_overlap_price_divergence
 from core.indicators import normalize_ohlcv
 from core.market_calendar import (
+    US_EASTERN,
     is_market_regular_session_open,
     last_closed_session,
     market_now,
@@ -31,6 +32,47 @@ from core.market_calendar import (
 logger = logging.getLogger(__name__)
 
 
+def _backfill_yahoo_tail_close(symbol: str, df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Work around a Yahoo Finance `/v8/finance/chart` quirk where the latest closed US daily bar
+    has `open/high/low/volume` populated while `indicators.quote[0].close[-1]` is `null` (`NaN`),
+    even though `meta.regularMarketPrice` already holds the official closing price for that date.
+    """
+    if df is None or df.empty or "Close" not in df.columns or not pd.isna(df["Close"].iloc[-1]):
+        return df
+    last_idx = df.index[-1]
+    last_ts = pd.to_datetime(last_idx if isinstance(df.index, pd.DatetimeIndex) else df.iloc[-1].get("Date"), errors="coerce")
+    if pd.isna(last_ts):
+        return df
+    try:
+        import requests
+
+        yahoo_sym = str(symbol or "").strip().upper().replace(".", "-")
+        resp = requests.get(
+            f"https://query2.finance.yahoo.com/v8/finance/chart/{yahoo_sym}?range=5d&interval=1d",
+            headers={"user-agent": "Mozilla/5.0"},
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+        results = (resp.json().get("chart") or {}).get("result") or []
+        if not results:
+            return df
+        meta = results[0].get("meta") or {}
+        price = float(meta.get("regularMarketPrice") or 0.0)
+        mkt_ts = meta.get("regularMarketTime")
+        if price <= 0 or mkt_ts is None:
+            return df
+        meta_date_et = datetime.fromtimestamp(int(mkt_ts), tz=timezone.utc).astimezone(US_EASTERN).date()
+        if meta_date_et != last_ts.date():
+            return df
+        out = df.copy()
+        out.loc[last_idx, "Close"] = price
+        return out
+    except Exception as exc:
+        logger.debug("Yahoo meta close backfill failed for %s: %s", symbol, exc)
+        return df
+
+
 def _default_fdr_reader(symbol: str, start: str, end: str) -> pd.DataFrame:
     import FinanceDataReader as fdr
 
@@ -38,12 +80,16 @@ def _default_fdr_reader(symbol: str, start: str, end: str) -> pd.DataFrame:
     # FinanceDataReader routes non-KRX (US) symbols to Yahoo Finance, whose `end` date is exclusive.
     # Request end + 1 day so the inclusive `end` closing bar is returned (caller still caps <= end).
     sym = str(symbol or "").strip()
-    if end and not (sym.isdigit() and len(sym) == 6):
+    is_us_like = not (sym.isdigit() and len(sym) == 6)
+    if end and is_us_like:
         try:
             req_end = (date.fromisoformat(str(end)[:10]) + timedelta(days=1)).strftime("%Y-%m-%d")
         except ValueError:
             req_end = end
-    return fdr.DataReader(symbol, start, req_end)
+    df = fdr.DataReader(symbol, start, req_end)
+    if is_us_like:
+        df = _backfill_yahoo_tail_close(sym, df)
+    return df
 
 
 _FDR_KRX_CACHE_URL = (
@@ -359,7 +405,7 @@ class HybridMarketDataProvider:
                 if (
                     as_of is None
                     and meta.get("checked_target_date") == target_end_str
-                    and (mkt != "US" or meta.get("us_end_fix"))
+                    and (mkt != "US" or meta.get("us_end_fix") == 2)
                     and (now_epoch - float(meta.get("checked_at", 0.0) or 0.0)) < effective_recheck_seconds
                 ):
                     need_tail = False
@@ -456,7 +502,7 @@ class HybridMarketDataProvider:
                         meta["checked_at"] = now_epoch
                         meta["checked_target_date"] = target_end_str
                         if mkt == "US":
-                            meta["us_end_fix"] = True
+                            meta["us_end_fix"] = 2
                         self.cache.save_ohlcv_meta(mkt, fetch_sym, meta)
                 except Exception as exc:
                     logger.warning("OHLCV cache write failed for %s (%s): %s", fetch_sym, mkt, exc)

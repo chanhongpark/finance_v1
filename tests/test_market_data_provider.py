@@ -442,4 +442,36 @@ def test_us_fdr_requests_exclusive_end_plus_one_and_refreshes_legacy_cache(tmp_p
     assert len(fdr_calls) == 1
     assert fdr_calls[0][2] == "2026-12-16"  # target_end (12-15) + 1 day
     assert df["date"].iloc[-1] == "2026-12-15"
-    assert cache.load_ohlcv_meta("US", "AAPL").get("us_end_fix") is True
+    assert cache.load_ohlcv_meta("US", "AAPL").get("us_end_fix") == 2
+
+    # 3. Verify Yahoo NaN tail Close is backfilled from meta.regularMarketPrice when date matches
+    from core.data.market_data_provider import _backfill_yahoo_tail_close
+    from core.market_calendar import US_EASTERN
+
+    nan_df = _make_bars(date(2026, 12, 11), date(2026, 12, 15), close_price=210.0)
+    nan_df.index = pd.to_datetime(nan_df["Date"])
+    nan_df.loc[nan_df.index[-1], "Close"] = float("nan")
+
+    class FakeYahooResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {
+                                "regularMarketPrice": 327.68,
+                                "regularMarketTime": int(datetime(2026, 12, 15, 16, 0, 1, tzinfo=US_EASTERN).timestamp()),
+                            }
+                        }
+                    ]
+                }
+            }
+
+    import requests
+
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: FakeYahooResp())
+    filled = _backfill_yahoo_tail_close("AAPL", nan_df)
+    assert float(filled["Close"].iloc[-1]) == 327.68
