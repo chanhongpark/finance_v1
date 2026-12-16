@@ -535,4 +535,28 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     assert elapsed < 1.5
     assert str(loaded_to["date"].iloc[-1])[:10] == "2026-12-10"
 
+    # 7. Halted/untraded stock during regular session (volume == 0) -> no synthetic bar stitched
+    provider_halted = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS({"price": 10900.0, "volume": 0}))
+    loaded_halted, stitched_halted = _load_symbol_ohlcv_on_demand(
+        provider_halted,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": False, "last_date": "2026-12-10", "last_close": 10900.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+    )
+    assert stitched_halted is False
+    assert str(loaded_halted["date"].iloc[-1])[:10] == "2026-12-10"
+
+    # 8. Stale item.last_date older than cache's last bar -> fallback must NOT append out-of-order row
+    loaded_older, stitched_older = _load_symbol_ohlcv_on_demand(
+        provider_none,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-08", "last_close": 10700.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+    )
+    assert stitched_older is False
+    assert str(loaded_older["date"].iloc[-1])[:10] == "2026-12-10"
+    assert len(loaded_older) == len(hist)
+
 

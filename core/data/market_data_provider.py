@@ -655,19 +655,23 @@ class HybridMarketDataProvider:
     ) -> Tuple[pd.DataFrame, bool]:
         """
         Public single-decision helper for interactive UI popups:
-        resolves the session stitch date once, fetches a live quote with a bounded single-flight wait
-        only when applicable, and stitches today's full OHLCV candle using that same resolved date.
+        resolves the session stitch date once, fetches a live quote only when applicable,
+        and stitches today's full OHLCV candle using that same resolved date.
+        Requires positive volume (`volume > 0`) so halted/untraded stocks do not get a flat synthetic bar.
+
+        Note: `max_wait_seconds` caps single-flight waiting for another thread's in-flight request;
+        an actual HTTP call initiated by this thread still uses `kis_client.quote_timeout`.
         Returns `(result_df, stitched_bool)`.
         """
         if self.kis_client is None or df is None or df.empty:
             return df, False
-        stitch_day, require_vol = self._resolve_live_stitch_date(df, market=market, now=now)
+        stitch_day, _ = self._resolve_live_stitch_date(df, market=market, now=now)
         if stitch_day is None:
             return df, False
         quote = self.get_live_quote(symbol, market=market, max_wait_seconds=max_wait_seconds)
         if not quote or float(quote.get("price", 0.0) or 0.0) <= 0:
             return df, False
-        if require_vol and float(quote.get("volume", 0.0) or 0.0) <= 0:
+        if float(quote.get("volume", 0.0) or 0.0) <= 0:
             return df, False
         return self.stitch_live_quote(df, quote, today_str=stitch_day), True
 
