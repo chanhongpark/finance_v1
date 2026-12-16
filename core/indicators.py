@@ -364,7 +364,6 @@ def detect_cup_and_handle(
         for p1_idx in p1_peaks:
             if p1_idx < p1_lo or p1_idx > p1_hi:
                 continue
-            has_p1_in_range = True
 
             p1_price = float(high[p1_idx])
             if p1_price <= 0:
@@ -376,6 +375,12 @@ def detect_cup_and_handle(
             overhead_start = max(0, p1_idx - max(1, int(overhead_lookback)))
             if p1_idx <= overhead_start:
                 continue
+            cup_inner_lows = low[p1_idx + 1:actual_p2_idx]
+            cup_inner_highs = high[p1_idx + 1:actual_p2_idx]
+            if len(cup_inner_lows) < 8:
+                continue
+            has_p1_in_range = True
+
             pre_high = float(np.max(high[overhead_start:p1_idx]))
             if pre_high > p1_price * 1.02:
                 _record_reject(5, f"좌측 고점(p1) 직전 {overhead_lookback}봉 내 상위 저항 존재")
@@ -390,11 +395,6 @@ def detect_cup_and_handle(
             pre_gain = (p1_price - pre_low) / max(1e-5, pre_low)
             if pre_gain < float(min_prior_gain):
                 _record_reject(7, f"선행 상승률 부족 ({pre_gain * 100:.1f}% < 기준 {min_prior_gain * 100:.0f}%)")
-                continue
-
-            cup_inner_lows = low[p1_idx + 1:actual_p2_idx]
-            cup_inner_highs = high[p1_idx + 1:actual_p2_idx]
-            if len(cup_inner_lows) < 8:
                 continue
 
             # No interior bar may exceed the cup rims (blocks mid-decline cherry-picking).
@@ -431,7 +431,7 @@ def detect_cup_and_handle(
 
             cup_midpoint = cup_low + (p1_price - cup_low) * (1.0 - max_handle_depth_ratio)
             if handle_low < cup_midpoint:
-                _record_reject(13, "핸들 저점이 컵 중간선(상단 50%) 하회")
+                _record_reject(13, f"핸들 저점이 컵 상단 {max_handle_depth_ratio * 100:.0f}% 구간 하회")
                 continue
 
             # U-shaped bottom (mandatory): enough bars must base in the lower third of the cup.

@@ -229,8 +229,8 @@ class KRCupAndHandleAlgorithm(Algorithm):
         )
         conditions: List[Condition] = [cond_pivot, cond_chase, cond_target, cond_vol]
 
+        ma60_now = float(df["ma60"].iloc[-1])
         if bool(p["require_trend_filter"]):
-            ma60_now = float(df["ma60"].iloc[-1])
             conditions.append(
                 Condition(
                     "추세 (종가 > MA60)",
@@ -259,17 +259,25 @@ class KRCupAndHandleAlgorithm(Algorithm):
             failed_names = [c.name for c in conditions if not c.passed]
             self._diag(extra, note=f"미추천 사유: {', '.join(failed_names)} 미충족")
             # Stage 1 evaluates yesterday's completed candle, so a stock near the pivot that only lacks
-            # today's breakout/volume may trigger intraday. Promote it to Stage 2 (KIS live quote) only when:
+            # today's breakout/volume (or trend/52w-drawdown that clear at `pivot_price`) may trigger intraday.
+            # Promote it to Stage 2 (KIS live quote) only when:
             # - the last bar is strictly the previous completed trading session (not stale/delayed data),
-            # - every failed condition is intraday-resolvable (pivot breakout / volume),
+            # - every failed condition is resolvable if price reaches `pivot_price` intraday,
             # - price is within `_STAGE2_MAX_PIVOT_GAP_PCT` below the pivot, and
             # - the regular session is past the opening grace window.
+            resolvable = set(_INTRADAY_RESOLVABLE_CONDS)
+            if pivot_price > 0:
+                if ma60_now > 0 and pivot_price > ma60_now:
+                    resolvable.add("추세 (종가 > MA60)")
+                dd_at_pivot = (1.0 - pivot_price / high_52w) if high_52w > 0 else 0.0
+                if dd_at_pivot <= max_dd:
+                    resolvable.add("52주 고점 대비 하락률(%)")
             if (
                 extra is not None
                 and extra.get("allow_stage2_candidate")
                 and intraday is None
                 and not is_breakout
-                and set(failed_names) <= _INTRADAY_RESOLVABLE_CONDS
+                and set(failed_names) <= resolvable
                 and pivot_price > 0
                 and "date" in df.columns
             ):

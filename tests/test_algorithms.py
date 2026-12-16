@@ -854,3 +854,55 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     assert res_nostitch["diagnostics"][0]["live"] is False
     assert res_nostitch["diagnostics"][0]["algos"][0]["phase"] == "daily"
 
+    # Stitch exception must not crash screening
+    class _FailingStitchProvider(_StubProvider):
+        def stitch_live_quote_if_applicable(self, df, quote, market="KR"):
+            raise ValueError("malformed quote")
+
+    res_stitch_err = run_kr_screening(
+        ctx=ctx,
+        sheet_manager=sheet,
+        data_provider=_FailingStitchProvider(),
+        universe_symbols=["005930"],
+        include_live_quotes_for_candidates=True,
+        selected_algo_ids=["kr_cup_and_handle"],
+    )
+    assert res_stitch_err["buy"] == []
+    assert res_stitch_err["diagnostics"][0]["live"] is False
+
+    # 52w drawdown failing at yesterday's close (26.8% > 25%) but passing at pivot (24.5% <= 25%) -> promoted!
+    dd_pre = [132.5] + [70.0] * 55 + _CUP_PRE
+    dd_handle = [98.0, 96.0, 94.0, 95.0, 96.0, 97.0]  # -3% below pivot 100
+    dd_df = _cup_raw_df(dd_pre + _CUP_BODY + dd_handle, last_vol=1000.0, end_date=date(2026, 12, 14))
+    extra_dd = {"allow_stage2_candidate": True, "now": session_dt, "diagnostics": {"conditions": [], "notes": []}}
+    assert algo.evaluate_entry("005930", dd_df, extra=extra_dd) is None
+    assert extra_dd.get("stage2_candidate") is True
+
+    # High-only update on existing bar counts as live_stitched
+    from core.execution.runner import _was_live_stitched
+
+    hi_df = yesterday_df.copy()
+    hi_df.loc[hi_df.index[-1], "high"] = float(hi_df["high"].iloc[-1]) + 3.0
+    assert _was_live_stitched(yesterday_df, hi_df) is True
+
+    # Cap overflow annotates dropped pre-candidate diagnostics
+    monkeypatch.setattr("core.execution.runner._MAX_STAGE2_PRE_CANDIDATES", 1)
+    farther_df = _cup_raw_df(_CUP_PRE + _CUP_BODY + [98.0, 96.0, 94.0, 95.0, 96.0, 96.5], last_vol=1000.0, end_date=date(2026, 12, 14))
+
+    class _TwoPreProvider(_StubProvider):
+        def get_batch_daily_ohlcv(self, symbols, market="KR", progress_callback=None):
+            return {"005930": yesterday_df.copy(), "000660": farther_df.copy()}
+
+    live_calls.clear()
+    res_cap = run_kr_screening(
+        ctx=ctx,
+        sheet_manager=sheet,
+        data_provider=_TwoPreProvider(),
+        universe_symbols=["005930", "000660"],
+        include_live_quotes_for_candidates=True,
+        selected_algo_ids=["kr_cup_and_handle"],
+    )
+    assert live_calls == ["005930"]  # closer to pivot (-1%) beats farther (-3.5%)
+    dropped_diag = next(d for d in res_cap["diagnostics"] if d["symbol"] == "000660")
+    assert any("승격 상한(1종목) 초과" in n for n in dropped_diag["algos"][0]["notes"])
+

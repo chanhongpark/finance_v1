@@ -38,7 +38,7 @@ def _was_live_stitched(base_df: Any, stitched_df: Any) -> bool:
     if "date" in stitched_df.columns and "date" in base_df.columns:
         if str(stitched_df["date"].iloc[-1])[:10] != str(base_df["date"].iloc[-1])[:10]:
             return True
-    for col in ("close", "volume"):
+    for col in ("open", "high", "low", "close", "volume"):
         if col in stitched_df.columns and col in base_df.columns:
             if float(stitched_df[col].iloc[-1]) != float(base_df[col].iloc[-1]):
                 return True
@@ -219,6 +219,7 @@ def _run_market_screening(
                 sig, promote_stage2, pivot_gap = _evaluate(sym, df, algo, "daily")
                 if sig is not None:
                     stage1_buy_signals.append(sig)
+                    stage2_pre_candidates.pop(sym, None)
                     if sym not in stage1_candidate_symbols:
                         stage1_candidate_symbols.append(sym)
                 elif promote_stage2 and sym not in stage1_candidate_symbols:
@@ -231,11 +232,20 @@ def _run_market_screening(
         )
 
     if stage2_pre_candidates:
-        ranked_pre = sorted(
+        ordered_pre = sorted(
             (s for s in stage2_pre_candidates if s not in stage1_candidate_symbols),
             key=lambda s: stage2_pre_candidates[s],
-        )[:_MAX_STAGE2_PRE_CANDIDATES]
-        stage1_candidate_symbols.extend(ranked_pre)
+        )
+        promoted_pre = ordered_pre[:_MAX_STAGE2_PRE_CANDIDATES]
+        dropped_pre = ordered_pre[_MAX_STAGE2_PRE_CANDIDATES:]
+        stage1_candidate_symbols.extend(promoted_pre)
+        for dropped_sym in dropped_pre:
+            for algo in algos:
+                d = diag_map.get((dropped_sym, algo.id))
+                if d is not None and any("Stage 2 실시간 시세 점검 대상 승격" in n for n in d.get("notes", [])):
+                    d["notes"].append(
+                        f"Stage 2 승격 상한({_MAX_STAGE2_PRE_CANDIDATES}종목) 초과로 실시간 시세 점검 제외"
+                    )
 
     # Stage 2: Refresh live quotes via KIS ONLY for final candidates & open lots
     buy_signals: List[Signal] = []
@@ -269,7 +279,11 @@ def _run_market_screening(
                     if quote:
                         base_df = ohlcv_map.get(sym)
                         if base_df is not None:
-                            stitched_df = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                            try:
+                                stitched_df = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                            except Exception as exc:
+                                logger.warning("Live quote stitching failed for %s: %s", sym, exc)
+                                stitched_df = base_df
                             ohlcv_map[sym] = stitched_df
                             if _was_live_stitched(base_df, stitched_df):
                                 live_stitched.add(sym)
@@ -287,7 +301,11 @@ def _run_market_screening(
                         logger.warning("Live quote failed for %s: %s", sym, exc)
                         quote = None
                     if quote:
-                        stitched_df = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                        try:
+                            stitched_df = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                        except Exception as exc:
+                            logger.warning("Live quote stitching failed for %s: %s", sym, exc)
+                            stitched_df = base_df
                         ohlcv_map[sym] = stitched_df
                         if _was_live_stitched(base_df, stitched_df):
                             live_stitched.add(sym)
