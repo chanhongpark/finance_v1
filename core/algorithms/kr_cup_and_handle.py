@@ -25,9 +25,12 @@ from core.indicators import (
     expected_intraday_volume_fraction,
 )
 from core.ledger.models import Lot
-from core.market_calendar import market_now, regular_session_elapsed_minutes
+from core.market_calendar import last_closed_session, market_now, regular_session_elapsed_minutes
 
 _HIGH_52W_BARS = 250
+_PRIOR_GAIN_LOOKBACK_BARS = 60
+_STAGE2_MAX_PIVOT_GAP_PCT = 0.05
+_INTRADAY_RESOLVABLE_CONDS = frozenset({"피봇 돌파", "거래량 배수"})
 
 
 def _shared_param_specs() -> List[ParamSpec]:
@@ -143,6 +146,7 @@ class KRCupAndHandleAlgorithm(Algorithm):
                     ),
                 )
 
+        pattern_diag: Dict[str, Any] = {}
         pattern = detect_cup_and_handle(
             df=df,
             min_cup_bars=int(p["min_cup_bars"]),
@@ -152,19 +156,25 @@ class KRCupAndHandleAlgorithm(Algorithm):
             min_cup_depth=float(p["min_cup_depth"]),
             max_cup_depth=float(p["max_cup_depth"]),
             vol_breakout_mult=float(p["vol_breakout_mult"]),
+            prior_gain_lookback=_PRIOR_GAIN_LOOKBACK_BARS,
             min_prior_gain=float(p["min_prior_gain"]),
             min_handle_depth=float(p["min_handle_depth"]),
             min_bottom_ratio=float(p["min_bottom_ratio"]),
             curr_vol_fraction=vol_fraction,
+            diag=pattern_diag,
         )
         if not pattern or not pattern.get("is_pattern"):
-            self._diag(extra, note="컵앤핸들 패턴 미검출 (컵 깊이·대칭·핸들 조건 불충족)")
+            detail = pattern_diag.get("reason") or "컵 깊이·대칭·핸들 조건 불충족"
+            self._diag(extra, note=f"컵앤핸들 패턴 미검출: {detail}")
             return None
+        bottom_pct = pattern.get("bottom_ratio_pct")
+        bottom_part = f" · U자 바닥 {bottom_pct}%" if bottom_pct is not None else ""
         self._diag(
             extra,
             note=(
-                f"패턴 검출: 컵 깊이 {pattern.get('cup_depth_pct')}% · 핸들 깊이 {pattern.get('handle_depth_pct')}% · "
-                f"상태 {pattern.get('status')}"
+                f"패턴 검출: 피봇 {self._fmt_price(float(pattern['pivot_price']))} · "
+                f"컵 깊이 {pattern.get('cup_depth_pct')}% · 핸들 깊이 {pattern.get('handle_depth_pct')}%"
+                f"{bottom_part} · 상태 {pattern.get('status')}"
             ),
         )
 
@@ -246,20 +256,39 @@ class KRCupAndHandleAlgorithm(Algorithm):
         )
         self._diag(extra, *conditions)
         if not all(c.passed for c in conditions):
-            # Stage 1 evaluates yesterday's completed candle, so a stock in `forming_handle` / `near_pivot`
-            # may break out intraday today. Promote it to Stage 2 (KIS live quote + intraday volume projection)
-            # once the regular session is past the opening grace window.
+            failed_names = [c.name for c in conditions if not c.passed]
+            self._diag(extra, note=f"미추천 사유: {', '.join(failed_names)} 미충족")
+            # Stage 1 evaluates yesterday's completed candle, so a stock near the pivot that only lacks
+            # today's breakout/volume may trigger intraday. Promote it to Stage 2 (KIS live quote) only when:
+            # - the last bar is strictly the previous completed trading session (not stale/delayed data),
+            # - every failed condition is intraday-resolvable (pivot breakout / volume),
+            # - price is within `_STAGE2_MAX_PIVOT_GAP_PCT` below the pivot, and
+            # - the regular session is past the opening grace window.
             if (
                 extra is not None
                 and extra.get("allow_stage2_candidate")
                 and intraday is None
                 and not is_breakout
-                and dd_from_high <= max_dd + 0.05
+                and set(failed_names) <= _INTRADAY_RESOLVABLE_CONDS
+                and pivot_price > 0
+                and "date" in df.columns
             ):
-                session = regular_session_elapsed_minutes(self.market.value, dt=extra.get("now"))
-                if session is not None and session[0] >= grace_min:
-                    extra["stage2_candidate"] = True
-                    self._diag(extra, note="장중 돌파 대기 후보 → Stage 2 실시간 시세 점검 대상 승격")
+                pivot_gap = (pivot_price - curr_price) / pivot_price
+                now_dt = extra.get("now")
+                expected_prev = last_closed_session(self.market.value, dt=now_dt).strftime("%Y-%m-%d")
+                last_bar_date = str(df["date"].iloc[-1])[:10]
+                if last_bar_date == expected_prev and 0.0 <= pivot_gap <= _STAGE2_MAX_PIVOT_GAP_PCT:
+                    session = regular_session_elapsed_minutes(self.market.value, dt=now_dt)
+                    if session is not None and session[0] >= grace_min:
+                        extra["stage2_candidate"] = True
+                        extra["stage2_pivot_gap"] = round(pivot_gap, 6)
+                        self._diag(
+                            extra,
+                            note=(
+                                f"장중 돌파 대기 후보 (피봇 대비 -{pivot_gap * 100:.1f}%) "
+                                "→ Stage 2 실시간 시세 점검 대상 승격"
+                            ),
+                        )
             return None
 
         score = float(pattern["score"])
@@ -276,6 +305,10 @@ class KRCupAndHandleAlgorithm(Algorithm):
         conditions.append(cond_score)
         self._diag(extra, cond_score)
         if not cond_score.passed:
+            self._diag(
+                extra,
+                note=f"미추천 사유: 종합점수 미달 ({score:.1f}점 < 기준 {threshold_score:.0f}점 · 림 대칭·거래량 건조 등 품질 가점 부족)",
+            )
             return None
 
         budget = float(p[self._budget_param_key])

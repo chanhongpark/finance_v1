@@ -234,30 +234,47 @@ def detect_cup_and_handle(
     min_handle_depth: float = 0.02,
     min_bottom_ratio: float = 0.40,
     curr_vol_fraction: float = 1.0,
+    diag: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Detect Cup & Handle chart pattern using true swing-high (local peak) rims.
 
     Guards against common false-positive failure modes:
     - Both left rim (p1) and right rim (p2) must be genuine local peaks, never window boundaries.
-    - Left rim (p1) must not sit below higher overhead resistance in the preceding `overhead_lookback` bars,
-      and must top an advance of at least `min_prior_gain` over the preceding `prior_gain_lookback` bars
-      (default 60 bars ≈ 3 months, so steady large-cap uptrends qualify while flat/declining bases do not).
+    - Left rim (p1) must not sit below higher overhead resistance in the preceding `overhead_lookback` bars
+      (+2% tolerance) or the wider `prior_gain_lookback` window (+5% tolerance, blocking dead-cat bounces),
+      and must top an advance of at least `min_prior_gain` over `prior_gain_lookback` bars.
     - No bar inside the cup may exceed `max(p1, p2) * 1.02` (prevents cherry-picking a mid-decline point).
     - U-shaped bottom: at least `min_bottom_ratio` of cup bars must have lows in the lower third of the cup depth
       (a straight-line V puts ~33% there), so sharp V-reversals are rejected.
     - Handle highs must stay within `p2 * (1 + max_handle_overshoot)`, no handle close may reach/exceed `p2`
-      (that would be an earlier breakout, not a handle), and the handle must pull back at least `min_handle_depth`.
+      (a handle must consolidate below the right rim rather than closing at/above it), and the handle must
+      pull back at least `min_handle_depth`.
 
     `curr_vol_fraction` is the expected share of the full-session volume already traded in the last bar
     (1.0 for a completed daily candle). The last bar's volume is divided by it to project full-day volume.
+    When `diag` is provided and no pattern is detected, `diag["reason"]` is populated with the closest
+    rejection reason and observed metrics.
     """
+    furthest_stage = -1
+    furthest_reason = ""
+
+    def _record_reject(stage: int, reason: str) -> None:
+        nonlocal furthest_stage, furthest_reason
+        if diag is not None and stage > furthest_stage:
+            furthest_stage = stage
+            furthest_reason = reason
+
     min_required_len = min_cup_bars + min_handle_bars + 15
     if df is None or len(df) < min_required_len:
+        if diag is not None:
+            diag["reason"] = f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < {min_required_len}봉)"
         return None
 
     for col in ["high", "low", "close", "volume"]:
         if col not in df.columns:
+            if diag is not None:
+                diag["reason"] = f"필수 컬럼 누락 ({col})"
             return None
 
     close = df["close"].values
@@ -285,6 +302,8 @@ def detect_cup_and_handle(
     p2_min_idx = max(min_cup_bars + max(order, 5), curr_idx - max_handle_bars - 1)
     p2_max_idx = curr_idx - min_handle_bars - 1
     if p2_min_idx > p2_max_idx:
+        if diag is not None:
+            diag["reason"] = "컵·핸들 탐색 구간 부족"
         return None
 
     # Pre-compute true local peaks for p1 candidates across the chart.
@@ -293,7 +312,11 @@ def detect_cup_and_handle(
         if _is_local_peak(high, i, left=order, right=order)
     ]
     if not p1_peaks:
+        if diag is not None:
+            diag["reason"] = f"좌측 스윙 고점(p1, ±{order}봉) 미검출"
         return None
+
+    _record_reject(0, f"우측 스윙 고점(p2, 최근 {min_handle_bars}~{max_handle_bars}봉 내) 미검출")
 
     for actual_p2_idx in range(p2_max_idx, p2_min_idx - 1, -1):
         handle_len = curr_idx - actual_p2_idx - 1
@@ -318,42 +341,55 @@ def detect_cup_and_handle(
         handle_low = float(np.min(handle_lows))
         handle_high = float(np.max(handle_highs))
         if handle_high > p2_price * (1.0 + max_handle_overshoot):
+            overshoot_pct = (handle_high / p2_price - 1.0) * 100.0
+            _record_reject(1, f"핸들 고점이 우측 고점(p2) 대비 +{overshoot_pct:.1f}% 초과 (상한 +{max_handle_overshoot * 100:.0f}%)")
             continue
 
-        # A handle close at/above p2 means price already broke out earlier; the bar we are on is a follow-through,
-        # not the first breakout (matches `is_breakout = curr_price >= pivot_price`).
+        # A handle must consolidate strictly below the right rim (p2) on a closing basis;
+        # a close at/above p2 indicates an earlier breakout rather than a fresh handle.
         if float(np.max(close[actual_p2_idx + 1:curr_idx])) >= p2_price:
+            _record_reject(2, "핸들 구간 내 이미 우측 고점(p2) 종가 돌파 이력 (재신호 방지)")
             continue
 
         handle_depth = (p2_price - handle_low) / p2_price
         # A handle is a pullback that shakes out weak holders; a flat line at the rim is not a handle.
         if handle_depth < max(0.0, float(min_handle_depth)):
+            _record_reject(3, f"핸들 조정폭 부족 ({handle_depth * 100:.1f}% < 최소 {min_handle_depth * 100:.1f}%)")
             continue
 
         p1_lo = max(5, actual_p2_idx - max_cup_bars)
         p1_hi = actual_p2_idx - min_cup_bars
+        has_p1_in_range = False
 
         for p1_idx in p1_peaks:
             if p1_idx < p1_lo or p1_idx > p1_hi:
                 continue
+            has_p1_in_range = True
 
             p1_price = float(high[p1_idx])
             if p1_price <= 0:
                 continue
 
             # Overhead resistance check before p1:
-            # p1 must be the top of the recent advance (no materially higher peak in `overhead_lookback` bars).
+            # 1) Immediate `overhead_lookback` (25 bars): no peak > p1 * 1.02
+            # 2) Wider `prior_gain_lookback` (60 bars): no peak > p1 * 1.05 (blocks dead-cat bounces)
             overhead_start = max(0, p1_idx - max(1, int(overhead_lookback)))
             if p1_idx <= overhead_start:
                 continue
             pre_high = float(np.max(high[overhead_start:p1_idx]))
             if pre_high > p1_price * 1.02:
+                _record_reject(5, f"좌측 고점(p1) 직전 {overhead_lookback}봉 내 상위 저항 존재")
+                continue
+            gain_start = max(0, p1_idx - max(1, int(prior_gain_lookback)))
+            wide_pre_high = float(np.max(high[gain_start:p1_idx]))
+            if wide_pre_high > p1_price * 1.05:
+                _record_reject(6, f"좌측 고점(p1) 이전 {prior_gain_lookback}봉 내 상위 저항 존재 (하락 반등 제외)")
                 continue
             # Prior uptrend check over a wider lookback (default 60 bars ≈ 3 months) so steady large-cap advances qualify.
-            gain_start = max(0, p1_idx - max(1, int(prior_gain_lookback)))
             pre_low = float(np.min(low[gain_start:p1_idx]))
             pre_gain = (p1_price - pre_low) / max(1e-5, pre_low)
             if pre_gain < float(min_prior_gain):
+                _record_reject(7, f"선행 상승률 부족 ({pre_gain * 100:.1f}% < 기준 {min_prior_gain * 100:.0f}%)")
                 continue
 
             cup_inner_lows = low[p1_idx + 1:actual_p2_idx]
@@ -363,6 +399,7 @@ def detect_cup_and_handle(
 
             # No interior bar may exceed the cup rims (blocks mid-decline cherry-picking).
             if float(np.max(cup_inner_highs)) > max(p1_price, p2_price) * 1.02:
+                _record_reject(8, "컵 내부에 좌우 림보다 높은 고점 돌출")
                 continue
 
             cup_low_rel = int(np.argmin(cup_inner_lows))
@@ -371,22 +408,30 @@ def detect_cup_and_handle(
 
             cup_depth = (p1_price - cup_low) / p1_price
             if not (min_cup_depth <= cup_depth <= max_cup_depth):
+                _record_reject(
+                    9,
+                    f"컵 깊이 범위 이탈 ({cup_depth * 100:.1f}%, 기준 {min_cup_depth * 100:.0f}~{max_cup_depth * 100:.0f}%)",
+                )
                 continue
 
             rim_diff = abs(p2_price - p1_price) / p1_price
             if rim_diff > max_rim_diff:
+                _record_reject(10, f"좌우 림 높이 차이 초과 ({rim_diff * 100:.1f}% > 상한 {max_rim_diff * 100:.0f}%)")
                 continue
 
             cup_total_bars = actual_p2_idx - p1_idx
             low_pos_ratio = (cup_low_idx - p1_idx) / max(1, cup_total_bars)
             if not (0.25 <= low_pos_ratio <= 0.75):
+                _record_reject(11, f"컵 저점 위치 편향 ({low_pos_ratio * 100:.0f}%, 기준 25~75%)")
                 continue
 
             if handle_depth > cup_depth * max_handle_depth_ratio or handle_depth > 0.18:
+                _record_reject(12, f"핸들 깊이 과다 ({handle_depth * 100:.1f}%, 컵 깊이 {cup_depth * 100:.1f}%)")
                 continue
 
             cup_midpoint = cup_low + (p1_price - cup_low) * (1.0 - max_handle_depth_ratio)
             if handle_low < cup_midpoint:
+                _record_reject(13, "핸들 저점이 컵 중간선(상단 50%) 하회")
                 continue
 
             # U-shaped bottom (mandatory): enough bars must base in the lower third of the cup.
@@ -394,6 +439,10 @@ def detect_cup_and_handle(
             bottom_bars = int(np.sum(cup_inner_lows <= lower_third))
             bottom_ratio = bottom_bars / max(1, len(cup_inner_lows))
             if bottom_bars < 4 or bottom_ratio < float(min_bottom_ratio):
+                _record_reject(
+                    14,
+                    f"V자 바닥 탈락 (하단 1/3 체류 {bottom_ratio * 100:.0f}%/{bottom_bars}봉 < 기준 {min_bottom_ratio * 100:.0f}%·4봉)",
+                )
                 continue
 
             pivot_price = max(p2_price, handle_high)
@@ -452,5 +501,11 @@ def detect_cup_and_handle(
                     "handle_low_date": str(dates_arr[handle_low_idx])[:10] if dates_arr is not None else None,
                     "breakout_date": str(dates_arr[curr_idx])[:10] if dates_arr is not None else None,
                 }
+
+        if not has_p1_in_range:
+            _record_reject(4, f"컵 기간({min_cup_bars}~{max_cup_bars}봉) 내 좌측 스윙 고점(p1) 없음")
+
+    if best_pattern is None and diag is not None:
+        diag["reason"] = furthest_reason or "컵앤핸들 조건 불충족"
 
     return best_pattern

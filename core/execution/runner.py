@@ -23,6 +23,27 @@ from core.sheets.user_sheet_manager import UserSheetManager
 
 logger = logging.getLogger(__name__)
 
+# Cap intraday pre-candidates promoted from Stage 1 to Stage 2 so KIS live-quote calls stay bounded (429 guard).
+_MAX_STAGE2_PRE_CANDIDATES = 20
+
+
+def _was_live_stitched(base_df: Any, stitched_df: Any) -> bool:
+    """Return True only when `stitch_live_quote_if_applicable` actually appended or updated a live candle."""
+    if stitched_df is None or getattr(stitched_df, "empty", True) or stitched_df is base_df:
+        return False
+    if base_df is None or getattr(base_df, "empty", True):
+        return True
+    if len(stitched_df) != len(base_df):
+        return True
+    if "date" in stitched_df.columns and "date" in base_df.columns:
+        if str(stitched_df["date"].iloc[-1])[:10] != str(base_df["date"].iloc[-1])[:10]:
+            return True
+    for col in ("close", "volume"):
+        if col in stitched_df.columns and col in base_df.columns:
+            if float(stitched_df[col].iloc[-1]) != float(base_df[col].iloc[-1]):
+                return True
+    return False
+
 
 def _run_market_screening(
     market: Market,
@@ -158,7 +179,7 @@ def _run_market_screening(
     allow_live_stage2 = bool(include_live_quotes_for_candidates and data_provider.kis_client is not None)
     allow_stage2_pre_candidates = allow_live_stage2 and is_market_regular_session_open(mkt_str)
 
-    def _evaluate(sym: str, df: Any, algo: Any, phase: str) -> tuple[Optional[Signal], bool]:
+    def _evaluate(sym: str, df: Any, algo: Any, phase: str) -> tuple[Optional[Signal], bool, float]:
         params = algo_configs.get(algo.id, {}).get("params", {})
         sink: Dict[str, Any] = {"conditions": [], "notes": []}
         extra = _entry_extra(sym, algo.id)
@@ -186,25 +207,35 @@ def _run_market_screening(
                 {"price": sig.price, "qty": sig.qty, "score": sig.score, "reason": sig.reason_text} if sig is not None else None
             ),
         }
-        return sig, bool(extra.get("stage2_candidate", False))
+        return sig, bool(extra.get("stage2_candidate", False)), float(extra.get("stage2_pivot_gap", 1.0))
 
     total_universe = len(norm_universe)
+    stage2_pre_candidates: Dict[str, float] = {}
     _emit(0.55, f"2/3 단계 · 알고리즘 1차 평가 중 (0/{total_universe}종목)")
     for idx, sym in enumerate(norm_universe, 1):
         df = ohlcv_map.get(sym)
         if df is not None and not df.empty:
             for algo in algos:
-                sig, promote_stage2 = _evaluate(sym, df, algo, "daily")
+                sig, promote_stage2, pivot_gap = _evaluate(sym, df, algo, "daily")
                 if sig is not None:
                     stage1_buy_signals.append(sig)
                     if sym not in stage1_candidate_symbols:
                         stage1_candidate_symbols.append(sym)
                 elif promote_stage2 and sym not in stage1_candidate_symbols:
-                    stage1_candidate_symbols.append(sym)
+                    prev_gap = stage2_pre_candidates.get(sym)
+                    if prev_gap is None or pivot_gap < prev_gap:
+                        stage2_pre_candidates[sym] = pivot_gap
         _emit(
             0.55 + 0.30 * (idx / max(1, total_universe)),
-            f"2/3 단계 · 알고리즘 1차 평가 중 ({idx}/{total_universe}종목 · 후보 {len(stage1_candidate_symbols)}종목)",
+            f"2/3 단계 · 알고리즘 1차 평가 중 ({idx}/{total_universe}종목 · 후보 {len(stage1_candidate_symbols) + min(len(stage2_pre_candidates), _MAX_STAGE2_PRE_CANDIDATES)}종목)",
         )
+
+    if stage2_pre_candidates:
+        ranked_pre = sorted(
+            (s for s in stage2_pre_candidates if s not in stage1_candidate_symbols),
+            key=lambda s: stage2_pre_candidates[s],
+        )[:_MAX_STAGE2_PRE_CANDIDATES]
+        stage1_candidate_symbols.extend(ranked_pre)
 
     # Stage 2: Refresh live quotes via KIS ONLY for final candidates & open lots
     buy_signals: List[Signal] = []
@@ -238,8 +269,10 @@ def _run_market_screening(
                     if quote:
                         base_df = ohlcv_map.get(sym)
                         if base_df is not None:
-                            ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
-                            live_stitched.add(sym)
+                            stitched_df = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                            ohlcv_map[sym] = stitched_df
+                            if _was_live_stitched(base_df, stitched_df):
+                                live_stitched.add(sym)
                     _emit(
                         0.85 + 0.12 * (done_cnt / max(1, total_live)),
                         f"3/3 단계 · KIS 실시간 시세 반영 중 ({done_cnt}/{total_live}종목)",
@@ -248,10 +281,16 @@ def _run_market_screening(
             for idx, sym in enumerate(live_targets, 1):
                 base_df = ohlcv_map.get(sym)
                 if base_df is not None:
-                    quote = data_provider.get_live_quote(sym, market=mkt_str)
+                    try:
+                        quote = data_provider.get_live_quote(sym, market=mkt_str)
+                    except Exception as exc:
+                        logger.warning("Live quote failed for %s: %s", sym, exc)
+                        quote = None
                     if quote:
-                        ohlcv_map[sym] = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
-                        live_stitched.add(sym)
+                        stitched_df = data_provider.stitch_live_quote_if_applicable(base_df, quote, market=mkt_str)
+                        ohlcv_map[sym] = stitched_df
+                        if _was_live_stitched(base_df, stitched_df):
+                            live_stitched.add(sym)
                 _emit(
                     0.85 + 0.12 * (idx / max(1, total_live)),
                     f"3/3 단계 · KIS 실시간 시세 반영 중 ({idx}/{total_live}종목)",
@@ -264,7 +303,7 @@ def _run_market_screening(
             if df is None or df.empty:
                 continue
             for algo in algos:
-                sig, _ = _evaluate(sym, df, algo, "live" if sym in live_stitched else "daily")
+                sig, _, _ = _evaluate(sym, df, algo, "live" if sym in live_stitched else "daily")
                 if sig is not None:
                     buy_signals.append(sig)
     else:

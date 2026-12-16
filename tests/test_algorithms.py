@@ -609,6 +609,24 @@ def test_cup_and_handle_detector_rejects_v_bottom_flat_handle_and_follow_through
     steady_pre = [85.0 + 15.0 * (i / 59.0) for i in range(60)]
     assert _cup_detect(steady_pre + _CUP_BODY + _CUP_HANDLE + [102.0]) is not None
 
+    # Dead-cat bounce inside 60-bar window (130 -> 85 -> 100): blocked by 60-bar overhead resistance with detail note
+    dead_cat_pre = (
+        [130.0 - 45.0 * (i / 19.0) for i in range(20)]
+        + [85.0 + 15.0 * (i / 39.0) for i in range(40)]
+    )
+    diag: dict = {}
+    assert _cup_detect(dead_cat_pre + _CUP_BODY + _CUP_HANDLE + [102.0], diag=diag) is None
+    assert "상위 저항" in diag.get("reason", "")
+
+    # Detailed non-recommendation reason surfaced via algorithm diagnostics (V-bottom)
+    sink = {"conditions": [], "notes": []}
+    assert default_registry.require("kr_cup_and_handle").evaluate_entry(
+        "005930",
+        _cup_raw_df(_CUP_PRE + [float(x) for x in v_cup] + _CUP_HANDLE + [102.0]),
+        extra={"diagnostics": sink},
+    ) is None
+    assert any("V자 바닥 탈락" in n for n in sink["notes"])
+
 
 def test_cup_and_handle_bare_breakout_score_stays_below_threshold() -> None:
     pat = _cup_detect(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0])
@@ -651,8 +669,8 @@ def test_cup_and_handle_entry_blocks_chase_and_downtrend() -> None:
     failed = {c.name for c in sink["conditions"] if not c.passed}
     assert {"돌파 추격 상한(%)", "목표가 여유"} <= failed
 
-    # Cup formed as a bounce inside a -50% long-term downtrend -> 52-week-high / MA60 filters fail
-    down = [200.0 - 130.0 * (i / 59.0) for i in range(60)]
+    # Cup formed after a -65% crash >60 bars ago and a long flat base -> passes 60-bar resistance, fails 52-week-high filter
+    down = [200.0 - 130.0 * (i / 39.0) for i in range(40)] + [70.0] * 50
     sink = {"conditions": [], "notes": []}
     down_df = _cup_raw_df(down + _CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0])
     assert algo.evaluate_entry("005930", down_df, extra={"diagnostics": sink}) is None
@@ -738,6 +756,18 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
         assert algo.evaluate_entry("005930", yesterday_df, extra=extra) is None
         assert bool(extra.get("stage2_candidate", False)) is expect_promote
 
+    # Stale 2-day-old bar or far-below-pivot (-8%) handle -> NOT promoted
+    stale_df = _cup_raw_df(yesterday_closes, last_vol=1000.0, end_date=date(2026, 12, 11))
+    extra_stale = {"allow_stage2_candidate": True, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST), "diagnostics": {"conditions": [], "notes": []}}
+    assert algo.evaluate_entry("005930", stale_df, extra=extra_stale) is None
+    assert not extra_stale.get("stage2_candidate", False)
+
+    deep_handle_df = _cup_raw_df(_CUP_PRE + _CUP_BODY + [98.0, 96.0, 94.0, 93.0, 92.5, 92.0], last_vol=1000.0, end_date=date(2026, 12, 14))
+    extra_far = {"allow_stage2_candidate": True, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST), "diagnostics": {"conditions": [], "notes": []}}
+    assert algo.evaluate_entry("005930", deep_handle_df, extra=extra_far) is None
+    assert not extra_far.get("stage2_candidate", False)
+    assert any("미추천 사유:" in n for n in extra_far["diagnostics"]["notes"])
+
     # End-to-end runner test: Stage 1 has yesterday's candle; Stage 2 stitches 10:00 KST breakout quote ONLY for the pattern stock
     session_dt = datetime(2026, 12, 15, 10, 0, tzinfo=KST)
     monkeypatch.setattr("core.execution.runner.is_market_regular_session_open", lambda mkt, **_kw: True)
@@ -748,6 +778,10 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     monkeypatch.setattr(
         "core.algorithms.kr_cup_and_handle.market_now",
         lambda mkt, dt=None: session_dt,
+    )
+    monkeypatch.setattr(
+        "core.algorithms.kr_cup_and_handle.last_closed_session",
+        lambda mkt, dt=None, **_kw: date(2026, 12, 14),
     )
 
     live_calls: list[str] = []
@@ -787,4 +821,36 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     assert res["buy"][0].symbol == "005930"
     assert res["buy"][0].price == 102.0
     assert "장중 예상" in res["buy"][0].reason_text
+
+    # Single-target Stage 2 live quote error must not crash screening; declined stitch keeps phase="daily"
+    class _FailingQuoteProvider(_StubProvider):
+        def get_live_quote(self, symbol, market="KR"):
+            raise RuntimeError("KIS 429")
+
+    res_err = run_kr_screening(
+        ctx=ctx,
+        sheet_manager=sheet,
+        data_provider=_FailingQuoteProvider(),
+        universe_symbols=["005930"],
+        include_live_quotes_for_candidates=True,
+        selected_algo_ids=["kr_cup_and_handle"],
+    )
+    assert res_err["buy"] == []
+    assert res_err["diagnostics"][0]["live"] is False
+    assert res_err["diagnostics"][0]["algos"][0]["phase"] == "daily"
+
+    class _NoStitchProvider(_StubProvider):
+        def stitch_live_quote_if_applicable(self, df, quote, market="KR"):
+            return df  # declined to stitch (e.g. session closed between Stage 1 & Stage 2)
+
+    res_nostitch = run_kr_screening(
+        ctx=ctx,
+        sheet_manager=sheet,
+        data_provider=_NoStitchProvider(),
+        universe_symbols=["005930"],
+        include_live_quotes_for_candidates=True,
+        selected_algo_ids=["kr_cup_and_handle"],
+    )
+    assert res_nostitch["diagnostics"][0]["live"] is False
+    assert res_nostitch["diagnostics"][0]["algos"][0]["phase"] == "daily"
 
