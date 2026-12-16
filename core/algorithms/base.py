@@ -40,6 +40,7 @@ class PriceType(str, Enum):
     LOO = "LOO"
     MOO = "MOO"
     MOC = "MOC"
+    US_DAYTIME_LIMIT = "주간거래지정가"
 
     @property
     def requires_price(self) -> bool:
@@ -50,6 +51,7 @@ class PriceType(str, Enum):
             PriceType.CONDITIONAL_LIMIT,
             PriceType.LOO,
             PriceType.AFTER_MARKET_LIMIT,
+            PriceType.US_DAYTIME_LIMIT,
         }
 
 
@@ -70,6 +72,10 @@ KR_AFTER_HOURS_PRICE_TYPES = frozenset({
     PriceType.AFTER_MARKET_PRIORITY,
 })
 
+US_DAYTIME_PRICE_TYPES = frozenset({
+    PriceType.US_DAYTIME_LIMIT,
+})
+
 PRICE_TYPE_HELP: Dict[PriceType, str] = {
     PriceType.LIMIT: "지정한 가격 이하(매수)/이상(매도)에서만 체결",
     PriceType.MARKET: "가격 지정 없이 즉시 체결 (가격은 참고용 추정치)",
@@ -84,6 +90,7 @@ PRICE_TYPE_HELP: Dict[PriceType, str] = {
     PriceType.LOO: "Limit-On-Open: 시가가 지정가 조건을 충족하면 시가로 체결",
     PriceType.MOO: "Market-On-Open: 장 시작 시가로 체결 (매도 전용)",
     PriceType.MOC: "Market-On-Close: 장 마감 종가로 체결 (매도 전용)",
+    PriceType.US_DAYTIME_LIMIT: "미국 주간거래 지정가 (KST 10:00~18:00 · 서머타임 09:00~17:00): 지정한 가격 이하(매수)/이상(매도) 체결 (실전 계좌 전용)",
 }
 
 
@@ -92,6 +99,7 @@ def get_supported_price_types(
     side: str,
     *,
     kr_after_hours: Optional[str] = None,
+    us_daytime: Optional[str] = None,
 ) -> List[PriceType]:
     """
     Return selectable PriceTypes for (market, side).
@@ -99,6 +107,7 @@ def get_supported_price_types(
     - 'AFTER_CLOSE' (15:40~16:00): [AFTER_HOURS_CLOSE]
     - 'AFTER_MARKET' (16:00~20:00): [AFTER_MARKET_LIMIT, AFTER_MARKET_BEST, AFTER_MARKET_PRIORITY]
     - None (regular / other): regular 5 types
+    For US, returns [US_DAYTIME_LIMIT] when `us_daytime == 'DAYTIME'`, else regular US types.
     """
     mkt = market.upper()
     if mkt == "KR":
@@ -110,6 +119,9 @@ def get_supported_price_types(
                 PriceType.AFTER_MARKET_BEST,
                 PriceType.AFTER_MARKET_PRIORITY,
             ]
+    elif mkt == "US":
+        if us_daytime == "DAYTIME":
+            return [PriceType.US_DAYTIME_LIMIT]
     return list(SUPPORTED_PRICE_TYPES[(mkt, side.upper())])
 
 
@@ -119,9 +131,15 @@ def validate_price_type_for_phase(
     price_type: PriceType,
     *,
     kr_after_hours: Optional[str] = None,
+    us_daytime: Optional[str] = None,
 ) -> Optional[str]:
     """Return an error message if `price_type` is not allowed in the current phase, else None."""
-    allowed = get_supported_price_types(market, side, kr_after_hours=kr_after_hours)
+    allowed = get_supported_price_types(
+        market,
+        side,
+        kr_after_hours=kr_after_hours,
+        us_daytime=us_daytime,
+    )
     if price_type not in allowed:
         allowed_labels = ", ".join(p.value for p in allowed)
         return (

@@ -54,6 +54,7 @@ US_ORD_DVSN: Dict[tuple, str] = {
     ("SELL", "MOC"): "33",
     ("SELL", "LOC"): "34",
 }
+US_DAYTIME_PRICE_TYPE = "주간거래지정가"
 
 US_QUOTE_EXCHANGES = ("NAS", "NYS", "AMS")
 _US_EXCD_TO_ORDER_EXCG = {"NAS": "NASD", "NYS": "NYSE", "AMS": "AMEX"}
@@ -700,6 +701,42 @@ class KISClient:
                 "message": data.get("msg1", ""),
             }
 
+        sym = symbol.upper()
+        resolved_exchange = exchange
+        if exchange == "NASD" and sym in self._us_exchange_cache:
+            resolved_exchange = _US_EXCD_TO_ORDER_EXCG.get(self._us_exchange_cache[sym], exchange)
+
+        if price_type == US_DAYTIME_PRICE_TYPE:
+            if self.ctx.is_mock:
+                return {
+                    "success": False,
+                    "order_no": "",
+                    "message": "KIS 모의투자 계좌에서는 미국 주간거래 주문을 지원하지 않습니다 (실전 계좌 전용).",
+                }
+            tr_id = "TTTS6036U" if side_u == "BUY" else "TTTS6037U"
+            body = {
+                "CANO": self.ctx.credentials.account_prefix,
+                "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
+                "OVRS_EXCG_CD": resolved_exchange,
+                "PDNO": sym,
+                "ORD_QTY": str(int(qty)),
+                "OVRS_ORD_UNPR": f"{price:.2f}",
+                "CTAC_TLNO": "",
+                "MGCO_APTM_ODNO": "",
+                "ORD_SVR_DVSN_CD": "0",
+                "ORD_DVSN": "00",
+            }
+            url = f"{self.base_url}/uapi/overseas-stock/v1/trading/daytime-order"
+            resp = self._http_post(url, headers=self._order_headers(tr_id), json=body, timeout=self.timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            ok = data.get("rt_cd") == "0"
+            return {
+                "success": ok,
+                "order_no": data.get("output", {}).get("ODNO", ""),
+                "message": data.get("msg1", ""),
+            }
+
         if side_u == "BUY":
             tr_id = "VTTT1002U" if self.ctx.is_mock else "TTTT1002U"
         else:
@@ -709,10 +746,6 @@ class KISClient:
             return {"success": False, "order_no": "", "message": f"미국 주식 {side_u}에서 지원하지 않는 주문유형: {price_type}"}
         if ord_dvsn in {"31", "33"}:  # MOO / MOC: price is broker-determined
             price = 0.0
-        sym = symbol.upper()
-        resolved_exchange = exchange
-        if exchange == "NASD" and sym in self._us_exchange_cache:
-            resolved_exchange = _US_EXCD_TO_ORDER_EXCG.get(self._us_exchange_cache[sym], exchange)
         body = {
             "CANO": self.ctx.credentials.account_prefix,
             "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,

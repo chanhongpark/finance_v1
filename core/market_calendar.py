@@ -143,6 +143,26 @@ def is_us_regular_session_open(dt: Optional[datetime] = None) -> bool:
     return time(9, 30) <= et_dt.time() <= time(16, 0)
 
 
+def us_daytime_phase(dt: Optional[datetime] = None) -> Optional[str]:
+    """
+    Return 'DAYTIME' during KIS US daytime trading hours on a US trading day, else None.
+    US daytime trading runs 20:00 ET (prev day) ~ 04:00 ET (session day), which equals:
+    - KST 10:00 ~ 18:00 during US Standard Time (EST)
+    - KST 09:00 ~ 17:00 during US Daylight Saving Time (EDT)
+    """
+    et_dt = market_now("US", dt)
+    t = et_dt.time()
+    if t >= time(20, 0):
+        session_date = et_dt.date() + timedelta(days=1)
+    elif t < time(4, 0):
+        session_date = et_dt.date()
+    else:
+        return None
+    if is_us_market_holiday(session_date):
+        return None
+    return "DAYTIME"
+
+
 def market_now(market: str, dt: Optional[datetime] = None) -> datetime:
     """Return `dt` (or current time) converted to the market's local timezone.
     Naive datetimes are interpreted in the host's local timezone before conversion.

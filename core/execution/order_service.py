@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from core.algorithms.base import (
     KR_AFTER_HOURS_PRICE_TYPES,
+    US_DAYTIME_PRICE_TYPES,
     Market,
     PriceType,
     Signal,
@@ -22,7 +23,7 @@ from core.context import ExecutionMode, UserContext
 from core.execution.fees import SegmentResolver, estimate_fee_and_tax
 from core.kis.client import KISOrderNotSentError, MockKISClient
 from core.ledger.calculator import allocate_sell_across_lots, apply_fills_to_lot
-from core.market_calendar import kr_after_hours_phase, market_now
+from core.market_calendar import kr_after_hours_phase, market_now, us_daytime_phase
 from core.ledger.models import (
     AuditRecord,
     Fill,
@@ -143,7 +144,11 @@ def _us_order_session_date(po: PendingOrder) -> Optional[date]:
     if raw_ts:
         try:
             dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-            return market_now("US", dt).date()
+            et = market_now("US", dt)
+            # US daytime trading starts at 20:00 ET for the next US trading session
+            if et.time() >= time(20, 0):
+                return et.date() + timedelta(days=1)
+            return et.date()
         except ValueError:
             pass
     return parse_date_str(po.order_date)
@@ -234,7 +239,7 @@ class OrderService:
             )
             return ExecutionOutcome(False, "REJECTED_STALE", stage_err)
 
-        # 0c. Block KR after-hours order types outside their valid KRX time windows on live KIS
+        # 0c. Block KR after-hours / US daytime order types outside their valid time windows (or unsupported algos)
         if (
             not isinstance(self.kis, MockKISClient)
             and signal.market == Market.KR
@@ -249,6 +254,22 @@ class OrderService:
             if phase_err:
                 self._record_signal(signal, "ORDER_FAILED")
                 return ExecutionOutcome(False, "ORDER_FAILED", phase_err)
+
+        if signal.market == Market.US and signal.price_type in US_DAYTIME_PRICE_TYPES:
+            if signal.algo_id == "us_infinite_buying":
+                msg = "무한매수 알고리즘은 미국 주간거래 주문을 지원하지 않습니다."
+                self._record_signal(signal, "ORDER_FAILED")
+                return ExecutionOutcome(False, "ORDER_FAILED", msg)
+            if not isinstance(self.kis, MockKISClient):
+                phase_err = validate_price_type_for_phase(
+                    signal.market.value,
+                    signal.action.value,
+                    signal.price_type,
+                    us_daytime=us_daytime_phase(),
+                )
+                if phase_err:
+                    self._record_signal(signal, "ORDER_FAILED")
+                    return ExecutionOutcome(False, "ORDER_FAILED", phase_err)
 
         # 0d. Quantity sanity (local check before any broker call)
         qty = int(signal.qty or 0)

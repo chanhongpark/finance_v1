@@ -24,6 +24,7 @@ from core.algorithms.us_infinite_buying import USInfiniteBuyingAlgorithm
 from core.algorithms.base import (
     KR_AFTER_HOURS_PRICE_TYPES,
     PRICE_TYPE_HELP,
+    US_DAYTIME_PRICE_TYPES,
     Condition,
     Market,
     PriceType,
@@ -37,7 +38,7 @@ from core.execution.order_service import OrderService
 from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.kis.client import MockKISClient
 from core.ledger.models import Fill, FillSide, Lot, LotMetrics, LotStatus
-from core.market_calendar import kr_after_hours_phase
+from core.market_calendar import kr_after_hours_phase, us_daytime_phase
 from ui.auth import AppServices
 from ui.components.infinite_order_panel import (
     INFINITE_ALGO_ID,
@@ -981,7 +982,13 @@ def open_order_confirmation_dialog(
     # Sync with live phase on every render (fixes stale phase after X/ESC close),
     # while blocking order submission on the exact rerun where a phase transition occurs
     # so a boundary crossing never silently submits a different order type.
-    live_phase = kr_after_hours_phase() if is_kr else None
+    is_infinite_algo = signal.algo_id == INFINITE_ALGO_ID
+    if is_kr:
+        live_phase = kr_after_hours_phase()
+    elif not is_infinite_algo:
+        live_phase = us_daytime_phase()
+    else:
+        live_phase = None
     phase_key = f"ah_phase_{k}"
     ptype_key = f"ptype_{k}_{action.value}"
     phase_switched = False
@@ -994,12 +1001,20 @@ def open_order_confirmation_dialog(
         phase_switched = True
 
     opened_phase = st.session_state[phase_key]
-    supported = get_supported_price_types(market, action.value, kr_after_hours=opened_phase)
+    supported = get_supported_price_types(
+        market,
+        action.value,
+        kr_after_hours=opened_phase if is_kr else None,
+        us_daytime=opened_phase if (not is_kr and not is_infinite_algo) else None,
+    )
     if phase_switched:
         st.warning("🕒 장 운영 시간대가 변경되어 주문유형을 현재 시간대에 맞게 갱신했습니다. 확인 후 다시 주문해 주세요.")
     if opened_phase is not None:
         default_type = supported[0]
-        st.caption("🕒 현재 국내 장마감 이후 시간외/애프터마켓 시간입니다 (15:40~16:00 장후시간외종가 · 16:00~20:00 KRX 애프터마켓).")
+        if is_kr:
+            st.caption("🕒 현재 국내 장마감 이후 시간외/애프터마켓 시간입니다 (15:40~16:00 장후시간외종가 · 16:00~20:00 KRX 애프터마켓).")
+        else:
+            st.caption("🕒 현재 미국 주간거래 시간입니다 (KST 10:00~18:00 · 서머타임 09:00~17:00). 주간거래 지정가 주문으로 접수됩니다.")
     else:
         default_type = signal.price_type if signal.price_type in supported else supported[0]
     base_price = float(signal.price or 0.0)
@@ -1056,6 +1071,8 @@ def open_order_confirmation_dialog(
     st.caption(PRICE_TYPE_HELP[price_type])
     if services.ctx.is_mock and price_type in KR_AFTER_HOURS_PRICE_TYPES:
         st.caption("ℹ️ KIS 모의투자 계좌에서는 시간외/애프터마켓 주문이 제한될 수 있습니다(실전 계좌 지원).")
+    elif services.ctx.is_mock and price_type in US_DAYTIME_PRICE_TYPES:
+        st.caption("ℹ️ KIS 모의투자 계좌에서는 미국 주간거래 주문이 지원되지 않습니다(실전 계좌 전용).")
 
     # --- Quantity / amount ---
     ref_price = sent_price if sent_price > 0 else base_price
@@ -1180,12 +1197,16 @@ def open_order_confirmation_dialog(
             return
         if is_kr:
             phase_err = validate_price_type_for_phase(market, action.value, price_type, kr_after_hours=kr_after_hours_phase())
-            if phase_err:
-                st.session_state.pop(phase_key, None)
-                for side_name in ("BUY", "SELL"):
-                    st.session_state.pop(f"ptype_{k}_{side_name}", None)
-                st.error(phase_err)
-                return
+        elif not is_infinite_algo:
+            phase_err = validate_price_type_for_phase(market, action.value, price_type, us_daytime=us_daytime_phase())
+        else:
+            phase_err = None
+        if phase_err:
+            st.session_state.pop(phase_key, None)
+            for side_name in ("BUY", "SELL"):
+                st.session_state.pop(f"ptype_{k}_{side_name}", None)
+            st.error(phase_err)
+            return
 
         reason = active_signal.reason_text
         if allow_action_switch:

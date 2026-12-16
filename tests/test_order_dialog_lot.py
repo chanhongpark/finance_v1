@@ -486,3 +486,233 @@ def test_cup_and_handle_pattern_persisted_on_buy_and_preserved_on_exit_and_chart
     assert exit_sig.metadata["cup_pattern"] == cup_pat
     assert exit_sig.metadata["target_price"] == 84_000.0
     assert exit_sig.metadata["stop_loss_price"] == 71_000.0
+
+
+def test_us_daytime_phase_price_types_kis_payload_and_guards(tmp_path, monkeypatch):
+    from datetime import datetime
+    from core.algorithms.base import Signal, get_supported_price_types, validate_price_type_for_phase
+    from core.kis.client import KISClient
+    from core.market_calendar import KST, us_daytime_phase
+
+    # 1. Exact boundary detection in Standard Time (EST: KST 10:00~18:00) and DST (EDT: KST 09:00~17:00)
+    assert us_daytime_phase(datetime(2026, 12, 16, 9, 59, 59, tzinfo=KST)) is None
+    assert us_daytime_phase(datetime(2026, 12, 16, 10, 0, 0, tzinfo=KST)) == "DAYTIME"
+    assert us_daytime_phase(datetime(2026, 12, 16, 17, 59, 59, tzinfo=KST)) == "DAYTIME"
+    assert us_daytime_phase(datetime(2026, 12, 16, 18, 0, 0, tzinfo=KST)) is None
+
+    assert us_daytime_phase(datetime(2026, 7, 15, 8, 59, 59, tzinfo=KST)) is None
+    assert us_daytime_phase(datetime(2026, 7, 15, 9, 0, 0, tzinfo=KST)) == "DAYTIME"
+    assert us_daytime_phase(datetime(2026, 7, 15, 16, 59, 59, tzinfo=KST)) == "DAYTIME"
+    assert us_daytime_phase(datetime(2026, 7, 15, 17, 0, 0, tzinfo=KST)) is None
+
+    # Weekend & US holiday (Christmas) -> None
+    assert us_daytime_phase(datetime(2026, 12, 19, 14, 0, tzinfo=KST)) is None  # Saturday
+    assert us_daytime_phase(datetime(2026, 12, 20, 14, 0, tzinfo=KST)) is None  # Sunday
+    assert us_daytime_phase(datetime(2026, 12, 25, 14, 0, tzinfo=KST)) is None  # Christmas (Fri)
+
+    # 2. Supported price types & phase validation
+    reg_buy = get_supported_price_types("US", "BUY", us_daytime=None)
+    assert PriceType.US_DAYTIME_LIMIT not in reg_buy
+    assert PriceType.LOC in reg_buy
+
+    day_buy = get_supported_price_types("US", "BUY", us_daytime="DAYTIME")
+    day_sell = get_supported_price_types("US", "SELL", us_daytime="DAYTIME")
+    assert day_buy == [PriceType.US_DAYTIME_LIMIT]
+    assert day_sell == [PriceType.US_DAYTIME_LIMIT]
+    assert PriceType.US_DAYTIME_LIMIT.requires_price is True
+
+    assert validate_price_type_for_phase("US", "BUY", PriceType.US_DAYTIME_LIMIT, us_daytime="DAYTIME") is None
+    assert validate_price_type_for_phase("US", "BUY", PriceType.US_DAYTIME_LIMIT, us_daytime=None) is not None
+    assert validate_price_type_for_phase("US", "BUY", PriceType.LIMIT, us_daytime="DAYTIME") is not None
+
+    # 3. KISClient sends daytime-order endpoint with TTTS6036U (BUY) / TTTS6037U (SELL) on real account
+    ctx_real = UserContext(
+        "u_us_dt",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_us_dt",
+        base_data_dir=tmp_path / "data_real",
+    )
+    client = KISClient(ctx_real, calls_per_second=100.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+
+    sent: list[tuple[str, str, dict]] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"rt_cd": "0", "output": {"ODNO": "77777"}, "msg1": "OK"}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent.append((str(url), str((headers or {}).get("tr_id", "")), dict(json or {})))
+        return FakeResp()
+
+    monkeypatch.setattr(client._session, "post", fake_post)
+
+    r_buy = client.place_order("AAPL", "BUY", 3, 210.5, market="US", price_type=PriceType.US_DAYTIME_LIMIT.value)
+    assert r_buy["success"] is True
+    assert sent[-1][0].endswith("/uapi/overseas-stock/v1/trading/daytime-order")
+    assert sent[-1][1] == "TTTS6036U"
+    assert sent[-1][2]["ORD_DVSN"] == "00"
+    assert sent[-1][2]["OVRS_ORD_UNPR"] == "210.50"
+    assert sent[-1][2]["ORD_SVR_DVSN_CD"] == "0"
+    assert sent[-1][2]["CTAC_TLNO"] == ""
+    assert sent[-1][2]["MGCO_APTM_ODNO"] == ""
+
+    r_sell = client.place_order("AAPL", "SELL", 2, 215.0, market="US", price_type=PriceType.US_DAYTIME_LIMIT.value)
+    assert r_sell["success"] is True
+    assert sent[-1][0].endswith("/uapi/overseas-stock/v1/trading/daytime-order")
+    assert sent[-1][1] == "TTTS6037U"
+    assert sent[-1][2]["ORD_DVSN"] == "00"
+
+    # Mock KISClient rejects US daytime order without sending HTTP request
+    ctx_mock = UserContext(
+        "u_us_dt_mock",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=True),
+        "sheet_us_dt_mock",
+        base_data_dir=tmp_path / "data_mock",
+    )
+    mock_http_client = KISClient(ctx_mock, calls_per_second=100.0)
+    monkeypatch.setattr(mock_http_client._session, "post", fake_post)
+    before_mock = len(sent)
+    r_mock = mock_http_client.place_order("AAPL", "BUY", 1, 210.5, market="US", price_type=PriceType.US_DAYTIME_LIMIT.value)
+    assert r_mock["success"] is False
+    assert "모의투자" in r_mock["message"]
+    assert len(sent) == before_mock
+
+    # 4. OrderService guards: block us_infinite_buying and outside-window live KIS daytime orders
+    class FakePersistentSheet(UserSheetManager):
+        @property
+        def is_in_memory(self) -> bool:
+            return False
+
+    ctx_live = UserContext(
+        "u_us_live_guard",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_us_live_guard",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data_live_us",
+    )
+    sheet_live = FakePersistentSheet(ctx_live, InMemorySheetBackend(ctx_live.sheet_id))
+    sheet_live.save_user_settings(ctx_live.settings)
+    svc = OrderService(ctx_live, sheet_live, client)
+
+    inf_dt_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="us_infinite_buying",
+        algo_version="4.0.0",
+        symbol="TQQQ",
+        market=Market.US,
+        price_type=PriceType.US_DAYTIME_LIMIT,
+        price=50.0,
+        qty=1,
+    )
+    out_inf = svc.execute_signal(inf_dt_sig, user_confirmed=True)
+    assert out_inf.executed is False
+    assert out_inf.decision == "ORDER_FAILED"
+    assert "무한매수" in out_inf.message
+
+    monkeypatch.setattr("core.execution.order_service.us_daytime_phase", lambda: None)
+    non_inf_dt_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="us_monthly_trend",
+        algo_version="1.0.0",
+        symbol="AAPL",
+        market=Market.US,
+        price_type=PriceType.US_DAYTIME_LIMIT,
+        price=210.0,
+        qty=1,
+    )
+    sent_before = len(sent)
+    out_closed = svc.execute_signal(non_inf_dt_sig, user_confirmed=True)
+    assert out_closed.executed is False
+    assert out_closed.decision == "ORDER_FAILED"
+    assert len(sent) == sent_before
+
+
+def test_order_dialog_us_daytime_enabled_for_non_infinite_and_skipped_for_infinite(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from core.algorithms.base import Signal
+    from core.data.cache_store import SharedMarketCache
+    from core.data.market_data_provider import HybridMarketDataProvider
+    from core.notifier.telegram import TelegramNotifier
+    from ui.auth import AppServices
+
+    ctx = UserContext(
+        "u_us_at",
+        UserCredentials(is_mock=True),
+        "sheet_us_at",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data",
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    kis = MockKISClient(ctx)
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(tmp_path / "shared"),
+        kis_client=kis,
+        fdr_listing_fn=lambda _m: pd.DataFrame([{"Symbol": "AAPL", "Name": "Apple"}]),
+    )
+    provider.register_symbol_names("US", {"AAPL": "Apple", "TQQQ": "ProShares UltraPro QQQ"})
+    services = AppServices(ctx=ctx, sheet=sheet, kis=kis, data_provider=provider, notifier=TelegramNotifier(ctx, dry_run=True))
+
+    current_phase = {"val": "DAYTIME"}
+    monkeypatch.setattr("ui.components.order_dialog.us_daytime_phase", lambda: current_phase["val"])
+    monkeypatch.setattr("ui.components.order_dialog._render_evidence_chart", lambda *a, **kw: None)
+    monkeypatch.setattr("ui.components.order_dialog.load_infinite_context", lambda *a, **kw: None)
+
+    def _app_script():
+        import streamlit as st
+        from ui.components.order_dialog import open_order_confirmation_dialog
+
+        open_order_confirmation_dialog(st.session_state["_test_services"], st.session_state["_test_sig"], allow_action_switch=True)
+
+    # 1. Non-infinite US signal during DAYTIME -> shows 주간거래지정가 and handles transition to regular
+    us_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="us_monthly_trend",
+        algo_version="1.0.0",
+        symbol="AAPL",
+        market=Market.US,
+        price_type=PriceType.LIMIT,
+        price=210.0,
+        qty=2,
+        ts="2026-12-16T05:00:00Z",
+    )
+    at = AppTest.from_function(_app_script, default_timeout=30)
+    at.session_state["_test_services"] = services
+    at.session_state["_test_sig"] = us_sig
+    at.run()
+    assert not at.exception
+    assert at.selectbox[0].value == PriceType.US_DAYTIME_LIMIT
+    assert at.selectbox[0].options == [PriceType.US_DAYTIME_LIMIT]
+
+    # Boundary crossing (18:00 KST -> None): refreshes options to regular LIMIT, warns, does not submit
+    current_phase["val"] = None
+    next(b for b in at.button if b.label == "확인 후 주문 실행").click().run()
+    assert not at.exception
+    assert at.selectbox[0].value == PriceType.LIMIT
+    assert any("시간대가 변경" in w.value for w in at.warning)
+    assert len(kis.placed_orders) == 0
+
+    # 2. Infinite Buying US signal during DAYTIME -> keeps regular US options (LOC/지정가/LOO), NOT 주간거래지정가
+    current_phase["val"] = "DAYTIME"
+    inf_sig = Signal(
+        action=SignalAction.BUY,
+        algo_id="us_infinite_buying",
+        algo_version="4.0.0",
+        symbol="TQQQ",
+        market=Market.US,
+        price_type=PriceType.LOC,
+        price=50.0,
+        qty=4,
+        ts="2026-12-16T05:00:00Z",
+    )
+    at_inf = AppTest.from_function(_app_script, default_timeout=30)
+    at_inf.session_state["_test_services"] = services
+    at_inf.session_state["_test_sig"] = inf_sig
+    at_inf.run()
+    assert not at_inf.exception
+    assert at_inf.selectbox[0].value == PriceType.LOC
+    assert PriceType.US_DAYTIME_LIMIT not in at_inf.selectbox[0].options
