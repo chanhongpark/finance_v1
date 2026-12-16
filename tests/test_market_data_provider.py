@@ -396,3 +396,50 @@ def test_get_daily_ohlcv_evaluates_stitch_plan_at_stitch_time(tmp_path, monkeypa
     monkeypatch.setattr(HybridMarketDataProvider, "resolve_live_stitch_plan", _plan)
     provider.get_daily_ohlcv("005930", market="KR", lookback_days=30, include_live_quote=True)
     assert seen == [None]
+
+
+def test_us_fdr_requests_exclusive_end_plus_one_and_refreshes_legacy_cache(tmp_path: Path, monkeypatch) -> None:
+    """Yahoo Finance (used by FDR for US) treats `end` as exclusive; `_default_fdr_reader` must pass
+    `end + 1 day` for US symbols (exact `end` for 6-digit KR symbols), and `get_daily_ohlcv` must
+    bypass stale pre-fix US cache cooldown."""
+    import types
+    import sys
+    from datetime import datetime
+    from core.data.market_data_provider import _default_fdr_reader
+    from core.market_calendar import KST
+
+    # 1. Verify _default_fdr_reader adds +1 day for US symbols, keeps exact end for 6-digit KR symbols
+    fdr_calls: list[tuple[str, str, str]] = []
+    fake_fdr_mod = types.ModuleType("FinanceDataReader")
+
+    def _fake_data_reader(sym: str, start: str, end: str) -> pd.DataFrame:
+        fdr_calls.append((sym, start, end))
+        # Simulate Yahoo Finance exclusive `end` for US, inclusive for KR
+        end_d = date.fromisoformat(end) - (timedelta(days=1) if not (sym.isdigit() and len(sym) == 6) else timedelta(0))
+        return _make_bars(date.fromisoformat(start), end_d, close_price=210.0)
+
+    fake_fdr_mod.DataReader = _fake_data_reader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "FinanceDataReader", fake_fdr_mod)
+
+    us_raw = _default_fdr_reader("AAPL", "2026-12-01", "2026-12-15")
+    assert fdr_calls[-1] == ("AAPL", "2026-12-01", "2026-12-16")
+    assert us_raw["Date"].iloc[-1] == "2026-12-15"
+
+    kr_raw = _default_fdr_reader("005930", "2026-12-01", "2026-12-15")
+    assert fdr_calls[-1] == ("005930", "2026-12-01", "2026-12-15")
+    assert kr_raw["Date"].iloc[-1] == "2026-12-15"
+
+    # 2. Verify legacy US disk cache without `us_end_fix` bypasses 4h cooldown and immediately fetches 12-15
+    cache = SharedMarketCache(tmp_path / "shared")
+    now_kst = datetime(2026, 12, 16, 16, 30, tzinfo=KST)  # 2026-12-16 02:30 ET -> last_closed_session = 2026-12-15
+    cache.save_ohlcv("US", "AAPL", _make_bars(date(2026, 12, 1), date(2026, 12, 14), close_price=210.0))
+    cache.save_ohlcv_meta("US", "AAPL", {"checked_at": now_kst.timestamp() - 60.0, "checked_target_date": "2026-12-15"})
+
+    provider = HybridMarketDataProvider(cache=cache)  # uses _default_fdr_reader
+    fdr_calls.clear()
+    df = provider.get_daily_ohlcv("AAPL", market="US", lookback_days=20, include_live_quote=False, now=now_kst)
+
+    assert len(fdr_calls) == 1
+    assert fdr_calls[0][2] == "2026-12-16"  # target_end (12-15) + 1 day
+    assert df["date"].iloc[-1] == "2026-12-15"
+    assert cache.load_ohlcv_meta("US", "AAPL").get("us_end_fix") is True

@@ -33,7 +33,17 @@ logger = logging.getLogger(__name__)
 
 def _default_fdr_reader(symbol: str, start: str, end: str) -> pd.DataFrame:
     import FinanceDataReader as fdr
-    return fdr.DataReader(symbol, start, end)
+
+    req_end = end
+    # FinanceDataReader routes non-KRX (US) symbols to Yahoo Finance, whose `end` date is exclusive.
+    # Request end + 1 day so the inclusive `end` closing bar is returned (caller still caps <= end).
+    sym = str(symbol or "").strip()
+    if end and not (sym.isdigit() and len(sym) == 6):
+        try:
+            req_end = (date.fromisoformat(str(end)[:10]) + timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            req_end = end
+    return fdr.DataReader(symbol, start, req_end)
 
 
 _FDR_KRX_CACHE_URL = (
@@ -349,6 +359,7 @@ class HybridMarketDataProvider:
                 if (
                     as_of is None
                     and meta.get("checked_target_date") == target_end_str
+                    and (mkt != "US" or meta.get("us_end_fix"))
                     and (now_epoch - float(meta.get("checked_at", 0.0) or 0.0)) < effective_recheck_seconds
                 ):
                     need_tail = False
@@ -444,6 +455,8 @@ class HybridMarketDataProvider:
                     if should_update_meta and df is not None and not df.empty:
                         meta["checked_at"] = now_epoch
                         meta["checked_target_date"] = target_end_str
+                        if mkt == "US":
+                            meta["us_end_fix"] = True
                         self.cache.save_ohlcv_meta(mkt, fetch_sym, meta)
                 except Exception as exc:
                     logger.warning("OHLCV cache write failed for %s (%s): %s", fetch_sym, mkt, exc)
