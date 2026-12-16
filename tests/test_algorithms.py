@@ -596,13 +596,18 @@ def test_cup_and_handle_detector_rejects_v_bottom_flat_handle_and_follow_through
     # Flat "handle" with no pullback (0.1%) -> rejected
     assert _cup_detect(_CUP_PRE + _CUP_BODY + [99.9] * 4 + [102.0]) is None
 
-    # Day after a breakout: the breakout bar must not be absorbed into the handle as a new pivot
+    # Day after a breakout (or exact p2_price close in handle): must not be absorbed into the handle
     assert _cup_detect(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0, 103.0]) is None
+    assert _cup_detect(_CUP_PRE + _CUP_BODY + [98.0, 96.0, 94.0, 96.0, 100.0, 99.0] + [102.0]) is None
 
     # Prior advance below min_prior_gain -> rejected
     weak_pre = [88.0 + 12.0 * (i / 19.0) for i in range(20)]  # +13.6%
     assert _cup_detect(weak_pre + _CUP_BODY + _CUP_HANDLE + [102.0]) is None
     assert _cup_detect(weak_pre + _CUP_BODY + _CUP_HANDLE + [102.0], min_prior_gain=0.12) is not None
+
+    # Steady large-cap 60-bar advance (+17.6% over 60 bars, only ~7.5% in last 25 bars) -> passes
+    steady_pre = [85.0 + 15.0 * (i / 59.0) for i in range(60)]
+    assert _cup_detect(steady_pre + _CUP_BODY + _CUP_HANDLE + [102.0]) is not None
 
 
 def test_cup_and_handle_bare_breakout_score_stays_below_threshold() -> None:
@@ -693,12 +698,15 @@ def test_cup_and_handle_intraday_volume_projection() -> None:
     ) is None
     assert not any("장중 거래량 보정" in n for n in sink["notes"])
 
-    # 09:10 KST: inside the opening grace window -> volume verdict withheld
-    sink = {"conditions": [], "notes": []}
-    assert algo.evaluate_entry(
-        "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 9, 10, tzinfo=KST)}
-    ) is None
-    assert any(c.name == "거래량 배수" and not c.passed and "판정 보류" in c.desc for c in sink["conditions"])
+    # 09:00 / 09:10 KST: inside the opening grace window -> volume verdict withheld without projecting an inflated ratio
+    for minute in (0, 10):
+        sink = {"conditions": [], "notes": []}
+        assert algo.evaluate_entry(
+            "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 9, minute, tzinfo=KST)}
+        ) is None
+        assert any("장 초반 유예" in n for n in sink["notes"])
+        vol_cond = next(c for c in sink["conditions"] if c.name == "거래량 배수")
+        assert not vol_cond.passed and "판정 보류" in vol_cond.desc and vol_cond.value == 0.5
 
     # Last bar is yesterday's completed candle during today's session -> no projection applied
     sink = {"conditions": [], "notes": []}
@@ -707,3 +715,76 @@ def test_cup_and_handle_intraday_volume_projection() -> None:
         extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST)},
     )
     assert not any("장중 거래량 보정" in n for n in sink["notes"])
+
+
+def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeypatch) -> None:
+    """Yesterday's forming-handle stock is promoted to Stage 2 live quote during regular hours and triggers BUY on breakout."""
+    from datetime import datetime
+
+    from core.context import UserContext, UserCredentials
+    from core.data.market_data_provider import HybridMarketDataProvider
+    from core.execution.runner import run_kr_screening
+    from core.market_calendar import KST
+    from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+
+    algo = default_registry.require("kr_cup_and_handle")
+    yesterday_closes = _CUP_PRE + _CUP_BODY + _CUP_HANDLE  # ends at 99.0 (< pivot 100.0), near_pivot
+    yesterday_df = _cup_raw_df(yesterday_closes, last_vol=1000.0, end_date=date(2026, 12, 14))
+    flat_df = _cup_raw_df([100.0] * len(yesterday_closes), last_vol=1000.0, end_date=date(2026, 12, 14))
+
+    # Direct unit check: promoted at 10:00 KST, NOT promoted during 09:10 grace or 17:00 after-hours
+    for hour, minute, expect_promote in [(10, 0, True), (9, 10, False), (17, 0, False)]:
+        extra = {"allow_stage2_candidate": True, "now": datetime(2026, 12, 15, hour, minute, tzinfo=KST), "diagnostics": {"conditions": [], "notes": []}}
+        assert algo.evaluate_entry("005930", yesterday_df, extra=extra) is None
+        assert bool(extra.get("stage2_candidate", False)) is expect_promote
+
+    # End-to-end runner test: Stage 1 has yesterday's candle; Stage 2 stitches 10:00 KST breakout quote ONLY for the pattern stock
+    session_dt = datetime(2026, 12, 15, 10, 0, tzinfo=KST)
+    monkeypatch.setattr("core.execution.runner.is_market_regular_session_open", lambda mkt, **_kw: True)
+    monkeypatch.setattr(
+        "core.algorithms.kr_cup_and_handle.regular_session_elapsed_minutes",
+        lambda mkt, dt=None, **_kw: (60.0, 390.0),
+    )
+    monkeypatch.setattr(
+        "core.algorithms.kr_cup_and_handle.market_now",
+        lambda mkt, dt=None: session_dt,
+    )
+
+    live_calls: list[str] = []
+
+    class _StubProvider:
+        kis_client = object()
+        fundamental_provider = None
+        fundamental_status = ""
+
+        def get_batch_daily_ohlcv(self, symbols, market="KR", progress_callback=None):
+            return {"005930": yesterday_df.copy(), "000660": flat_df.copy()}
+
+        def get_live_quote(self, symbol, market="KR"):
+            live_calls.append(symbol)
+            return {"price": 102.0, "open": 99.5, "high": 102.5, "low": 99.0, "volume": 500.0}
+
+        def stitch_live_quote_if_applicable(self, df, quote, market="KR"):
+            return HybridMarketDataProvider.stitch_live_quote(df, quote, today_str="2026-12-15")
+
+    ctx = UserContext(
+        user_id="test_stage2",
+        sheet_id="sheet_stage2",
+        credentials=UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01"),
+    )
+    sheet = UserSheetManager(ctx, InMemorySheetBackend("sheet_stage2"))
+    sheet.ensure_schema()
+    res = run_kr_screening(
+        ctx=ctx,
+        sheet_manager=sheet,
+        data_provider=_StubProvider(),
+        universe_symbols=["005930", "000660"],
+        include_live_quotes_for_candidates=True,
+        selected_algo_ids=["kr_cup_and_handle"],
+    )
+    assert live_calls == ["005930"]  # flat stock 000660 never wasted a KIS API call
+    assert len(res["buy"]) == 1
+    assert res["buy"][0].symbol == "005930"
+    assert res["buy"][0].price == 102.0
+    assert "장중 예상" in res["buy"][0].reason_text
+

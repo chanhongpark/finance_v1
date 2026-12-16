@@ -16,7 +16,7 @@ from core.data.market_data_provider import HybridMarketDataProvider
 from core.execution.order_service import ExecutionOutcome, OrderService
 from core.ledger.models import AuditRecord, LotStatus, PendingOrderStatus, utc_now_iso
 from core.ledger.reconciler import ReconciliationReport, reconcile_holdings
-from core.market_calendar import market_now
+from core.market_calendar import is_market_regular_session_open, market_now
 from core.notifier.telegram import TelegramNotifier
 from core.risk.risk_manager import RiskManager
 from core.sheets.user_sheet_manager import UserSheetManager
@@ -155,12 +155,16 @@ def _run_market_screening(
     # Per (symbol, algo_id) evaluation trace for the screening report (shown even with no signal)
     diag_map: Dict[tuple, Dict[str, Any]] = {}
     live_stitched: set = set()
+    allow_live_stage2 = bool(include_live_quotes_for_candidates and data_provider.kis_client is not None)
+    allow_stage2_pre_candidates = allow_live_stage2 and is_market_regular_session_open(mkt_str)
 
-    def _evaluate(sym: str, df: Any, algo: Any, phase: str) -> Optional[Signal]:
+    def _evaluate(sym: str, df: Any, algo: Any, phase: str) -> tuple[Optional[Signal], bool]:
         params = algo_configs.get(algo.id, {}).get("params", {})
         sink: Dict[str, Any] = {"conditions": [], "notes": []}
         extra = _entry_extra(sym, algo.id)
         extra["diagnostics"] = sink
+        if phase == "daily" and allow_stage2_pre_candidates:
+            extra["allow_stage2_candidate"] = True
         try:
             sig = algo.evaluate_entry(sym, df, params=params, extra=extra)
             error = ""
@@ -182,7 +186,7 @@ def _run_market_screening(
                 {"price": sig.price, "qty": sig.qty, "score": sig.score, "reason": sig.reason_text} if sig is not None else None
             ),
         }
-        return sig
+        return sig, bool(extra.get("stage2_candidate", False))
 
     total_universe = len(norm_universe)
     _emit(0.55, f"2/3 단계 · 알고리즘 1차 평가 중 (0/{total_universe}종목)")
@@ -190,11 +194,13 @@ def _run_market_screening(
         df = ohlcv_map.get(sym)
         if df is not None and not df.empty:
             for algo in algos:
-                sig = _evaluate(sym, df, algo, "daily")
+                sig, promote_stage2 = _evaluate(sym, df, algo, "daily")
                 if sig is not None:
                     stage1_buy_signals.append(sig)
                     if sym not in stage1_candidate_symbols:
                         stage1_candidate_symbols.append(sym)
+                elif promote_stage2 and sym not in stage1_candidate_symbols:
+                    stage1_candidate_symbols.append(sym)
         _emit(
             0.55 + 0.30 * (idx / max(1, total_universe)),
             f"2/3 단계 · 알고리즘 1차 평가 중 ({idx}/{total_universe}종목 · 후보 {len(stage1_candidate_symbols)}종목)",
@@ -258,7 +264,7 @@ def _run_market_screening(
             if df is None or df.empty:
                 continue
             for algo in algos:
-                sig = _evaluate(sym, df, algo, "live" if sym in live_stitched else "daily")
+                sig, _ = _evaluate(sym, df, algo, "live" if sym in live_stitched else "daily")
                 if sig is not None:
                     buy_signals.append(sig)
     else:

@@ -228,8 +228,9 @@ def detect_cup_and_handle(
     vol_breakout_mult: float = 1.3,
     peak_order: int = 3,
     overhead_lookback: int = 25,
+    prior_gain_lookback: int = 60,
     max_handle_overshoot: float = 0.03,
-    min_prior_gain: float = 0.20,
+    min_prior_gain: float = 0.15,
     min_handle_depth: float = 0.02,
     min_bottom_ratio: float = 0.40,
     curr_vol_fraction: float = 1.0,
@@ -240,11 +241,12 @@ def detect_cup_and_handle(
     Guards against common false-positive failure modes:
     - Both left rim (p1) and right rim (p2) must be genuine local peaks, never window boundaries.
     - Left rim (p1) must not sit below higher overhead resistance in the preceding `overhead_lookback` bars,
-      and must top an advance of at least `min_prior_gain`.
+      and must top an advance of at least `min_prior_gain` over the preceding `prior_gain_lookback` bars
+      (default 60 bars ≈ 3 months, so steady large-cap uptrends qualify while flat/declining bases do not).
     - No bar inside the cup may exceed `max(p1, p2) * 1.02` (prevents cherry-picking a mid-decline point).
     - U-shaped bottom: at least `min_bottom_ratio` of cup bars must have lows in the lower third of the cup depth
       (a straight-line V puts ~33% there), so sharp V-reversals are rejected.
-    - Handle highs must stay within `p2 * (1 + max_handle_overshoot)`, no handle close may exceed `p2`
+    - Handle highs must stay within `p2 * (1 + max_handle_overshoot)`, no handle close may reach/exceed `p2`
       (that would be an earlier breakout, not a handle), and the handle must pull back at least `min_handle_depth`.
 
     `curr_vol_fraction` is the expected share of the full-session volume already traded in the last bar
@@ -318,9 +320,9 @@ def detect_cup_and_handle(
         if handle_high > p2_price * (1.0 + max_handle_overshoot):
             continue
 
-        # A handle close above p2 means price already broke out earlier; the bar we are on is a follow-through,
-        # not the first breakout (prevents re-flagging the day after a breakout with a shifted pivot).
-        if float(np.max(close[actual_p2_idx + 1:curr_idx])) > p2_price:
+        # A handle close at/above p2 means price already broke out earlier; the bar we are on is a follow-through,
+        # not the first breakout (matches `is_breakout = curr_price >= pivot_price`).
+        if float(np.max(close[actual_p2_idx + 1:curr_idx])) >= p2_price:
             continue
 
         handle_depth = (p2_price - handle_low) / p2_price
@@ -339,15 +341,17 @@ def detect_cup_and_handle(
             if p1_price <= 0:
                 continue
 
-            # Overhead resistance & prior uptrend check before p1:
-            # p1 must be the top of the preceding advance (no materially higher peak in the lookback window).
-            pre_start = max(0, p1_idx - max(1, int(overhead_lookback)))
-            if p1_idx <= pre_start:
+            # Overhead resistance check before p1:
+            # p1 must be the top of the recent advance (no materially higher peak in `overhead_lookback` bars).
+            overhead_start = max(0, p1_idx - max(1, int(overhead_lookback)))
+            if p1_idx <= overhead_start:
                 continue
-            pre_high = float(np.max(high[pre_start:p1_idx]))
+            pre_high = float(np.max(high[overhead_start:p1_idx]))
             if pre_high > p1_price * 1.02:
                 continue
-            pre_low = float(np.min(low[pre_start:p1_idx]))
+            # Prior uptrend check over a wider lookback (default 60 bars ≈ 3 months) so steady large-cap advances qualify.
+            gain_start = max(0, p1_idx - max(1, int(prior_gain_lookback)))
+            pre_low = float(np.min(low[gain_start:p1_idx]))
             pre_gain = (p1_price - pre_low) / max(1e-5, pre_low)
             if pre_gain < float(min_prior_gain):
                 continue
@@ -399,7 +403,7 @@ def detect_cup_and_handle(
             vol_confirmed = vol_ratio >= vol_breakout_mult
 
             # Base 45: a bare volume-confirmed breakout (45+15=60) stays below the default buy threshold (65),
-            # so at least one quality trait (tight rims, handle volume dry-up, strong volume, trend) is required.
+            # so at least one quality trait (tight rims, handle volume dry-up, deep U-bottom, strong volume) is required.
             score = 45
             if rim_diff <= 0.03:
                 score += 10

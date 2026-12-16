@@ -41,7 +41,7 @@ def _shared_param_specs() -> List[ParamSpec]:
         ParamSpec("max_cup_depth", "컵 최대 깊이", "float", 0.38, "좌측 고점 대비 최대 하락률", 0.15, 0.60, 0.01),
         ParamSpec("min_handle_depth", "핸들 최소 조정폭", "float", 0.02, "우측 고점 대비 핸들 최소 하락률 (평평한 횡보 제외)", 0.0, 0.10, 0.005),
         ParamSpec("min_bottom_ratio", "U자 바닥 비율", "float", 0.40, "컵 하단 1/3 구간에 머문 봉 비율 하한 (직선 V자 ≈ 0.33)", 0.20, 0.70, 0.05),
-        ParamSpec("min_prior_gain", "선행 상승률", "float", 0.20, "좌측 고점 이전 25봉 내 최소 상승률", 0.05, 0.60, 0.01),
+        ParamSpec("min_prior_gain", "선행 상승률", "float", 0.15, "좌측 고점 이전 60봉(약 3개월) 내 최소 상승률", 0.05, 0.60, 0.01),
         ParamSpec("vol_breakout_mult", "돌파 거래량 배수", "float", 1.3, "20일 평균 거래량 대비 돌파 최소 배수", 1.0, 4.0, 0.1),
         ParamSpec("intraday_grace_minutes", "장 초반 거래량 판정 유예(분)", "int", 30, "정규장 시작 후 이 시간 전에는 장중 예상 거래량이 불안정하므로 돌파 판정 보류", 0, 120, 5),
         ParamSpec("max_chase_pct", "돌파 추격 상한", "float", 0.05, "피봇 대비 현재가 최대 상승률 (초과 시 추격 매수 제외)", 0.01, 0.15, 0.005),
@@ -120,18 +120,28 @@ class KRCupAndHandleAlgorithm(Algorithm):
 
         # Time-of-day volume correction: a live (stitched) candle carries only the volume traded so far,
         # so project it to a full-session estimate before comparing with the 20-day average.
+        # During the opening grace window, skip projection so diagnostics don't display a wildly inflated ratio.
         intraday = self._intraday_volume_state(df, (extra or {}).get("now"))
         grace_min = max(0, int(p["intraday_grace_minutes"]))
         in_grace = intraday is not None and intraday["elapsed_min"] < grace_min
-        vol_fraction = intraday["fraction"] if intraday is not None else 1.0
+        vol_fraction = intraday["fraction"] if (intraday is not None and not in_grace) else 1.0
         if intraday is not None:
-            self._diag(
-                extra,
-                note=(
-                    f"장중 거래량 보정: 정규장 {intraday['elapsed_min']:.0f}/{intraday['total_min']:.0f}분 경과 · "
-                    f"예상 누적 비율 {vol_fraction * 100:.0f}% → 예상 일 거래량 기준 판정"
-                ),
-            )
+            if in_grace:
+                self._diag(
+                    extra,
+                    note=(
+                        f"장 초반 유예: 정규장 {intraday['elapsed_min']:.0f}/{intraday['total_min']:.0f}분 경과 "
+                        f"(< {grace_min}분) → 거래량 판정 보류"
+                    ),
+                )
+            else:
+                self._diag(
+                    extra,
+                    note=(
+                        f"장중 거래량 보정: 정규장 {intraday['elapsed_min']:.0f}/{intraday['total_min']:.0f}분 경과 · "
+                        f"예상 누적 비율 {vol_fraction * 100:.0f}% → 예상 일 거래량 기준 판정"
+                    ),
+                )
 
         pattern = detect_cup_and_handle(
             df=df,
@@ -236,6 +246,20 @@ class KRCupAndHandleAlgorithm(Algorithm):
         )
         self._diag(extra, *conditions)
         if not all(c.passed for c in conditions):
+            # Stage 1 evaluates yesterday's completed candle, so a stock in `forming_handle` / `near_pivot`
+            # may break out intraday today. Promote it to Stage 2 (KIS live quote + intraday volume projection)
+            # once the regular session is past the opening grace window.
+            if (
+                extra is not None
+                and extra.get("allow_stage2_candidate")
+                and intraday is None
+                and not is_breakout
+                and dd_from_high <= max_dd + 0.05
+            ):
+                session = regular_session_elapsed_minutes(self.market.value, dt=extra.get("now"))
+                if session is not None and session[0] >= grace_min:
+                    extra["stage2_candidate"] = True
+                    self._diag(extra, note="장중 돌파 대기 후보 → Stage 2 실시간 시세 점검 대상 승격")
             return None
 
         score = float(pattern["score"])
