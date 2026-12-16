@@ -503,18 +503,31 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
     assert mode_wknd == ""
     assert str(loaded_wknd["date"].iloc[-1])[:10] == "2026-12-10"
 
-    # 4. Quote returns None & item.live is True (newer date) -> falls back to item["last_close"]
+    # 4. Quote returns None & item.live is True (newer date):
+    #    within the opening 5 minutes (no volume required) -> falls back to item["last_close"]
     provider_none = HybridMarketDataProvider(cache=cache, kis_client=_FakeKIS(None))
     loaded_fb, mode_fb = _load_symbol_ohlcv_on_demand(
         provider_none,
         "005930",
         "KR",
         {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 11200.0},
-        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+        now=datetime(2026, 12, 16, 9, 2, tzinfo=KST),
     )
     assert mode_fb == ""
     assert str(loaded_fb["date"].iloc[-1])[:10] == "2026-12-16"
     assert float(loaded_fb["close"].iloc[-1]) == 11200.0
+
+    # 4b. Same at 10:00 (>= 5 min, volume required): the volume-less snapshot must not become a flat
+    #     synthetic candle (halted stock + KIS failure/backoff), so the fallback is skipped
+    loaded_fb10, mode_fb10 = _load_symbol_ohlcv_on_demand(
+        provider_none,
+        "005930",
+        "KR",
+        {"symbol": "005930", "live": True, "last_date": "2026-12-16", "last_close": 11200.0},
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+    )
+    assert mode_fb10 == ""
+    assert str(loaded_fb10["date"].iloc[-1])[:10] == "2026-12-10"
 
     # 5. Non-numeric last_close ("N/A") in fallback path must NOT raise ValueError
     loaded_bad, mode_bad = _load_symbol_ohlcv_on_demand(
@@ -595,12 +608,19 @@ def test_load_symbol_ohlcv_on_demand_stitches_live_quote_when_session_open(tmp_p
         assert float(loaded_older["close"].iloc[-1]) == 10900.0
         assert len(loaded_older) == len(hist)
 
-    # 9. Price-only dashboard stitch (no "volume" key) at 10:00 KST still stitches, while explicit volume=0 is rejected
+    # 9. Price-only dashboard stitch (no "volume" key) at 10:00 KST stitches only with the explicit opt-in,
+    #    while explicit volume=0 is rejected
     price_only = provider.stitch_live_quote_if_applicable(
-        hist, {"price": 11300.0}, market="KR", now=datetime(2026, 12, 16, 10, 0, tzinfo=KST)
+        hist, {"price": 11300.0}, market="KR", now=datetime(2026, 12, 16, 10, 0, tzinfo=KST),
+        allow_missing_volume=True,
     )
     assert str(price_only["date"].iloc[-1])[:10] == "2026-12-16"
     assert float(price_only["close"].iloc[-1]) == 11300.0
+    # Default (runner / popup / get_daily_ohlcv rule): a missing volume key counts as 0 -> no synthetic bar
+    price_only_strict = provider.stitch_live_quote_if_applicable(
+        hist, {"price": 11300.0}, market="KR", now=datetime(2026, 12, 16, 10, 0, tzinfo=KST)
+    )
+    assert str(price_only_strict["date"].iloc[-1])[:10] == "2026-12-10"
 
     explicit_zero = provider.stitch_live_quote_if_applicable(
         hist, {"price": 11300.0, "volume": 0}, market="KR", now=datetime(2026, 12, 16, 10, 0, tzinfo=KST)

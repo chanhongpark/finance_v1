@@ -255,6 +255,7 @@ def _load_symbol_ohlcv_on_demand(
     norm = normalize_ohlcv(df)
     stitch_mode = ""
     plan_mode = ""
+    require_vol = False
     rejected_zero_vol = False
     plan_fn = getattr(data_provider, "resolve_live_stitch_plan", None)
     quote_fn = getattr(data_provider, "get_live_quote", None)
@@ -262,7 +263,6 @@ def _load_symbol_ohlcv_on_demand(
     if getattr(data_provider, "kis_client", None) is not None:
         if callable(plan_fn) and callable(quote_fn) and callable(stitch_fn):
             stitch_day: Optional[str] = None
-            require_vol = False
             try:
                 stitch_day, require_vol, plan_mode = plan_fn(norm, market=market, now=now)
             except Exception as exc:
@@ -336,7 +336,10 @@ def _load_symbol_ohlcv_on_demand(
         else:
             logger.debug("Data provider %s does not expose resolve_live_stitch_plan/get_live_quote", type(data_provider).__name__)
 
-    if not stitch_mode and not rejected_zero_vol and plan_mode != "post_close":
+    # The fallback snapshot carries no volume, so apply the same strict rule as `quote_passes_volume_rule`
+    # without `allow_missing_volume`: skip it whenever the live plan requires volume (post-close gap fill,
+    # or >= 5 minutes into the regular session) so a halted stock never gets a flat synthetic candle.
+    if not stitch_mode and not rejected_zero_vol and plan_mode != "post_close" and not require_vol:
         last_close = _safe_positive_float(item.get("last_close"))
         last_date = str(item.get("last_date") or "").strip()[:10]
         cache_last_date = str(norm["date"].iloc[-1])[:10] if (not norm.empty and "date" in norm.columns) else ""

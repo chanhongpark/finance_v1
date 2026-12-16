@@ -371,6 +371,10 @@ def _render_live_price_section_body(
             entry = {
                 "price": price,
                 "volume": quote.get("volume") if isinstance(quote, dict) else None,
+                # Keep the day range so a post-close gap-fill bar is not a flat O=H=L=C candle.
+                "open": quote.get("open") if isinstance(quote, dict) else None,
+                "high": quote.get("high") if isinstance(quote, dict) else None,
+                "low": quote.get("low") if isinstance(quote, dict) else None,
                 "day_change": day_change,
                 "day_change_pct": day_change_pct,
                 "fetched_at": now,
@@ -388,7 +392,9 @@ def _render_live_price_section_body(
             raw_cached = price_cache.get(key)
             cached = raw_cached if isinstance(raw_cached, dict) else None
             if cached is not None:
-                live_quotes[key] = cached
+                # Fallback to a previous fetch (possibly an intraday quote from before the close): show its
+                # price, but flag it so guidance never stitches it as today's bar with its stale volume/range.
+                live_quotes[key] = {**cached, "is_fallback": True}
             elif isinstance(raw_cached, tuple) and raw_cached:
                 live_quotes[key] = {"price": float(raw_cached[0] or 0.0), "day_change": None, "day_change_pct": None}
             else:
@@ -496,7 +502,9 @@ def _render_market_section(
                 algo_configs=algo_configs,
                 global_hard_stop_loss_pct=global_hard_stop_loss_pct,
                 cached_df=cached_df,
-                current_volume=q_info.get("volume"),
+                # Only a quote fetched for the current session/bucket may carry volume & day range into the
+                # stitch; a fallback entry stays price-only (allowed intraday, rejected as a post-close close).
+                live_quote=None if q_info.get("is_fallback") else q_info,
             )
 
             def _open_lot_order(target_lot, target_metrics=metrics, target_price=curr_price) -> None:

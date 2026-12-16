@@ -293,3 +293,77 @@ def test_compute_lot_guidance_with_status_all_algorithms():
     assert st_man_sl == ("🚨 공통 강제손절 도달", "danger")
     _, st_man_ok = compute_lot_guidance_with_status(man_lot, 100_000.0, 95_000.0, {}, global_hard_stop_loss_pct=-0.15)
     assert st_man_ok == ("🔵 보유 유지", "neutral")
+
+
+def _guidance_hist_df():
+    import pandas as pd
+
+    dates = pd.bdate_range(end="2026-12-15", periods=30)
+    return pd.DataFrame(
+        {
+            "date": [d.strftime("%Y-%m-%d") for d in dates],
+            "open": 70000.0, "high": 71000.0, "low": 69000.0, "close": 70000.0, "volume": 1000.0,
+        }
+    )
+
+
+def test_dashboard_stitch_keeps_quote_range_and_rejects_price_only_post_close(monkeypatch):
+    """Post-close gap fill keeps the KIS day range; a price-only/fallback quote never becomes today's close."""
+    from core.data.market_data_provider import HybridMarketDataProvider
+    from ui.components.responsive_cards import _stitch_live_price_for_indicators
+
+    hist = _guidance_hist_df()
+    monkeypatch.setattr(
+        HybridMarketDataProvider,
+        "resolve_live_stitch_plan",
+        lambda self, df, market="KR", now=None: ("2026-12-16", True, "post_close"),
+    )
+
+    # Fresh quote with day range + volume -> real O/H/L carried into the new bar (not O=H=L=C)
+    fresh = {"price": 71000.0, "open": 70000.0, "high": 72000.0, "low": 69000.0, "volume": 1_200_000.0}
+    out = _stitch_live_price_for_indicators(hist, 71000.0, "KR", live_quote=fresh)
+    last = out.iloc[-1]
+    assert str(last["date"])[:10] == "2026-12-16"
+    assert (last["open"], last["high"], last["low"], last["close"]) == (70000.0, 72000.0, 69000.0, 71000.0)
+    assert float(last["volume"]) == 1_200_000.0
+
+    # Price-only (fallback entry passes live_quote=None) -> rejected as a post-close closing bar
+    stale = _stitch_live_price_for_indicators(hist, 70500.0, "KR", live_quote=None)
+    assert str(stale["date"].iloc[-1])[:10] == "2026-12-15"
+
+
+def test_dashboard_stitch_price_only_allowed_intraday_but_zero_volume_rejected(monkeypatch):
+    from core.data.market_data_provider import HybridMarketDataProvider
+    from ui.components.responsive_cards import _stitch_live_price_for_indicators
+
+    hist = _guidance_hist_df()
+    monkeypatch.setattr(
+        HybridMarketDataProvider,
+        "resolve_live_stitch_plan",
+        lambda self, df, market="KR", now=None: ("2026-12-16", True, "intraday"),
+    )
+    # Price-only (volume unknown) still tracks today's price intraday for the dashboard
+    out = _stitch_live_price_for_indicators(hist, 71500.0, "KR")
+    assert str(out["date"].iloc[-1])[:10] == "2026-12-16"
+    assert float(out["close"].iloc[-1]) == 71500.0
+    # Explicit zero volume (halted stock) -> no flat synthetic candle
+    halted = _stitch_live_price_for_indicators(hist, 70000.0, "KR", live_quote={"price": 70000.0, "volume": 0})
+    assert str(halted["date"].iloc[-1])[:10] == "2026-12-15"
+
+
+def test_compute_lot_guidance_forwards_live_quote(monkeypatch):
+    """The list-only wrapper must pass volume/quote through like compute_lot_guidance_with_status."""
+    import ui.components.responsive_cards as rc
+
+    captured = {}
+
+    def _fake_with_status(**kwargs):
+        captured.update(kwargs)
+        return ["x"], None
+
+    monkeypatch.setattr(rc, "compute_lot_guidance_with_status", _fake_with_status)
+    quote = {"price": 1.0, "volume": 5.0}
+    assert rc.compute_lot_guidance(
+        lot=None, avg_price=1.0, current_price=1.0, algo_configs={}, current_volume=5.0, live_quote=quote
+    ) == ["x"]
+    assert captured["current_volume"] == 5.0 and captured["live_quote"] is quote

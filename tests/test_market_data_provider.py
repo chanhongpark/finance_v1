@@ -372,3 +372,27 @@ def test_krx_special_holidays_and_suspended_stock_post_close_skip(tmp_path: Path
     out = provider.stitch_live_quote_if_applicable(base_df, suspended_quote, market="KR", now=post_close_kst)
     assert len(out) == len(base_df)
     assert out["Date"].iloc[-1] == "2026-11-17"
+
+
+def test_get_daily_ohlcv_evaluates_stitch_plan_at_stitch_time(tmp_path, monkeypatch) -> None:
+    """A live caller (now=None) must have its stitch plan evaluated at stitch time, not at function start."""
+    import pandas as pd
+
+    from core.data.cache_store import SharedMarketCache
+    from core.data.market_data_provider import HybridMarketDataProvider
+
+    hist = pd.DataFrame(
+        [{"date": "2026-12-15", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0}]
+    )
+    provider = HybridMarketDataProvider(
+        cache=SharedMarketCache(shared_dir=tmp_path), kis_client=None, fdr_reader=lambda *a, **k: hist
+    )
+    seen = []
+
+    def _plan(self, df, market="KR", now=None):
+        seen.append(now)
+        return None, False, ""
+
+    monkeypatch.setattr(HybridMarketDataProvider, "resolve_live_stitch_plan", _plan)
+    provider.get_daily_ohlcv("005930", market="KR", lookback_days=30, include_live_quote=True)
+    assert seen == [None]

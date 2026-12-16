@@ -469,7 +469,9 @@ class HybridMarketDataProvider:
             if as_of is not None:
                 stitch_day, require_vol, mode = as_of.strftime("%Y-%m-%d"), False, "intraday"
             else:
-                stitch_day, require_vol, mode = self.resolve_live_stitch_plan(df, market=mkt, now=local_now)
+                # Pass the caller's `now` (None for live callers) so the plan is evaluated at stitch time,
+                # after the FDR fetch/cache write, not at the function's start (`local_now`).
+                stitch_day, require_vol, mode = self.resolve_live_stitch_plan(df, market=mkt, now=now)
             if stitch_day is not None:
                 live_quote = self.get_live_quote(fetch_sym, market=mkt)
                 if live_quote and self.quote_passes_volume_rule(live_quote, require_vol, mode):
@@ -655,21 +657,30 @@ class HybridMarketDataProvider:
         return stitch_day, require_vol, mode
 
     @staticmethod
-    def quote_passes_volume_rule(live_quote: Dict[str, Any], require_vol: bool, mode: str) -> bool:
+    def quote_passes_volume_rule(
+        live_quote: Dict[str, Any],
+        require_vol: bool,
+        mode: str,
+        *,
+        allow_missing_volume: bool = False,
+    ) -> bool:
         """
         Single source of truth for the live-stitch volume guard across all paths
         (`get_daily_ohlcv`, `stitch_live_quote_if_applicable`, `stitch_live_quote_on_demand`, and UI popups):
         - When `require_vol` is False (e.g. first 5 minutes of regular session): always passes.
-        - On `post_close` gap fills: strictly requires `volume > 0`.
-        - On `intraday` (>= 5 min elapsed): rejects explicit `volume <= 0` (halted stocks), while allowing
-          price-only dicts that omit the `"volume"` key.
+        - On `post_close` gap fills: strictly requires `volume > 0` (a missing key counts as 0).
+        - On `intraday` (>= 5 min elapsed): requires `volume > 0` so halted stocks get no flat synthetic
+          candle. A missing `"volume"` key counts as 0 unless the caller opts in with
+          `allow_missing_volume=True` (dashboard price-only fallback, where volume is genuinely unknown).
         """
         if not require_vol:
             return True
         vol = float(live_quote.get("volume", 0.0) or 0.0)
         if mode == "post_close":
             return vol > 0
-        return ("volume" not in live_quote) or (vol > 0)
+        if allow_missing_volume and "volume" not in live_quote:
+            return True
+        return vol > 0
 
     def stitch_live_quote_if_applicable(
         self,
@@ -679,11 +690,13 @@ class HybridMarketDataProvider:
         *,
         as_of: Optional[date] = None,
         now: Optional[datetime] = None,
+        allow_missing_volume: bool = False,
     ) -> pd.DataFrame:
         """
         Stitch a KIS live quote onto `df` ONLY when it represents a valid session candle.
         Never adds a fake candle on pre-market, weekends, or market holidays.
-        Uses `quote_passes_volume_rule` for consistent volume enforcement across all paths.
+        Uses `quote_passes_volume_rule` for consistent volume enforcement across all paths;
+        `allow_missing_volume=True` lets a price-only quote (no `"volume"` key) stitch intraday.
         """
         if not live_quote or float(live_quote.get("price", 0.0) or 0.0) <= 0:
             return df
@@ -693,7 +706,9 @@ class HybridMarketDataProvider:
             stitch_day, require_vol, mode = self.resolve_live_stitch_plan(df, market=market, now=now)
         if stitch_day is None:
             return df
-        if not self.quote_passes_volume_rule(live_quote, require_vol, mode):
+        if not self.quote_passes_volume_rule(
+            live_quote, require_vol, mode, allow_missing_volume=allow_missing_volume
+        ):
             return df
         return self.stitch_live_quote(df, live_quote, today_str=stitch_day)
 
