@@ -873,3 +873,70 @@ def test_us_pending_order_session_date_holidays_and_daytime_0400_et_expiry(tmp_p
     svc.sync_pending_orders(markets=["US"])
     refreshed = next(p for p in sheet.load_pending_orders(use_cache=False) if p.order_no == "20001")
     assert refreshed.status == PendingOrderStatus.EXPIRED
+
+
+def test_kis_paged_get_preserves_ctx_padding_and_retries_sydb0050(tmp_path, monkeypatch):
+    from core.kis.client import KISClient
+
+    ctx = UserContext(
+        "u_paged",
+        UserCredentials(kis_app_key="k", kis_app_secret="s", kis_account_no="12345678-01", is_mock=False),
+        "sheet_paged",
+        base_data_dir=tmp_path / "data_paged",
+    )
+    client = KISClient(ctx, calls_per_second=100.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+
+    seen_calls: list[tuple[str, str, str]] = []
+    padded_fk = "FK200_KEY   "
+    padded_nk = "NK200_KEY   "
+    responses = [
+        # Attempt 1, page 1 -> returns padded continuation keys
+        ({"tr_cont": "M"}, {"rt_cd": "0", "output": [{"id": 1}], "ctx_area_fk200": padded_fk, "ctx_area_nk200": padded_nk}),
+        # Attempt 1, page 2 -> KIS SYDB0050 snapshot drift error
+        ({}, {"rt_cd": "1", "msg_cd": "SYDB0050", "msg1": "조회이후에 자료가 변경되었습니다.(다시 조회하세요)"}),
+        # Attempt 2, page 1 -> succeeds
+        ({"tr_cont": "M"}, {"rt_cd": "0", "output": [{"id": 10}], "ctx_area_fk200": padded_fk, "ctx_area_nk200": padded_nk}),
+        # Attempt 2, page 2 -> final page
+        ({"tr_cont": "D"}, {"rt_cd": "0", "output": [{"id": 20}], "ctx_area_fk200": "", "ctx_area_nk200": ""}),
+    ]
+
+    class FakeResp:
+        def __init__(self, headers: dict, payload: dict) -> None:
+            self.headers = headers
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        seen_calls.append(
+            (
+                str((headers or {}).get("tr_cont", "")),
+                str((params or {}).get("CTX_AREA_FK200", "")),
+                str((params or {}).get("CTX_AREA_NK200", "")),
+            )
+        )
+        hdrs, payload = responses.pop(0)
+        return FakeResp(hdrs, payload)
+
+    monkeypatch.setattr(client._session, "get", fake_get)
+    rows, _ = client._paged_get(
+        url="https://example.com/inquire-ccnl",
+        tr_id="TTTS3035R",
+        params={"CTX_AREA_FK200": "", "CTX_AREA_NK200": ""},
+        ctx_keys=("CTX_AREA_FK200", "CTX_AREA_NK200"),
+        out_key="output",
+    )
+
+    assert rows == [{"id": 10}, {"id": 20}]
+    # Page 2 calls received unstripped padded keys; retry reset tr_cont and keys to ""
+    assert seen_calls == [
+        ("", "", ""),
+        ("N", padded_fk, padded_nk),
+        ("", "", ""),
+        ("N", padded_fk, padded_nk),
+    ]

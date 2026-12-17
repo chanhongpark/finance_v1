@@ -234,39 +234,59 @@ class KISClient:
         ctx_keys: Tuple[str, str],
         out_key: str,
         max_pages: int = KIS_MAX_PAGES,
+        max_snapshot_retries: int = 2,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         GET with KIS continuation paging (response header tr_cont F/M -> request again with tr_cont=N
         and CTX_AREA_FK/NK from the body). Returns (all rows of `out_key`, first-page body).
+        Preserves raw CTX_AREA_FK/NK padding and retries from page 1 on KIS SYDB0050 snapshot drift.
         Raises instead of silently truncating when the page limit is exceeded.
         """
-        req_params = dict(params)
-        tr_cont = ""
-        rows: List[Dict[str, Any]] = []
-        first_body: Dict[str, Any] = {}
         fk, nk = ctx_keys
-        for page in range(max_pages):
-            self.rate_limiter.acquire()
-            headers = self._headers(tr_id)
-            headers["tr_cont"] = tr_cont
-            resp = self._http_get(url, headers=headers, params=req_params, timeout=self.timeout)
-            resp.raise_for_status()
-            body = resp.json()
-            if body.get("rt_cd") not in (None, "0"):
-                raise RuntimeError(f"KIS {tr_id} error ({body.get('msg_cd', '')}): {body.get('msg1', '')}")
-            if page == 0:
-                first_body = body
-            rows.extend(body.get(out_key, []) or [])
-            resp_headers = getattr(resp, "headers", None) or {}
-            cont = str(resp_headers.get("tr_cont", "") or "").strip().upper()
-            next_fk = str(body.get(fk.lower(), "") or "").strip()
-            next_nk = str(body.get(nk.lower(), "") or "").strip()
-            if cont not in {"F", "M"} or not (next_fk or next_nk):
-                return rows, first_body
-            req_params[fk] = next_fk
-            req_params[nk] = next_nk
-            tr_cont = "N"
-        raise RuntimeError(f"KIS {tr_id} pagination exceeded {max_pages} pages; refusing truncated result")
+        for attempt in range(max_snapshot_retries + 1):
+            req_params = dict(params)
+            tr_cont = ""
+            rows: List[Dict[str, Any]] = []
+            first_body: Dict[str, Any] = {}
+            retry_from_start = False
+            for page in range(max_pages):
+                self.rate_limiter.acquire()
+                headers = self._headers(tr_id)
+                headers["tr_cont"] = tr_cont
+                resp = self._http_get(url, headers=headers, params=req_params, timeout=self.timeout)
+                resp.raise_for_status()
+                body = resp.json()
+                if body.get("rt_cd") not in (None, "0"):
+                    msg_cd = str(body.get("msg_cd", "") or "").strip()
+                    if msg_cd == "SYDB0050" and attempt < max_snapshot_retries:
+                        logger.info(
+                            "KIS %s returned SYDB0050 on page %d (attempt %d/%d); restarting pagination from page 1",
+                            tr_id,
+                            page + 1,
+                            attempt + 1,
+                            max_snapshot_retries + 1,
+                        )
+                        retry_from_start = True
+                        break
+                    raise RuntimeError(f"KIS {tr_id} error ({msg_cd}): {body.get('msg1', '')}")
+                if page == 0:
+                    first_body = body
+                rows.extend(body.get(out_key, []) or [])
+                resp_headers = getattr(resp, "headers", None) or {}
+                cont = str(resp_headers.get("tr_cont", "") or "").strip().upper()
+                raw_fk = body.get(fk.lower())
+                raw_nk = body.get(nk.lower())
+                next_fk = "" if raw_fk is None else str(raw_fk)
+                next_nk = "" if raw_nk is None else str(raw_nk)
+                if cont not in {"F", "M"} or not (next_fk.strip() or next_nk.strip()):
+                    return rows, first_body
+                req_params[fk] = next_fk
+                req_params[nk] = next_nk
+                tr_cont = "N"
+            if retry_from_start:
+                continue
+            raise RuntimeError(f"KIS {tr_id} pagination exceeded {max_pages} pages; refusing truncated result")
+        raise RuntimeError(f"KIS {tr_id} error (SYDB0050): pagination retry exhausted")
 
     @staticmethod
     def _apply_kis_sign(value: float, sign: str) -> float:
