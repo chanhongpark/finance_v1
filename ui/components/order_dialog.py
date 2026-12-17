@@ -105,52 +105,6 @@ def _mark_signal_consumed(signal: Signal) -> None:
     st.session_state[ORDERED_SIGNAL_KEYS] = keys
 
 
-def _replay_fill_summary(lot: Lot, items: Sequence[Any]) -> tuple[int, float]:
-    """Replay Fill objects or KIS execution dicts to compute (final_qty, final_avg_price)."""
-    lot_sym = str(lot.symbol or "").strip().upper()
-    start_dt = pd.to_datetime(str(lot.buy_date or "")[:10], errors="coerce")
-    parsed: list[tuple[pd.Timestamp, int, str, int, float]] = []
-    for item in items or ():
-        if isinstance(item, Fill):
-            if item.lot_id != lot.lot_id:
-                continue
-            f_qty = int(item.qty or 0)
-            f_price = float(item.price or 0.0)
-            side_str = item.side.value
-            f_dt = pd.to_datetime(str(item.date or "")[:10], errors="coerce")
-        elif isinstance(item, dict):
-            sym = str(item.get("symbol", "") or "").strip().upper()
-            if sym and sym != lot_sym:
-                continue
-            f_qty = int(item.get("filled_qty", item.get("qty", 0)) or 0)
-            f_price = float(item.get("avg_price", item.get("price", 0.0)) or 0.0)
-            side_str = str(item.get("side", "") or "").strip().upper()
-            f_dt = pd.to_datetime(str(item.get("ord_dt", item.get("date", "")) or "")[:10], errors="coerce")
-            if pd.notna(start_dt) and pd.notna(f_dt) and f_dt < start_dt:
-                continue
-        else:
-            continue
-        if f_qty <= 0 or f_price <= 0.0 or side_str not in ("BUY", "SELL") or pd.isna(f_dt):
-            continue
-        parsed.append((f_dt, 0 if side_str == "BUY" else 1, side_str, f_qty, f_price))
-
-    parsed.sort(key=lambda x: (x[0], x[1]))
-    qty = 0
-    cost = 0.0
-    for _, _, side_str, f_qty, f_price in parsed:
-        if side_str == "BUY":
-            cost += f_qty * f_price
-            qty += f_qty
-        elif qty > 0:
-            curr_avg = cost / qty
-            sell_q = min(qty, f_qty)
-            qty -= sell_q
-            cost = max(0.0, cost - curr_avg * sell_q)
-            if qty == 0:
-                cost = 0.0
-    return qty, (cost / qty if qty > 0 else 0.0)
-
-
 def _select_infinite_fills(
     lot: Lot,
     period_rows: Sequence[Dict[str, Any]] = (),
@@ -229,20 +183,7 @@ def _select_infinite_fills(
             or (earliest_period_dt is not None and earliest_period_dt <= earliest_sheet_dt)
         )
         if covers_earlier_or_equal and len(valid_period) >= len(lot_sheet_fills):
-            p_qty, p_avg = _replay_fill_summary(lot, valid_period)
-            s_qty, s_avg = _replay_fill_summary(lot, lot_sheet_fills)
-            lot_qty = int(lot.qty or 0)
-            lot_avg = float(lot.avg_price or 0.0)
-            period_qty_ok = lot_qty <= 0 or (p_qty > 0 and abs(p_qty - lot_qty) <= abs(s_qty - lot_qty))
-            period_avg_ok = lot_avg <= 0 or (
-                p_avg > 0
-                and (
-                    abs(p_avg - lot_avg) / lot_avg <= 0.02
-                    or (s_avg > 0 and abs(p_avg - lot_avg) <= abs(s_avg - lot_avg) + 1e-4)
-                )
-            )
-            if period_qty_ok and period_avg_ok:
-                return list(valid_period)
+            return list(valid_period)
 
     merged: list[Any] = list(lot_sheet_fills)
     seen_order_nos = {
