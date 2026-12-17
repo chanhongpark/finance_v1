@@ -471,6 +471,43 @@ def test_select_infinite_fills_preserves_sheet_history_on_reverse_sell() -> None
     chosen_period = _select_infinite_fills(lot, period_rows=full_period, ccnl_rows=[], sheet_fills=onboarded_sheet)
     assert chosen_period == full_period
 
+    # Regression: incomplete CTOS4001R (missing pre-buy_date onboarded shares) must NOT replace accurate Sheet Fills
+    # even when len(valid_period) >= len(lot_sheet_fills) after a reverse sell, and build_infinite_avg_price_series
+    # must NOT fabricate a vertical jump on the last bar when replayed avg diverges sharply from lot.avg_price.
+    lot_rev = Lot(
+        lot_id="lot_rev_onb",
+        symbol="TQQQ",
+        market="US",
+        algo_id="us_infinite_buying",
+        algo_version="4.0.0",
+        buy_date="2026-09-22",
+        qty=100,
+        avg_price=55.0,
+    )
+    accurate_sheet = [
+        Fill("f_o1", lot_rev.lot_id, FillSide.BUY, "2026-09-22", 80, 58.0, 0.0, 0.0, "ONB"),
+        Fill("f_o2", lot_rev.lot_id, FillSide.BUY, "2026-09-25", 30, 47.0, 0.0, 0.0, "0010"),
+        Fill("f_o3", lot_rev.lot_id, FillSide.SELL, "2026-09-29", 10, 42.0, 0.0, 0.0, "0011"),
+    ]
+    incomplete_period = [
+        {"order_no": "0009", "ord_dt": "2026-09-22", "symbol": "TQQQ", "side": "BUY", "filled_qty": 15, "avg_price": 48.0},
+        {"order_no": "0010", "ord_dt": "2026-09-25", "symbol": "TQQQ", "side": "BUY", "filled_qty": 15, "avg_price": 46.0},
+        {"order_no": "0011", "ord_dt": "2026-09-29", "symbol": "TQQQ", "side": "SELL", "filled_qty": 10, "avg_price": 42.0},
+    ]
+    kept = _select_infinite_fills(lot_rev, period_rows=incomplete_period, ccnl_rows=[], sheet_fills=accurate_sheet)
+    assert all(isinstance(x, Fill) for x in kept)
+    series_kept, _ = build_infinite_avg_price_series(pd.to_datetime(df["date"]), lot_rev, kept)
+    assert series_kept is not None
+    by_dt_kept = dict(zip(df["date"], series_kept))
+    assert by_dt_kept["2026-09-25"] == pytest.approx(55.0)
+    assert by_dt_kept["2026-09-29"] == pytest.approx(55.0)
+    assert float(series_kept.iloc[-1]) == pytest.approx(55.0)
+
+    # Even if only incomplete fills are available, last bar must NOT artificially spike from 47.0 -> 55.0
+    series_inc, _ = build_infinite_avg_price_series(pd.to_datetime(df["date"]), lot_rev, incomplete_period)
+    assert series_inc is not None
+    assert float(series_inc.iloc[-1]) == pytest.approx(47.0)
+
 
 def test_v4_per_symbol_configs_override_global_params() -> None:
     algo = USInfiniteBuyingAlgorithm()
