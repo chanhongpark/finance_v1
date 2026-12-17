@@ -57,6 +57,22 @@ def render_settings(services: AppServices) -> None:
         max_daily_krw = c1.number_input("일일 최대 매수금액 (KRW)", min_value=100_000.0, value=float(user_settings.max_daily_buy_amount_krw), step=500_000.0)
         max_daily_usd = c2.number_input("일일 최대 매수금액 (USD)", min_value=100.0, value=float(user_settings.max_daily_buy_amount_usd), step=250.0)
 
+        c1b, c2b = st.columns(2)
+        max_algo_krw = c1b.number_input(
+            "알고리즘당 최대 투입금 (KRW)",
+            min_value=100_000.0,
+            value=float(user_settings.max_algo_budget_krw),
+            step=1_000_000.0,
+            help="같은 알고리즘의 국내 보유 원가 합계 + 이번 주문 금액이 이 한도를 초과하면 매수를 차단합니다.",
+        )
+        max_algo_usd = c2b.number_input(
+            "알고리즘당 최대 투입금 (USD)",
+            min_value=100.0,
+            value=float(user_settings.max_algo_budget_usd),
+            step=1_000.0,
+            help="같은 알고리즘의 미국 보유 원가 합계 + 이번 주문 금액이 이 한도를 초과하면 매수를 차단합니다.",
+        )
+
         c3, c4 = st.columns(2)
         max_weight = c3.slider("종목당 최대 비중 (%)", 5, 100, int(user_settings.max_symbol_weight_pct * 100)) / 100.0
         max_symbols = int(c4.number_input("최대 동시 보유 종목 수", min_value=1, max_value=50, value=int(user_settings.max_concurrent_symbols)))
@@ -78,6 +94,8 @@ def render_settings(services: AppServices) -> None:
             user_settings.execution_mode = selected_mode
             user_settings.max_daily_buy_amount_krw = max_daily_krw
             user_settings.max_daily_buy_amount_usd = max_daily_usd
+            user_settings.max_algo_budget_krw = max_algo_krw
+            user_settings.max_algo_budget_usd = max_algo_usd
             user_settings.max_symbol_weight_pct = max_weight
             user_settings.max_concurrent_symbols = max_symbols
             user_settings.circuit_breaker_daily_loss_pct = cb_loss
