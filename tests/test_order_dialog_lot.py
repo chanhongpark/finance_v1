@@ -940,3 +940,43 @@ def test_kis_paged_get_preserves_ctx_padding_and_retries_sydb0050(tmp_path, monk
         ("", "", ""),
         ("N", padded_fk, padded_nk),
     ]
+
+    # Verify inquire_ccnl filters by PDNO=symbol and stops on page 1 once target order_no is found
+    ccnl_req_params: list[dict] = []
+    ccnl_responses = [
+        (
+            {"tr_cont": "M"},
+            {
+                "rt_cd": "0",
+                "output": [
+                    {
+                        "odno": "0000001883",
+                        "ord_dt": "20261217",
+                        "pdno": "PLTR",
+                        "sll_buy_dvsn_cd": "02",
+                        "ft_ord_qty": "10",
+                        "ft_ccld_qty": "10",
+                        "nccs_qty": "0",
+                        "ft_ccld_unpr3": "75.50",
+                    }
+                ],
+                "ctx_area_fk200": padded_fk,
+                "ctx_area_nk200": padded_nk,
+            },
+        ),
+        # Page 2 would fail with SYDB0050 if requested — must NOT be requested!
+        ({}, {"rt_cd": "1", "msg_cd": "SYDB0050", "msg1": "should not be reached"}),
+    ]
+
+    def fake_ccnl_get(url, headers=None, params=None, timeout=None):
+        ccnl_req_params.append(dict(params or {}))
+        hdrs, payload = ccnl_responses.pop(0)
+        return FakeResp(hdrs, payload)
+
+    monkeypatch.setattr(client._session, "get", fake_ccnl_get)
+    ccnl_rows = client.inquire_ccnl(order_no="0000001883", market="US", symbol="PLTR")
+    assert len(ccnl_req_params) == 1
+    assert ccnl_req_params[0]["PDNO"] == "PLTR"
+    assert len(ccnl_rows) == 1
+    assert ccnl_rows[0]["order_no"] == "0000001883"
+    assert ccnl_rows[0]["filled_qty"] == 10

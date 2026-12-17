@@ -11,9 +11,10 @@ from http.cookiejar import DefaultCookiePolicy
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -235,6 +236,7 @@ class KISClient:
         out_key: str,
         max_pages: int = KIS_MAX_PAGES,
         max_snapshot_retries: int = 2,
+        stop_when: Optional[Callable[[List[Dict[str, Any]]], bool]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         GET with KIS continuation paging (response header tr_cont F/M -> request again with tr_cont=N
@@ -272,6 +274,8 @@ class KISClient:
                 if page == 0:
                     first_body = body
                 rows.extend(body.get(out_key, []) or [])
+                if stop_when is not None and stop_when(rows):
+                    return rows, first_body
                 resp_headers = getattr(resp, "headers", None) or {}
                 cont = str(resp_headers.get("tr_cont", "") or "").strip().upper()
                 raw_fk = body.get(fk.lower())
@@ -284,6 +288,7 @@ class KISClient:
                 req_params[nk] = next_nk
                 tr_cont = "N"
             if retry_from_start:
+                time.sleep(0.25)
                 continue
             raise RuntimeError(f"KIS {tr_id} pagination exceeded {max_pages} pages; refusing truncated result")
         raise RuntimeError(f"KIS {tr_id} error (SYDB0050): pagination retry exhausted")
@@ -787,13 +792,34 @@ class KISClient:
             "message": data.get("msg1", ""),
         }
 
-    def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
-        """Query executions (all pages) across a lookback window so timezone/LOC next-day fills are captured (R5.5)."""
+    def inquire_ccnl(
+        self,
+        order_no: str = "",
+        market: str = "KR",
+        lookback_days: int = 5,
+        symbol: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Query executions across a lookback window so timezone/LOC next-day fills are captured (R5.5).
+        When `symbol` is given, filters server-side via PDNO to keep queries single-page and avoid SYDB0050;
+        when `order_no` is given, stops pagination as soon as the target order_no is found."""
         mkt = market.upper()
         # KIS inquire-daily-ccld / overseas inquire-ccnl both interpret ORD_STRT_DT/ORD_END_DT in KST.
         now_kst = market_now("KR")
         start_str = (now_kst - timedelta(days=max(0, int(lookback_days)))).strftime("%Y%m%d")
         end_str = now_kst.strftime("%Y%m%d")
+
+        sym_filter = str(symbol or "").strip().upper()
+        if mkt == "KR" and sym_filter.isdigit() and len(sym_filter) < 6:
+            sym_filter = sym_filter.zfill(6)
+
+        target_odno = str(order_no or "").strip().lstrip("0")
+
+        def _has_target_order(acc_rows: List[Dict[str, Any]]) -> bool:
+            if not target_odno:
+                return False
+            return any(str(r.get("odno", "") or "").strip().lstrip("0") == target_odno for r in acc_rows)
+
+        stop_fn = _has_target_order if target_odno else None
 
         def _fmt_ord_dt(raw_dt: Any) -> str:
             s = str(raw_dt or "").strip()
@@ -821,7 +847,7 @@ class KISClient:
                 "INQR_END_DT": end_str,
                 "SLL_BUY_DVSN_CD": "00",
                 "INQR_DVSN": "00",
-                "PDNO": "",
+                "PDNO": sym_filter,
                 "CCLD_DVSN": "00",
                 "ORD_GNO_BRNO": "",
                 "ODNO": "",
@@ -831,7 +857,9 @@ class KISClient:
                 "CTX_AREA_NK100": "",
                 "EXCG_ID_DVSN_CD": "KRX" if self.ctx.is_mock else "ALL",
             }
-            rows, _ = self._paged_get(url, tr_id, params, ("CTX_AREA_FK100", "CTX_AREA_NK100"), "output1")
+            rows, _ = self._paged_get(
+                url, tr_id, params, ("CTX_AREA_FK100", "CTX_AREA_NK100"), "output1", stop_when=stop_fn
+            )
             return [
                 {
                     "order_no": str(r.get("odno", "")).strip(),
@@ -853,7 +881,7 @@ class KISClient:
         params = {
             "CANO": self.ctx.credentials.account_prefix,
             "ACNT_PRDT_CD": self.ctx.credentials.account_suffix,
-            "PDNO": "",
+            "PDNO": sym_filter,
             "ORD_STRT_DT": start_str,
             "ORD_END_DT": end_str,
             "SLL_BUY_DVSN": "00",
@@ -866,7 +894,9 @@ class KISClient:
             "CTX_AREA_NK200": "",
             "CTX_AREA_FK200": "",
         }
-        rows, _ = self._paged_get(url, tr_id, params, ("CTX_AREA_FK200", "CTX_AREA_NK200"), "output")
+        rows, _ = self._paged_get(
+            url, tr_id, params, ("CTX_AREA_FK200", "CTX_AREA_NK200"), "output", stop_when=stop_fn
+        )
         return [
             {
                 "order_no": str(r.get("odno", "")).strip(),
@@ -1098,7 +1128,17 @@ class MockKISClient:
         }
         return {"success": True, "order_no": order_no, "message": "MOCK_OK"}
 
-    def inquire_ccnl(self, order_no: str = "", market: str = "KR", lookback_days: int = 5) -> List[Dict[str, Any]]:
+    def inquire_ccnl(
+        self,
+        order_no: str = "",
+        market: str = "KR",
+        lookback_days: int = 5,
+        symbol: str = "",
+    ) -> List[Dict[str, Any]]:
         if order_no and order_no in self.confirmed_fills:
             return [dict(self.confirmed_fills[order_no])]
-        return [dict(v) for v in self.confirmed_fills.values()]
+        rows = [dict(v) for v in self.confirmed_fills.values()]
+        if symbol:
+            sym_u = str(symbol).strip().upper()
+            rows = [r for r in rows if str(r.get("symbol", "")).strip().upper() == sym_u]
+        return rows

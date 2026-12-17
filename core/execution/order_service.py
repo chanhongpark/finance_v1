@@ -5,6 +5,7 @@ OrderService: bridges Signals, RiskManager, KIS Client, and Personal Sheet Ledge
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -229,6 +230,20 @@ class OrderService:
         self.last_sync_had_errors: bool = False
         self.last_sync_errors: List[str] = []
 
+    def _query_ccnl(self, *, order_no: str, market: str, symbol: str = "") -> List[Dict[str, Any]]:
+        """Call kis.inquire_ccnl passing `symbol` when supported (keeps KIS TTTS3035R single-page)."""
+        fn = self.kis.inquire_ccnl
+        try:
+            sig = inspect.signature(fn)
+            supports_symbol = "symbol" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_symbol = False
+        if supports_symbol and symbol:
+            return fn(order_no=order_no, market=market, symbol=symbol)
+        return fn(order_no=order_no, market=market)
+
     def execute_signal(
         self,
         signal: Signal,
@@ -389,7 +404,7 @@ class OrderService:
         if hasattr(self.kis, "inquire_ccnl"):
             filled_qty = 0
             try:
-                ccnl_rows = self.kis.inquire_ccnl(order_no=order_no, market=signal.market.value)
+                ccnl_rows = self._query_ccnl(order_no=order_no, market=signal.market.value, symbol=signal.symbol)
             except Exception as exc:
                 # Record as PendingOrder so next sync settles it once KIS responds
                 self._save_pending_order(
@@ -528,7 +543,11 @@ class OrderService:
         for po in pending:
             is_unconfirmed = bool(po.metadata.get("unconfirmed"))
             try:
-                ccnl_rows = self.kis.inquire_ccnl(order_no="" if is_unconfirmed else po.order_no, market=po.market)
+                ccnl_rows = self._query_ccnl(
+                    order_no="" if is_unconfirmed else po.order_no,
+                    market=po.market,
+                    symbol=po.symbol,
+                )
             except Exception as exc:
                 self.last_sync_had_errors = True
                 self.last_sync_errors.append(f"{po.symbol} ({po.order_no}): {exc}")
