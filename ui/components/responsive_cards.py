@@ -312,14 +312,14 @@ def compute_lot_guidance_with_status(
             first_done = rt["reverse_first_sell_done"]
             sell_qty = USInfiniteBuyingAlgorithm.reverse_sell_qty(lot.qty, division)
             recovery_px = round(avg_price * (1.0 - target_roi), 2)
-            stage_txt = "2일차~ (5일평균 LOC 매도 + 잔금/4 쿼터매수)" if first_done else f"1일차 무조건 매도 ({sell_qty}주)"
+            stage_txt = "2단계 (5일평균 LOC 매도 + 잔금/4 쿼터매수)" if first_done else f"1단계 무조건 매도 ({sell_qty}주)"
             items.append(f"🔁 리버스모드 (T={curr_round:g}/{division}) · {stage_txt}")
             items.append(
                 f"📈 일반모드 복귀: **>{_fmt_usd(recovery_px)}** (평단 -{target_roi*100:.0f}%, T≤{division-1}) · 잔금 **{_fmt_usd(cash)}**"
             )
             if has_live:
                 if not first_done:
-                    live_status = (f"🟠 리버스 1일차 매도 필요 ({sell_qty}주)", "warn")
+                    live_status = (f"🟠 리버스 1단계 매도 필요 ({sell_qty}주)", "warn")
                 else:
                     live_status = ("🔁 리버스모드 진행 중", "info")
         else:

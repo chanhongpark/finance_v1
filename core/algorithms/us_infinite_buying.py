@@ -38,7 +38,7 @@ V4_DIVISION_CHOICES: Tuple[int, ...] = (20, 30, 40)
 # V4.0 전략 상태 기본 필드
 V4_STATE_DEFAULTS: Dict[str, Any] = {
     "v4_mode": "NORMAL",               # "NORMAL" | "REVERSE"
-    "reverse_first_sell_done": False,  # 리버스모드 1일차 무조건 매도 체결 여부
+    "reverse_first_sell_done": False,  # 리버스모드 1단계 무조건 매도 체결 여부
     "realized_pnl": 0.0,               # 현 사이클 실현손익 ($) - 잔금 = 예산 + 실현손익 - 보유원가
 }
 
@@ -66,7 +66,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         "라오어 무한매수법 V4.0 (체결 기반 T값, 별% 공식, 리버스모드). "
         "일반모드: 전반전(T < 분할수/2) 별지점·평단 LOC 절반씩 매수, 후반전(T >= 분할수/2) 별지점 LOC 1회 매수, "
         "매도는 보유 1/4 별지점 LOC(쿼터매도) + 3/4 목표가 지정가. "
-        "원금 소진(T > 분할수-1) 시 리버스모드로 전환하여 1일차 무조건 매도 후 5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수를 수행합니다."
+        "원금 소진(T > 분할수-1) 시 리버스모드로 전환하여 1단계 무조건 매도 후 2단계(5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수)를 수행합니다."
     )
     market = Market.US
     params_schema = [
@@ -273,7 +273,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         """
         리버스모드 진입(T > 분할수 - 1) 및 일반모드 복귀 판정.
         - 복귀 조건: reverse_first_sell_done == True AND T <= 분할수 - 1 AND 현재가 > 평단 x (1 - 목표수익률)
-          (T > 분할수 - 1 상태에서 복귀하면 직후 다시 리버스 진입하여 1일차 매도가 반복되므로 T <= 분할수 - 1 가드 필수)
+          (T > 분할수 - 1 상태에서 복귀하면 직후 다시 리버스 진입하여 1단계 매도가 반복되므로 T <= 분할수 - 1 가드 필수)
         """
         updated = cls.clean_v4_state(state)
         if total_qty <= 0:
@@ -287,7 +287,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
             if t_val > div - 1.0:
                 updated["v4_mode"] = "REVERSE"
                 updated["reverse_first_sell_done"] = False
-                return updated, f"T={t_val:g} > {div - 1:g}: 원금 소진으로 리버스모드 진입 (1일차 무조건 매도)"
+                return updated, f"T={t_val:g} > {div - 1:g}: 원금 소진으로 리버스모드 진입 (1단계 무조건 매도)"
             return updated, None
 
         if not updated["reverse_first_sell_done"]:
@@ -553,7 +553,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         """
         무한매수법 V4.0 당일 매도/매수 주문 시그널 생성.
         - 일반모드: 쿼터매도(1/4 별지점 LOC) + 목표가 지정가(3/4) + (첫매수 / 전반전 2건 LOC / 후반전 1건 LOC)
-        - 리버스모드: 1일차 무조건 매도(현재가 하단 LOC, 매수 없음) / 2일차~ 5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수
+        - 리버스모드: 1단계 무조건 매도(현재가 하단 LOC, 매수 없음) / 2단계 5일 평균 기준가 LOC 매도 + 잔금/4 쿼터매수
         """
         current_price = self._latest_price(data, extra)
         if current_price <= 0:
@@ -916,7 +916,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         if first_day:
             floor_price = round(max(0.01, current_price * (1.0 - max_prem)), 2)
             desc = (
-                f"리버스 1일차 무조건 매도: 보유 {total_qty}주의 2/{division} "
+                f"리버스 1단계 무조건 매도: 보유 {total_qty}주의 2/{division} "
                 f"({sell_qty}주, MOC 대용 LOC 하한 ${floor_price:.2f})"
             )
             signals.append(
@@ -931,7 +931,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
                     qty=sell_qty,
                     qty_ratio=round(sell_qty / total_qty, 4),
                     conditions=[
-                        Condition("리버스모드", "1일차", "무조건 매도", "==", True, desc)
+                        Condition("리버스모드", "1단계", "무조건 매도", "==", True, desc)
                     ],
                     score=95.0,
                     reason_text=desc,
@@ -994,7 +994,7 @@ class USInfiniteBuyingAlgorithm(Algorithm):
         lot: Optional[Lot],
     ) -> List[Signal]:
         if not bool(state.get("reverse_first_sell_done", False)):
-            return []  # 리버스 1일차는 매수 없음
+            return []  # 리버스 1단계는 매수 없음
 
         base = self.reverse_base_price(data, session_date=session_date)
         if base is None:

@@ -27,7 +27,7 @@ V4_KIND_LABELS: Dict[str, str] = {
     "BUY_FIRST": "첫 매수 LOC",
     "BUY_STAR": "별지점 LOC 매수",
     "BUY_AVG": "평단 LOC 매수",
-    "REV_SELL_FIRST": "리버스 1일차 무조건 매도",
+    "REV_SELL_FIRST": "리버스 1단계 무조건 매도",
     "REV_SELL": "리버스 5일평균 LOC 매도",
     "REV_BUY": "리버스 쿼터매수",
     "MANUAL_BUY": "직접 매수",
@@ -140,7 +140,7 @@ def render_status_panel(rt: Dict[str, Any]) -> None:
     division = int(rt["division_count"])
     t_val = float(rt["t_val"])
     if rt["reverse"]:
-        phase = "리버스 2일차~" if rt["reverse_first_sell_done"] else "리버스 1일차 (무조건 매도)"
+        phase = "리버스 2단계 (5일평균 매도 · 쿼터매수)" if rt["reverse_first_sell_done"] else "리버스 1단계 (무조건 매도)"
         mode_badge = f"🔁 리버스모드 · {phase}"
     elif not rt["has_pos"]:
         mode_badge = "🆕 신규 진입 (보유 없음)"
