@@ -367,3 +367,117 @@ def test_compute_lot_guidance_forwards_live_quote(monkeypatch):
         lot=None, avg_price=1.0, current_price=1.0, algo_configs={}, current_volume=5.0, live_quote=quote
     ) == ["x"]
     assert captured["current_volume"] == 5.0 and captured["live_quote"] is quote
+
+
+def test_dashboard_auto_sync_pending_orders_throttle_backoff_and_cache_invalidation(monkeypatch):
+    """Auto pending sync throttles KIS polls, backs off on errors, throttles idle Sheet reads, and invalidates cache on change."""
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from core.ledger.models import PendingOrder, PendingOrderStatus
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            d = clock["now"]
+            return cls(d.year, d.month, d.day, d.hour, d.minute, d.second, d.microsecond, tzinfo=d.tzinfo)
+
+    t0 = FakeDatetime(2026, 12, 18, 10, 0, 0, tzinfo=dashboard_mod._KST)
+    clock = {"now": t0}
+
+    session_state: dict = {}
+    toasts: list[str] = []
+    reruns: list[str | None] = []
+    monkeypatch.setattr(dashboard_mod, "datetime", FakeDatetime)
+    monkeypatch.setattr(dashboard_mod.st, "session_state", session_state)
+    monkeypatch.setattr(dashboard_mod.st, "toast", lambda msg: toasts.append(msg))
+    monkeypatch.setattr(dashboard_mod.st, "rerun", lambda scope=None: reruns.append(scope))
+
+    po_active = PendingOrder(
+        order_no="1001",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_fujimoto_126",
+        algo_version="1.0.0",
+        side="BUY",
+        req_qty=5,
+        recorded_filled_qty=0,
+        limit_price=70_000.0,
+        status=PendingOrderStatus.SUBMITTED,
+        order_date="2026-12-18",
+    )
+
+    sheet_state = {"orders": [], "load_calls": 0, "invalidate_calls": 0}
+    fake_sheet = SimpleNamespace(
+        load_pending_orders=lambda: (sheet_state.__setitem__("load_calls", sheet_state["load_calls"] + 1) or list(sheet_state["orders"])),
+        invalidate_cache=lambda: sheet_state.__setitem__("invalidate_calls", sheet_state["invalidate_calls"] + 1),
+    )
+    services = SimpleNamespace(ctx=object(), sheet=fake_sheet, kis=object(), notifier=object())
+
+    sync_calls = {"count": 0, "result": [], "had_errors": False}
+
+    class FakeOrderService:
+        def __init__(self, *args, **kwargs):
+            self.last_sync_had_errors = False
+            self.last_sync_errors = []
+
+        def sync_pending_orders(self, markets=("KR", "US")):
+            sync_calls["count"] += 1
+            self.last_sync_had_errors = sync_calls["had_errors"]
+            return list(sync_calls["result"])
+
+    monkeypatch.setattr(dashboard_mod, "OrderService", FakeOrderService)
+
+    # 1. Empty snapshot: skips Sheets & KIS polling completely (0 API calls even after >5m)
+    dashboard_mod._auto_sync_pending_orders(services, ())
+    clock["now"] = t0 + timedelta(seconds=600)
+    dashboard_mod._auto_sync_pending_orders(services, ())
+    assert sheet_state["load_calls"] == 0
+    assert sync_calls["count"] == 0
+    assert reruns == []
+
+    # 2. Active snapshot: runs sync, throttles <55s, detects external status change with cache invalidation,
+    #    backs off 300s on error, and invalidates + toasts + reruns on local settlement
+    rendered = dashboard_mod._pending_snapshot([po_active])
+    sheet_state["orders"] = [po_active]
+
+    dashboard_mod._auto_sync_pending_orders(services, rendered)
+    assert sync_calls["count"] == 1
+    assert sheet_state["load_calls"] == 1
+    assert reruns == []
+
+    # 30s later (<55s): KIS sync throttled; external settlement (orders becomes empty) still invalidates cache + reruns
+    sheet_state["orders"] = []
+    clock["now"] = clock["now"] + timedelta(seconds=30)
+    dashboard_mod._auto_sync_pending_orders(services, rendered)
+    assert sync_calls["count"] == 1
+    assert sheet_state["invalidate_calls"] == 1
+    assert reruns == ["app"]
+    assert toasts == []
+
+    # Reset for error backoff + local settlement check
+    sheet_state["orders"] = [po_active]
+    sheet_state["invalidate_calls"] = 0
+    reruns.clear()
+
+    # +30s (60s since last sync): runs and returns error -> triggers 300s backoff
+    sync_calls["had_errors"] = True
+    clock["now"] = clock["now"] + timedelta(seconds=30)
+    dashboard_mod._auto_sync_pending_orders(services, rendered)
+    assert sync_calls["count"] == 2
+
+    # +120s (<300s error backoff): skipped
+    clock["now"] = clock["now"] + timedelta(seconds=120)
+    dashboard_mod._auto_sync_pending_orders(services, rendered)
+    assert sync_calls["count"] == 2
+
+    # +181s (301s since error): runs and settles 1 order -> toast + invalidate_cache + app rerun
+    sync_calls["had_errors"] = False
+    sync_calls["result"] = [SimpleNamespace(executed=True)]
+    sheet_state["orders"] = []
+    clock["now"] = clock["now"] + timedelta(seconds=181)
+    dashboard_mod._auto_sync_pending_orders(services, rendered)
+    assert sync_calls["count"] == 3
+    assert len(toasts) == 1
+    assert sheet_state["invalidate_calls"] == 1
+    assert reruns == ["app"]
+

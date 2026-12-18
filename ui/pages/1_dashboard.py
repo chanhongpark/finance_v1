@@ -315,25 +315,28 @@ def _auto_sync_pending_orders(services: AppServices, rendered_snapshot: tuple) -
     On each price-refresh tick, settle SUBMITTED/PARTIAL orders via KIS inquire_ccnl (throttled) and
     rerun the whole page when the '체결 대기' panel or the ledger it feeds has changed.
     The panel and the lot cards live outside this fragment, so a fragment-only rerun would leave them stale.
+    When no pending orders are rendered, skip Sheets/KIS polling entirely (0 API calls while idle).
     """
+    if not rendered_snapshot:
+        return
+
+    now = datetime.now(_KST)
     changed = False
     settled_count = 0
-    if rendered_snapshot:
-        now = datetime.now(_KST)
-        last = st.session_state.get(_PENDING_AUTO_SYNC_KEY)
-        last_at, last_had_errors = (last if isinstance(last, tuple) else (last, False))
-        min_gap = _PENDING_AUTO_SYNC_ERROR_BACKOFF_SECONDS if last_had_errors else _PENDING_AUTO_SYNC_MIN_SECONDS
-        if not isinstance(last_at, datetime) or (now - last_at).total_seconds() >= min_gap:
-            try:
-                order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
-                settled = order_svc.sync_pending_orders(markets=("KR", "US"))
-                settled_count = len(settled)
-                st.session_state[_PENDING_AUTO_SYNC_KEY] = (now, order_svc.last_sync_had_errors)
-                if order_svc.last_sync_had_errors:
-                    logger.warning("Dashboard auto pending sync errors: %s", order_svc.last_sync_errors[:3])
-            except Exception as exc:
-                st.session_state[_PENDING_AUTO_SYNC_KEY] = (now, True)
-                logger.warning("Dashboard auto pending sync failed: %s", exc)
+    last = st.session_state.get(_PENDING_AUTO_SYNC_KEY)
+    last_at, last_had_errors = (last if isinstance(last, tuple) else (last, False))
+    min_gap = _PENDING_AUTO_SYNC_ERROR_BACKOFF_SECONDS if last_had_errors else _PENDING_AUTO_SYNC_MIN_SECONDS
+    if not isinstance(last_at, datetime) or (now - last_at).total_seconds() >= min_gap:
+        try:
+            order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
+            settled = order_svc.sync_pending_orders(markets=("KR", "US"))
+            settled_count = len(settled)
+            st.session_state[_PENDING_AUTO_SYNC_KEY] = (now, order_svc.last_sync_had_errors)
+            if order_svc.last_sync_had_errors:
+                logger.warning("Dashboard auto pending sync errors: %s", order_svc.last_sync_errors[:3])
+        except Exception as exc:
+            st.session_state[_PENDING_AUTO_SYNC_KEY] = (now, True)
+            logger.warning("Dashboard auto pending sync failed: %s", exc)
 
     try:
         # Also picks up status changes written by the scheduler / another session (cache TTL bound).
@@ -345,8 +348,9 @@ def _auto_sync_pending_orders(services: AppServices, rendered_snapshot: tuple) -
     if settled_count or changed:
         if settled_count:
             st.toast(f"✅ {settled_count}건의 체결이 자동으로 원장에 반영되었습니다.")
-            # Fills/Lots/algo state changed: drop cached tabs so the full rerun re-reads them in one batch.
-            services.sheet.invalidate_cache()
+        # Fills/Lots/PendingOrders may have changed (locally or by scheduler/another session):
+        # drop cached tabs so the full rerun re-reads all ledger tabs consistently in one batch.
+        services.sheet.invalidate_cache()
         st.rerun(scope="app")
 
 

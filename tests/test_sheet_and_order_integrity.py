@@ -1068,3 +1068,72 @@ def test_us_period_transactions_default_window_uses_kst(tmp_path: Path, monkeypa
     assert captured
     assert captured[0]["ERLM_END_DT"] == "20261210"
     assert captured[0]["ERLM_STRT_DT"] == "20260911"
+
+
+def test_sync_pending_orders_skips_noop_write_and_writes_on_fill_or_status_change(tmp_path: Path) -> None:
+    """No-op polling ticks must not rewrite PendingOrders; new fills or status transitions must persist."""
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis, notifier=TelegramNotifier(ctx, dry_run=True))
+
+    today_kst = market_now("KR").strftime("%Y-%m-%d")
+    po = PendingOrder(
+        order_no="ORD_NOOP_1",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_fujimoto_126",
+        algo_version="1.0.0",
+        side="BUY",
+        req_qty=5,
+        recorded_filled_qty=0,
+        limit_price=70_000.0,
+        status=PendingOrderStatus.SUBMITTED,
+        order_date=today_kst,
+    )
+    sheet.upsert_pending_orders([po])
+
+    kis.confirmed_fills["ORD_NOOP_1"] = {
+        "order_no": "ORD_NOOP_1",
+        "ord_dt": today_kst,
+        "symbol": "005930",
+        "side": "BUY",
+        "ord_qty": 5,
+        "filled_qty": 0,
+        "unfilled_qty": 5,
+        "avg_price": 70_000.0,
+    }
+
+    orig_upsert = sheet.upsert_pending_orders
+    upsert_calls: list[list[PendingOrder]] = []
+
+    def counting_upsert(orders: list[PendingOrder], queue_only: bool = False) -> bool:
+        upsert_calls.append(list(orders))
+        return orig_upsert(orders, queue_only=queue_only)
+
+    sheet.upsert_pending_orders = counting_upsert  # type: ignore[method-assign]
+
+    # 1. Still unfilled -> no-op, must skip Sheets write
+    assert svc.sync_pending_orders(markets=("KR",)) == []
+    assert len(upsert_calls) == 0
+
+    # 2. Partial fill (2/5) -> writes PARTIAL
+    kis.confirmed_fills["ORD_NOOP_1"]["filled_qty"] = 2
+    kis.confirmed_fills["ORD_NOOP_1"]["unfilled_qty"] = 3
+    outcomes = svc.sync_pending_orders(markets=("KR",))
+    assert len(outcomes) == 1
+    assert len(upsert_calls) == 1
+    assert upsert_calls[-1][0].status == PendingOrderStatus.PARTIAL
+    assert upsert_calls[-1][0].recorded_filled_qty == 2
+
+    # 3. Repeated poll with same partial fill -> no-op, must skip Sheets write
+    assert svc.sync_pending_orders(markets=("KR",)) == []
+    assert len(upsert_calls) == 1
+
+    # 4. Remainder cancelled (unfilled_qty == 0, no new fill) -> status transitions PARTIAL -> FILLED, must write
+    kis.confirmed_fills["ORD_NOOP_1"]["unfilled_qty"] = 0
+    assert svc.sync_pending_orders(markets=("KR",)) == []
+    assert len(upsert_calls) == 2
+    assert upsert_calls[-1][0].status == PendingOrderStatus.FILLED
+
