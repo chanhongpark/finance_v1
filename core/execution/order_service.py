@@ -602,6 +602,7 @@ class OrderService:
                     avg_price = float(row.get("avg_price", 0) or 0) or float(po.limit_price)
                     delta_qty = total_filled - int(po.recorded_filled_qty)
                     fills_written = True
+                    prev_status = po.status
 
                     if delta_qty > 0:
                         reconstructed_sig = Signal(
@@ -647,9 +648,12 @@ class OrderService:
                         po.status = PendingOrderStatus.FILLED
                     elif po.recorded_filled_qty > 0:
                         po.status = PendingOrderStatus.PARTIAL
-                    po.updated_at = now_iso
-                    # Persist this order's status immediately (queued behind Fills if Fill write was queued)
-                    self.sheet.upsert_pending_orders([po], queue_only=not fills_written)
+                    # Write only on a real change (new fill or status transition): the dashboard polls this
+                    # every minute, and rewriting unchanged rows would burn the Sheets write quota.
+                    if delta_qty > 0 or po.status != prev_status:
+                        po.updated_at = now_iso
+                        # Persist this order's status immediately (queued behind Fills if Fill write was queued)
+                        self.sheet.upsert_pending_orders([po], queue_only=not fills_written)
                 elif is_expired_window:
                     po.status = PendingOrderStatus.FILLED if po.recorded_filled_qty > 0 else PendingOrderStatus.EXPIRED
                     po.updated_at = now_iso

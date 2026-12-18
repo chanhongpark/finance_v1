@@ -35,6 +35,23 @@ _PRICE_CACHE_KEY = "_dashboard_live_price_cache"
 _CLOSED_QUOTE_CACHE: dict[tuple[str, str, str], dict] = {}
 _CLOSED_QUOTE_LOCK = threading.Lock()
 _CLOSED_QUOTE_MAX_ENTRIES = 1000
+# Auto pending-order settlement piggybacks on the price fragment tick; throttled so full reruns
+# (button clicks, tab switches) never re-query KIS inquire_ccnl more than once per interval.
+_PENDING_AUTO_SYNC_KEY = "_dashboard_pending_auto_sync_at"
+_PENDING_AUTO_SYNC_MIN_SECONDS = 55.0
+_PENDING_AUTO_SYNC_ERROR_BACKOFF_SECONDS = 300.0
+_ACTIVE_PENDING_STATUSES = {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+
+
+def _pending_snapshot(pending_orders: list) -> tuple:
+    """Hashable view of the active pending orders shown in the '체결 대기' panel."""
+    return tuple(
+        sorted(
+            (po.order_key, po.status.value, int(po.recorded_filled_qty or 0), bool(po.metadata.get("unconfirmed")))
+            for po in pending_orders
+            if po.status in _ACTIVE_PENDING_STATUSES
+        )
+    )
 
 
 def _closed_market_bucket(market: str, now_dt: datetime | None = None) -> str:
@@ -167,15 +184,17 @@ def render_dashboard(services: AppServices) -> None:
 
     pending_orders = [
         po for po in services.sheet.load_pending_orders()
-        if po.status in {PendingOrderStatus.SUBMITTED, PendingOrderStatus.PARTIAL}
+        if po.status in _ACTIVE_PENDING_STATUSES
     ]
+    pending_snapshot = _pending_snapshot(pending_orders)
     if pending_orders:
         with st.container(border=True):
             p_l, p_r = st.columns([4, 1])
-            p_l.markdown(f"**⏳ 체결 대기 / 미정산 주문 ({len(pending_orders)}건)** — 체결 완료 시 아래 버튼 또는 KIS 보유잔고 동기화로 원장에 반영됩니다.")
+            p_l.markdown(f"**⏳ 체결 대기 / 미정산 주문 ({len(pending_orders)}건)** — 시세 갱신 주기마다 자동으로 체결을 확인하며, 버튼으로 즉시 확인할 수도 있습니다.")
             if p_r.button("🔄 체결 정산 확인", key="sync_pending_btn", type="primary", width="stretch"):
                 order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
                 settled = order_svc.sync_pending_orders(markets=("KR", "US"))
+                st.session_state[_PENDING_AUTO_SYNC_KEY] = (datetime.now(_KST), order_svc.last_sync_had_errors)
                 if order_svc.last_sync_had_errors:
                     err_detail = " / ".join(order_svc.last_sync_errors[:2])
                     st.toast(f"⚠️ 체결 조회 오류: {err_detail}" if err_detail else "⚠️ 일부 체결 조회 중 오류가 발생했습니다.")
@@ -231,6 +250,7 @@ def render_dashboard(services: AppServices) -> None:
         us_open,
         algo_configs,
         user_settings.global_hard_stop_loss_pct,
+        pending_snapshot,
     )
 
     # Dialogs requested from inside the auto-refresh fragment are opened here, at app scope,
@@ -255,6 +275,7 @@ def _render_live_price_section_polling(
     us_open: list,
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
+    pending_snapshot: tuple = (),
 ) -> None:
     """Partial rerun every minute while at least one market is open; auto-switches back to 5m once all close."""
     if not (
@@ -263,6 +284,7 @@ def _render_live_price_section_polling(
         or is_market_regular_session_open("US")
     ):
         st.rerun(scope="app")
+    _auto_sync_pending_orders(services, pending_snapshot)
     _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
 
 
@@ -275,6 +297,7 @@ def _render_live_price_section_static(
     us_open: list,
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
+    pending_snapshot: tuple = (),
 ) -> None:
     """Slow-polling fragment when both markets are closed; auto-switches to 1m polling once a market opens."""
     if (
@@ -283,7 +306,48 @@ def _render_live_price_section_static(
         or is_market_regular_session_open("US")
     ):
         st.rerun(scope="app")
+    _auto_sync_pending_orders(services, pending_snapshot)
     _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
+
+
+def _auto_sync_pending_orders(services: AppServices, rendered_snapshot: tuple) -> None:
+    """
+    On each price-refresh tick, settle SUBMITTED/PARTIAL orders via KIS inquire_ccnl (throttled) and
+    rerun the whole page when the '체결 대기' panel or the ledger it feeds has changed.
+    The panel and the lot cards live outside this fragment, so a fragment-only rerun would leave them stale.
+    """
+    changed = False
+    settled_count = 0
+    if rendered_snapshot:
+        now = datetime.now(_KST)
+        last = st.session_state.get(_PENDING_AUTO_SYNC_KEY)
+        last_at, last_had_errors = (last if isinstance(last, tuple) else (last, False))
+        min_gap = _PENDING_AUTO_SYNC_ERROR_BACKOFF_SECONDS if last_had_errors else _PENDING_AUTO_SYNC_MIN_SECONDS
+        if not isinstance(last_at, datetime) or (now - last_at).total_seconds() >= min_gap:
+            try:
+                order_svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
+                settled = order_svc.sync_pending_orders(markets=("KR", "US"))
+                settled_count = len(settled)
+                st.session_state[_PENDING_AUTO_SYNC_KEY] = (now, order_svc.last_sync_had_errors)
+                if order_svc.last_sync_had_errors:
+                    logger.warning("Dashboard auto pending sync errors: %s", order_svc.last_sync_errors[:3])
+            except Exception as exc:
+                st.session_state[_PENDING_AUTO_SYNC_KEY] = (now, True)
+                logger.warning("Dashboard auto pending sync failed: %s", exc)
+
+    try:
+        # Also picks up status changes written by the scheduler / another session (cache TTL bound).
+        current_snapshot = _pending_snapshot(services.sheet.load_pending_orders())
+        changed = current_snapshot != rendered_snapshot
+    except Exception as exc:
+        logger.warning("Dashboard pending snapshot reload failed: %s", exc)
+
+    if settled_count or changed:
+        if settled_count:
+            st.toast(f"✅ {settled_count}건의 체결이 자동으로 원장에 반영되었습니다.")
+            # Fills/Lots/algo state changed: drop cached tabs so the full rerun re-reads them in one batch.
+            services.sheet.invalidate_cache()
+        st.rerun(scope="app")
 
 
 def _render_live_price_section_body(
