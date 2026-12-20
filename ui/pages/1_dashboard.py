@@ -20,7 +20,12 @@ from core.sheets.user_sheet_manager import SheetQuotaError
 from ui.auth import AppServices
 from ui.components.lot_editor_dialog import open_lot_editor_dialog
 from ui.components.order_dialog import build_lot_order_signal, open_order_confirmation_dialog
-from ui.components.responsive_cards import compute_lot_guidance_with_status, render_lot_card
+from ui.components.responsive_cards import (
+    build_latest_opinions_by_symbol,
+    compute_lot_guidance_with_status,
+    lookup_opinion_for_lot,
+    render_lot_card,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,9 +142,9 @@ def render_dashboard(services: AppServices) -> None:
             _CLOSED_QUOTE_CACHE.clear()
         st.rerun()
 
-    # Batch-fetch all 5 dashboard tabs in a single Sheets API call when uncached/expired
+    # Batch-fetch all 6 dashboard tabs in a single Sheets API call when uncached/expired
     try:
-        services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms"))
+        services.sheet.prefetch_tabs(("Settings", "PendingOrders", "Lots", "Fills", "Algorithms", "Opinions"))
     except SheetQuotaError:
         st.error(
             "Google Sheets API 요청 한도(429)에 도달했습니다. 잠시 기다린 뒤 우측 상단 **새로고침**을 눌러 주세요.",
@@ -219,6 +224,11 @@ def render_dashboard(services: AppServices) -> None:
     fills = services.sheet.load_fills()
     algo_configs = services.sheet.load_algorithm_configs()
     user_settings = services.sheet.load_user_settings()
+    try:
+        opinions_map = build_latest_opinions_by_symbol(services.sheet.load_opinions())
+    except Exception as exc:
+        logger.warning("Dashboard opinions load skipped due to error: %s", exc)
+        opinions_map = {}
     open_lots = [l for l in lots if l.status == LotStatus.OPEN and l.qty > 0]
     manual_lots = [l for l in open_lots if l.algo_id == "manual"]
 
@@ -251,6 +261,7 @@ def render_dashboard(services: AppServices) -> None:
         algo_configs,
         user_settings.global_hard_stop_loss_pct,
         pending_snapshot,
+        opinions_map,
     )
 
     # Dialogs requested from inside the auto-refresh fragment are opened here, at app scope,
@@ -276,6 +287,7 @@ def _render_live_price_section_polling(
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
     pending_snapshot: tuple = (),
+    opinions_map: dict | None = None,
 ) -> None:
     """Partial rerun every minute while at least one market is open; auto-switches back to 5m once all close."""
     if not (
@@ -285,7 +297,7 @@ def _render_live_price_section_polling(
     ):
         st.rerun(scope="app")
     _auto_sync_pending_orders(services, pending_snapshot)
-    _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
+    _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct, opinions_map)
 
 
 @st.fragment(run_every=_OFF_HOURS_RECHECK_INTERVAL)
@@ -298,6 +310,7 @@ def _render_live_price_section_static(
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
     pending_snapshot: tuple = (),
+    opinions_map: dict | None = None,
 ) -> None:
     """Slow-polling fragment when both markets are closed; auto-switches to 1m polling once a market opens."""
     if (
@@ -307,7 +320,7 @@ def _render_live_price_section_static(
     ):
         st.rerun(scope="app")
     _auto_sync_pending_orders(services, pending_snapshot)
-    _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct)
+    _render_live_price_section_body(services, lots, fills, kr_open, us_open, algo_configs, global_hard_stop_loss_pct, opinions_map)
 
 
 def _auto_sync_pending_orders(services: AppServices, rendered_snapshot: tuple) -> None:
@@ -362,6 +375,7 @@ def _render_live_price_section_body(
     us_open: list,
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
+    opinions_map: dict | None = None,
 ) -> None:
     """Refresh live quotes (in parallel when multiple symbols) and render the price-dependent sections."""
     # Fetch live quotes only while each market is trading (KR regular 09:00~15:30 + after-hours
@@ -494,10 +508,10 @@ def _render_live_price_section_body(
     )
     if tab_kr.open:
         with tab_kr:
-            _render_market_section(services, "KR", lots, fills, kr_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
+            _render_market_section(services, "KR", lots, fills, kr_open, live_quotes, algo_configs, global_hard_stop_loss_pct, opinions_map)
     if tab_us.open:
         with tab_us:
-            _render_market_section(services, "US", lots, fills, us_open, live_quotes, algo_configs, global_hard_stop_loss_pct)
+            _render_market_section(services, "US", lots, fills, us_open, live_quotes, algo_configs, global_hard_stop_loss_pct, opinions_map)
 
 
 def _render_market_section(
@@ -509,6 +523,7 @@ def _render_market_section(
     live_quotes: dict[tuple[str, str], dict],
     algo_configs: dict,
     global_hard_stop_loss_pct: float,
+    opinions_map: dict | None = None,
 ) -> None:
     is_kr = market == "KR"
     unit = "원" if is_kr else "USD"
@@ -605,6 +620,7 @@ def _render_market_section(
                 symbol_name=_get_symbol_name_cached(services.data_provider, lot.symbol, lot.market),
                 guidance_items=guidance,
                 live_status=live_status,
+                opinion=lookup_opinion_for_lot(opinions_map, lot.market, lot.symbol),
             )
 
     with st.container(border=True):

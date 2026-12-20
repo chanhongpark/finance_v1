@@ -3,6 +3,7 @@ Mobile-friendly card view renderer for Lots and Signals (R3.5).
 """
 from __future__ import annotations
 
+import html
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -476,11 +477,81 @@ def format_current_price_display(
 def _render_status_badge_html(live_status: Tuple[str, str]) -> str:
     label, tone = live_status
     fg, bg, border = _STATUS_BADGE_STYLES.get(tone, _STATUS_BADGE_STYLES["neutral"])
+    safe_label = html.escape(label)
     return (
         f'<span style="display:inline-block;padding:1px 8px;border-radius:999px;'
         f'font-size:0.78rem;font-weight:600;color:{fg};background:{bg};'
-        f'border:1px solid {border};line-height:1.5;">{label}</span>'
+        f'border:1px solid {border};line-height:1.5;">{safe_label}</span>'
     )
+
+
+def _normalize_opinion_symbol(symbol: Any, market: str = "") -> str:
+    raw = str(symbol or "").strip().upper()
+    if not raw:
+        return ""
+    if raw.isdigit() and (market == "KR" or len(raw) <= 6):
+        return raw.zfill(6)
+    return raw
+
+
+def _opinion_badge_tone(opinion_text: str) -> str:
+    text = str(opinion_text or "").strip().upper()
+    if not text:
+        return "neutral"
+    if any(k in text for k in ("매도", "비중축소", "축소", "손절", "SELL", "REDUCE")):
+        return "danger"
+    if any(k in text for k in ("매수", "비중확대", "확대", "BUY", "ADD", "ACCUMULATE")):
+        return "buy"
+    if any(k in text for k in ("보유", "관망", "중립", "HOLD", "WATCH", "NEUTRAL")):
+        return "warn"
+    return "info"
+
+
+def build_latest_opinions_by_symbol(rows: List[Dict[str, Any]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """
+    Index Opinions sheet rows by `(market, normalized_symbol)`, keeping the latest row
+    per key (comparing `updated_at` lexicographically, breaking ties by later row order).
+    Rows with blank `market` are stored under `("", symbol)` as a fallback.
+    """
+    best: Dict[Tuple[str, str], Tuple[str, int, Dict[str, Any]]] = {}
+    for idx, row in enumerate(rows or []):
+        market = str(row.get("market", "") or "").strip().upper()
+        symbol = _normalize_opinion_symbol(row.get("symbol", ""), market)
+        if not symbol:
+            continue
+        opinion_val = str(row.get("opinion", "") or "").strip()
+        summary_val = str(row.get("summary", "") or "").strip()
+        detail_val = str(row.get("detail", "") or "").strip()
+        if not (opinion_val or summary_val or detail_val):
+            continue
+        updated_at = str(row.get("updated_at", "") or "").strip()
+        key = (market, symbol)
+        prev = best.get(key)
+        candidate = (updated_at, idx, {
+            "updated_at": updated_at,
+            "symbol": symbol,
+            "market": market,
+            "opinion": opinion_val,
+            "summary": summary_val,
+            "detail": detail_val,
+        })
+        if prev is None or (updated_at, idx) >= (prev[0], prev[1]):
+            best[key] = candidate
+    return {k: v[2] for k, v in best.items()}
+
+
+def lookup_opinion_for_lot(
+    opinions_map: Optional[Dict[Tuple[str, str], Dict[str, Any]]],
+    market: str,
+    symbol: str,
+) -> Optional[Dict[str, Any]]:
+    if not opinions_map:
+        return None
+    mkt = str(market or "").strip().upper()
+    sym = _normalize_opinion_symbol(symbol, mkt)
+    if not sym:
+        return None
+    return opinions_map.get((mkt, sym)) or opinions_map.get(("", sym))
 
 
 def render_lot_card(
@@ -494,6 +565,7 @@ def render_lot_card(
     day_change: Optional[float] = None,
     day_change_pct: Optional[float] = None,
     live_status: Optional[Tuple[str, str]] = None,
+    opinion: Optional[Dict[str, Any]] = None,
 ) -> None:
     eval_price = current_price if (current_price and current_price > 0) else metrics.avg_price
     unrealized_pnl = (eval_price - metrics.avg_price) * metrics.remaining_qty
@@ -554,6 +626,36 @@ def render_lot_card(
 
         if guidance_items:
             st.caption(_escape_streamlit_md("  |  ".join(guidance_items)))
+
+        if opinion:
+            op_label = str(opinion.get("opinion", "") or "").strip()
+            op_summary = str(opinion.get("summary", "") or "").strip()
+            op_detail = str(opinion.get("detail", "") or "").strip()
+            op_updated = str(opinion.get("updated_at", "") or "").strip()
+            badge_html = (
+                _render_status_badge_html((f"AI 의견: {op_label}", _opinion_badge_tone(op_label)))
+                if op_label
+                else _render_status_badge_html(("AI 의견", "info"))
+            )
+            summary_html = (
+                f'<span style="font-size:0.84rem;color:#374151;">{html.escape(op_summary)}</span>'
+                if op_summary
+                else ""
+            )
+            updated_html = (
+                f'<span style="font-size:0.76rem;color:#6b7280;">({html.escape(op_updated)})</span>'
+                if op_updated
+                else ""
+            )
+            st.markdown(
+                f'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;'
+                f'margin-top:4px;padding-top:6px;border-top:1px dashed #e5e7eb;">'
+                f"{badge_html}{summary_html}{updated_html}</div>",
+                unsafe_allow_html=True,
+            )
+            if op_detail:
+                with st.expander("상세 의견 보기", expanded=False):
+                    st.markdown(_escape_streamlit_md(op_detail))
 
 
 def render_signal_card(

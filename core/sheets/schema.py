@@ -83,6 +83,14 @@ SHEET_SCHEMAS: Dict[str, List[str]] = {
         "conditions_json",
         "reason_text",
     ],
+    "Opinions": [
+        "updated_at",
+        "symbol",
+        "market",
+        "opinion",
+        "summary",
+        "detail",
+    ],
 }
 
 

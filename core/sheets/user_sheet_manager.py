@@ -865,3 +865,9 @@ class UserSheetManager:
 
     def append_audit(self, record: AuditRecord) -> None:
         self._safe_append("Audit", [record.to_sheet_row()])
+
+    # ------------------------------------------------------------------
+    # Opinions (External buy/sell opinions e.g. from Gemini Task)
+    # ------------------------------------------------------------------
+    def load_opinions(self, use_cache: bool = True) -> List[Dict[str, Any]]:
+        return self._read_tab("Opinions", use_cache=use_cache)
