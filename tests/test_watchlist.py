@@ -229,9 +229,10 @@ def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
     at2.session_state["_svc"] = services
     at2.run()
     assert not at2.exception
-    # Summary table renders with a "상세" column; inline selectbox is replaced by popup dialog
+    # Summary table renders with "상세" and "삭제" columns; inline selectbox is replaced by popup dialog
     assert len(at2.dataframe) == 1
-    assert "상세" in list(at2.dataframe[0].value.columns)
+    cols = list(at2.dataframe[0].value.columns)
+    assert "상세" in cols and "삭제" in cols
     assert not any(s.label == "상세 조회 종목 선택" for s in at2.selectbox)
 
     # Opening a row via session_state pops open the detail dialog with charts & remove button
@@ -239,6 +240,13 @@ def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
     at2.run()
     assert not at2.exception
     assert any(b.label == "🗑️ 관심종목 해제" for b in at2.button)
+
+    # Triggering per-row delete removes the item from the sheet
+    at2.session_state["watchlist_delete_wid"] = "KR:005930:kr_cup_and_handle"
+    at2.run()
+    assert not at2.exception
+    remaining = load_watchlist_items(sheet, use_cache=False)
+    assert [it["watch_id"] for it in remaining] == ["US:NVDA:us_fujimoto_126"]
 
 
 def test_screening_detail_popup_toggles_watchlist(tmp_path: Path) -> None:

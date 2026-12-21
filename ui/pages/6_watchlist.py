@@ -320,25 +320,45 @@ def render_watchlist(services: AppServices) -> None:
                 "일별 변화": sm["label"],
                 "점수": f"{sm['latest_score']:.0f}" if sm["latest_score"] is not None else "-",
                 "10일 추이": sm["spark"] or "-",
+                "삭제": "🗑️ 삭제",
             }
         )
 
-    st.caption("표의 **🔍 상세 ▸** (또는 행의 아무 칸)를 누르면 최근 10거래일 변화·차트·조건 상세가 팝업으로 열립니다.")
+    st.caption(
+        "표의 **🔍 상세 ▸** (또는 행의 다른 칸)를 누르면 상세 팝업이 열리며, **🗑️ 삭제** 칸을 누르면 즉시 관심종목에서 해제됩니다."
+    )
     watch_ids = [e["item"]["watch_id"] for e in enriched]
+    summary_df = pd.DataFrame(summary_rows)
+    delete_col_idx = list(summary_df.columns).index("삭제")
     open_key = "watchlist_detail_open"
+    delete_key = "watchlist_delete_wid"
     ver_key = "watchlist_table_ver"
     table_key = f"watchlist_table_{int(st.session_state.get(ver_key, 0))}"
 
     def _on_table_select() -> None:
         state = st.session_state.get(table_key)
         cells = list(((state or {}).get("selection") or {}).get("cells") or [])
-        row_idx = cells[0][0] if cells else None
-        if row_idx is not None and 0 <= int(row_idx) < len(watch_ids):
-            st.session_state[open_key] = watch_ids[int(row_idx)]
-            st.session_state[ver_key] = int(st.session_state.get(ver_key, 0)) + 1
+        if not cells:
+            return
+        row_idx, col_ref = cells[0][0], cells[0][1]
+        if row_idx is None or not (0 <= int(row_idx) < len(watch_ids)):
+            return
+        is_delete_cell = (col_ref == "삭제") or (col_ref == delete_col_idx)
+        target_wid = watch_ids[int(row_idx)]
+        if is_delete_cell:
+            st.session_state[delete_key] = target_wid
+        else:
+            st.session_state[open_key] = target_wid
+        st.session_state[ver_key] = int(st.session_state.get(ver_key, 0)) + 1
+
+    to_delete = st.session_state.pop(delete_key, None)
+    if to_delete:
+        services.sheet.remove_watchlist_item(to_delete)
+        st.toast("관심종목에서 삭제했습니다.")
+        st.rerun()
 
     st.dataframe(
-        pd.DataFrame(summary_rows),
+        summary_df,
         hide_index=True,
         width="stretch",
         on_select=_on_table_select,
@@ -349,6 +369,11 @@ def render_watchlist(services: AppServices) -> None:
                 "상세",
                 width="small",
                 help="행의 아무 칸이나 누르면 최근 10거래일 상세와 차트가 팝업으로 열립니다.",
+            ),
+            "삭제": st.column_config.TextColumn(
+                "삭제",
+                width="small",
+                help="누르면 해당 관심종목이 즉시 삭제됩니다.",
             ),
         },
     )
