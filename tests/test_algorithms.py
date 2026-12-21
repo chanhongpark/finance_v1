@@ -167,13 +167,18 @@ def test_kr_fujimoto_126_macd_negative_fallback_only_after_stage2_entry() -> Non
     stage2_lot = Lot("l_m2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20", qty=9, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 0})
     sig = algo.evaluate_exit(stage2_lot, df)
     assert sig is not None
-    assert sig.metadata["next_exit_stage"] == 2
+    # Stage 2 holds 3 cumulative units (1+2); Exit 2 clears all remaining units (full exit)
+    assert sig.qty == 9
+    assert sig.qty_ratio == 1.0
+    assert sig.metadata["next_exit_stage"] == 3
 
-    # A fresh MACD cross-down still triggers the 2nd exit at any entry stage
+    # A fresh MACD cross-down still triggers exit at Stage 1 (clearing the single 1-unit entry in full)
     cross_df = df.iloc[:-1].reset_index(drop=True)
     sig_cross = algo.evaluate_exit(stage1_lot, cross_df)
     assert sig_cross is not None
-    assert sig_cross.metadata["next_exit_stage"] == 2
+    assert sig_cross.qty == 9
+    assert sig_cross.qty_ratio == 1.0
+    assert sig_cross.metadata["next_exit_stage"] == 3
 
 
 def test_kr_fujimoto_126_kijun_exit_after_stage2_exit() -> None:
@@ -224,16 +229,17 @@ def test_kr_fujimoto_126_kijun_exit_after_stage2_exit() -> None:
 
 def test_kr_fujimoto_126_small_qty_full_exit() -> None:
     algo = default_registry.require("kr_fujimoto_126")
-    # Build series where MACD hist crosses down into negative (triggers Exit 2)
+    # Uptrend then pullback: stays above cloud_bottom while MACD hist turns negative (triggers Exit 2)
     df = _fujimoto_df(
-        [20000 - i * 100 for i in range(80)]
-        + [12100, 12300, 12500, 12700, 12600, 12400, 12200, 12000, 11800, 11600, 11500, 11450, 11420]
+        [10000 + i * 20 for i in range(60)]
+        + [11200 + i * 150 for i in range(20)]
+        + [14000, 13600, 13200, 12900, 12600]
     )
 
-    # exit_stage=1 (ratio=2/8=0.25): qty=2 -> round(0.5)=0 -> full exit (2 shares, stage 3)
+    # Stage 3, exit_stage=1 (ratio=2/8=0.25): qty=2 -> round(0.5)=0 -> full exit (2 shares, stage 3)
     small_lot = Lot(
         "l_sm2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
-        qty=2, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 1},
+        qty=2, avg_price=12600.0, algo_state={"entry_stage": 3, "exit_stage": 1},
     )
     sig_small = algo.evaluate_exit(small_lot, df)
     assert sig_small is not None
@@ -242,10 +248,10 @@ def test_kr_fujimoto_126_small_qty_full_exit() -> None:
     assert sig_small.metadata["next_exit_stage"] == 3
     assert "소량 보유 전량 청산" in sig_small.reason_text
 
-    # exit_stage=1 (ratio=2/8=0.25): qty=4 -> round(1.0)=1 -> normal split exit (1 share, stage 2)
+    # Stage 3, exit_stage=1 (ratio=2/8=0.25): qty=4 -> round(1.0)=1 -> normal split exit (1 share, stage 2)
     normal_lot = Lot(
         "l_nm4", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
-        qty=4, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 1},
+        qty=4, avg_price=12600.0, algo_state={"entry_stage": 3, "exit_stage": 1},
     )
     sig_normal = algo.evaluate_exit(normal_lot, df)
     assert sig_normal is not None
@@ -253,10 +259,10 @@ def test_kr_fujimoto_126_small_qty_full_exit() -> None:
     assert sig_normal.qty_ratio == 0.25
     assert sig_normal.metadata["next_exit_stage"] == 2
 
-    # exit_stage=0 (ratio=3/9): qty=1 -> round(0.33)=0 -> full exit (1 share, stage 3)
+    # Stage 3, exit_stage=0 (ratio=3/9): qty=1 -> round(0.33)=0 -> full exit (1 share, stage 3)
     one_lot = Lot(
         "l_sm1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
-        qty=1, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 0},
+        qty=1, avg_price=12600.0, algo_state={"entry_stage": 3, "exit_stage": 0},
     )
     sig_one = algo.evaluate_exit(one_lot, df)
     assert sig_one is not None
@@ -306,6 +312,18 @@ def test_kr_fujimoto_126_stage2_exit_filters_and_tighter_stop() -> None:
     )
     sig_rsi = algo.evaluate_exit(lot_ok_pnl, df_rsi)
     assert sig_rsi is not None and sig_rsi.metadata["next_exit_stage"] == 1
+    assert sig_rsi.qty == 3  # Stage 2 (3 units) -> Exit 1 peels 1/3
+
+    # Stage 1 (1 unit) -> Exit 1 clears 100% of held shares
+    lot_s1_ok = Lot(
+        "l_rsi_s1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=9, avg_price=curr_rsi_price / 1.04, algo_state={"entry_stage": 1, "exit_stage": 0},
+    )
+    sig_rsi_s1 = algo.evaluate_exit(lot_s1_ok, df_rsi)
+    assert sig_rsi_s1 is not None
+    assert sig_rsi_s1.qty == 9
+    assert sig_rsi_s1.qty_ratio == 1.0
+    assert sig_rsi_s1.metadata["next_exit_stage"] == 3
 
     # 3) macd_stayed_negative does not fire on shallow pullback above tenkan_sen with small pnl
     df_rebound = _fujimoto_df(
@@ -320,6 +338,39 @@ def test_kr_fujimoto_126_stage2_exit_filters_and_tighter_stop() -> None:
             qty=9, avg_price=float(ind_r["close"].iloc[-1]), algo_state={"entry_stage": 2, "exit_stage": 0},
         )
         assert algo.evaluate_exit(lot_shallow, df_rebound) is None
+
+
+def test_kr_fujimoto_126_cloud_bar_guard_and_stage2_kijun_loss_exit() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+
+    # 1) Cloud-bottom exit is skipped when < 78 bars (Senkou Span B 52+26 not ready)
+    short_df = _fujimoto_df([20000 - i * 100 for i in range(50)] + [15100, 15150])
+    assert len(short_df) < 78
+    s3_lot = Lot(
+        "l_sh_s3", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=9, avg_price=15100.0, algo_state={"entry_stage": 3, "exit_stage": 0},
+    )
+    assert algo.evaluate_exit(s3_lot, short_df) is None
+
+    # Stage 3 entry is also blocked when < 78 bars
+    s2_lot_for_entry = Lot(
+        "l_sh_s2e", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=3, avg_price=10000.0, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    up_short_df = _fujimoto_df([10000 + i * 100 for i in range(40)])
+    assert algo.evaluate_entry("005930", up_short_df, extra={"existing_lot": s2_lot_for_entry, "fundamentals": THREE_UP_OK}) is None
+
+    # 2) Stage 2 position below kijun_sen with pnl <= -2.0% exits in full (before -3.5% emergency stop)
+    kijun_df = _fujimoto_df([10000] * 40 + [9900, 9850, 9800, 9780])  # -2.2% vs 10000, below kijun_sen
+    s2_kijun_lot = Lot(
+        "l_s2_kj", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=3, avg_price=10000.0, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    sig_kj = algo.evaluate_exit(s2_kijun_lot, kijun_df)
+    assert sig_kj is not None
+    assert sig_kj.qty == 3
+    assert sig_kj.metadata["next_exit_stage"] == 3
+    assert "기준선" in sig_kj.reason_text
 
 
 def test_us_monthly_trend_and_fujimoto_use_usd_pricing() -> None:

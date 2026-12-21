@@ -49,6 +49,9 @@ from core.indicators import calculate_technical_indicators
 from core.ledger.models import Lot
 
 
+_ICHIMOKU_CLOUD_MIN_BARS = 78  # Senkou Span B (52) shifted forward (26)
+
+
 def _as_bool(val: Any) -> bool:
     if isinstance(val, bool):
         return val
@@ -225,9 +228,14 @@ class KRFujimoto126Algorithm(Algorithm):
                 ))
         else:
             # Stage 3 (6/9): Ichimoku Cloud breakout + Tenkan > Kijun
+            cloud_ready = len(df) >= _ICHIMOKU_CLOUD_MIN_BARS
+            tech.append(Condition(
+                f"일봉 데이터 ≥ {_ICHIMOKU_CLOUD_MIN_BARS}봉", len(df), _ICHIMOKU_CLOUD_MIN_BARS, ">=",
+                cloud_ready, "일목 선행스팬2(52+26) 정확한 구름대 계산 요구 봉수",
+            ))
             tech.append(Condition(
                 "일목 구름대 돌파", self._round_price(curr_price), self._round_price(cloud_top), ">",
-                curr_price > cloud_top, "구름대 상단 돌파",
+                cloud_ready and (curr_price > cloud_top), "구름대 상단 돌파",
             ))
             tech.append(Condition(
                 "전환선 > 기준선", self._round_price(tenkan), self._round_price(kijun), ">",
@@ -315,16 +323,25 @@ class KRFujimoto126Algorithm(Algorithm):
 
         recent_max_rsi = float(df["rsi14"].tail(6).iloc[:-1].max())
 
-        # Cloud-bottom exit is a trend-end signal only after the cloud breakout entry (Stage 3).
-        stage3_cloud = entry_stage >= 3 and curr_price < cloud_bottom
+        # Cloud-bottom exit is a trend-end signal only after the cloud breakout entry (Stage 3)
+        # and only when enough bars exist to compute Senkou Span B (52+26=78) without distortion.
+        cloud_ready = len(df) >= _ICHIMOKU_CLOUD_MIN_BARS
+        stage3_cloud = entry_stage >= 3 and cloud_ready and curr_price < cloud_bottom
         stage3_stop = pnl_rate <= stop_loss
+        kijun_valid = (not pd.isna(kijun)) and kijun > 0.0
         # Protect remaining 6/9 position after Exit 2 by exiting on a Kijun-sen breakdown.
         stage3_kijun = (
             exit3_kijun_enabled
             and current_exit_stage >= 2
-            and not pd.isna(kijun)
-            and kijun > 0.0
+            and kijun_valid
             and curr_price < kijun
+        )
+        # Protect Stage 2 (3/9) positions from sitting in a -2.0% ~ -3.4% grind below Kijun-sen.
+        stage2_kijun_loss = (
+            entry_stage == 2
+            and kijun_valid
+            and curr_price < kijun
+            and pnl_rate <= -0.02
         )
         below_tenkan = (not pd.isna(tenkan)) and tenkan > 0.0 and curr_price < tenkan
         macd_cross_down = prev_macd_hist >= 0.0 and macd_hist < 0.0
@@ -345,7 +362,7 @@ class KRFujimoto126Algorithm(Algorithm):
         conditions: List[Condition] = []
         reason = ""
 
-        if stage3_stop or stage3_cloud or stage3_kijun:
+        if stage3_stop or stage3_cloud or stage3_kijun or stage2_kijun_loss:
             target_stage = 3
             if stage3_stop:
                 conditions.append(Condition("수익률(%)", round(pnl_rate * 100, 2), round(stop_loss * 100, 2), "<=", True, "비상 손절 도달"))
@@ -353,9 +370,13 @@ class KRFujimoto126Algorithm(Algorithm):
             elif stage3_cloud:
                 conditions.append(Condition("일목 구름대 하단 이탈", self._round_price(curr_price), self._round_price(cloud_bottom), "<", True, "추세 종료"))
                 reason = f"3차 전량 청산 (구름대 하단 {self._fmt_price(cloud_bottom)} 이탈)"
-            else:
+            elif stage3_kijun:
                 conditions.append(Condition("일목 기준선 이탈", self._round_price(curr_price), self._round_price(kijun), "<", True, "2차 청산 후 잔여 물량 수익 보호"))
                 reason = f"3차 전량 청산 (2차 청산 후 기준선 {self._fmt_price(kijun)} 이탈)"
+            else:
+                conditions.append(Condition("일목 기준선 이탈", self._round_price(curr_price), self._round_price(kijun), "<", True, "2단계 보유 중 손실 구간 기준선 이탈"))
+                conditions.append(Condition("수익률(%)", round(pnl_rate * 100, 2), -2.0, "<=", True, "2단계 보호 손절선(-2.0%) 도달"))
+                reason = f"3차 전량 청산 (2단계 기준선 {self._fmt_price(kijun)} 이탈 · 수익률 {pnl_rate*100:+.1f}%)"
         elif stage2_macd:
             target_stage = 2
             conditions.append(Condition("MACD Hist 데드크로스", round(macd_hist, 2), 0.0, "<", True, "모멘텀 음전환"))
@@ -372,19 +393,32 @@ class KRFujimoto126Algorithm(Algorithm):
             sell_qty = lot.qty
             ratio = 1.0
         else:
-            if target_stage == 2:
+            # Map held position to cumulative 1:2:6 units (Stage 1: 1, Stage 2: 3, Stage 3: 9)
+            # so partial exits peel off the actual 1-unit (Exit 1) or 2-unit (Exit 2) slices.
+            if entry_stage <= 1:
+                ratio = 1.0
+            elif entry_stage == 2:
+                ratio = (1.0 / 3.0) if target_stage == 1 else 1.0
+            elif target_stage == 2:
                 ratio = (3.0 / 9.0) if current_exit_stage == 0 else (2.0 / 8.0)
             else:
                 ratio = 1.0 / 9.0
-            rounded_qty = int(round(lot.qty * ratio))
-            if rounded_qty < 1:
-                # Too few shares to split proportionally -> exit in full instead of distorting into equal splits
+
+            if ratio >= 1.0:
                 sell_qty = lot.qty
                 ratio = 1.0
                 target_stage = 3
-                reason = f"{reason} → 소량 보유 전량 청산"
+                reason = f"{reason} → {entry_stage}단계 보유 전량 청산"
             else:
-                sell_qty = min(lot.qty, rounded_qty)
+                rounded_qty = int(round(lot.qty * ratio))
+                if rounded_qty < 1:
+                    # Too few shares to split proportionally -> exit in full instead of distorting into equal splits
+                    sell_qty = lot.qty
+                    ratio = 1.0
+                    target_stage = 3
+                    reason = f"{reason} → 소량 보유 전량 청산"
+                else:
+                    sell_qty = min(lot.qty, rounded_qty)
 
         return Signal(
             action=SignalAction.SELL,
