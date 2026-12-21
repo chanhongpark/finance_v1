@@ -19,6 +19,10 @@ from core.watchlist import (
     summarize_change,
 )
 from ui.auth import AppServices
+from ui.components.screening_report import (
+    build_screening_daily_chart,
+    build_screening_monthly_chart,
+)
 
 
 @st.cache_data(ttl="1h", max_entries=500)
@@ -27,6 +31,20 @@ def _get_symbol_name_cached(_data_provider, symbol: str, market: str) -> str:
         return _data_provider.get_symbol_name(symbol, market)
     except Exception:
         return symbol
+
+
+@st.cache_data(ttl="1h", max_entries=200)
+def _load_ohlcv_cached(_data_provider, symbol: str, market: str) -> pd.DataFrame:
+    try:
+        df = _data_provider.get_daily_ohlcv(
+            symbol,
+            market=market,
+            lookback_days=WATCHLIST_LOOKBACK_DAYS,
+            include_live_quote=False,
+        )
+        return df if df is not None else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
 
 
 @st.cache_data(ttl="1h", max_entries=200)
@@ -41,12 +59,9 @@ def _compute_replay_cached(
     algo = default_registry.get(algo_id)
     if algo is None:
         return []
-    df = _data_provider.get_daily_ohlcv(
-        symbol,
-        market=market,
-        lookback_days=WATCHLIST_LOOKBACK_DAYS,
-        include_live_quote=False,
-    )
+    df = _load_ohlcv_cached(_data_provider, symbol, market)
+    if df.empty:
+        return []
     params = json.loads(params_json) if params_json else {}
     return replay_last_n_days(algo, symbol, df, params=params, n_days=n_days)
 
@@ -120,7 +135,14 @@ def _build_replay_chart(points: List[DailyRecommendationPoint], market: str, tit
     return fig
 
 
-def _render_detail(item: Dict[str, Any], name: str, points: List[DailyRecommendationPoint], summary: Dict[str, Any]) -> None:
+def _render_detail(
+    item: Dict[str, Any],
+    name: str,
+    points: List[DailyRecommendationPoint],
+    summary: Dict[str, Any],
+    data_provider: Any = None,
+    algo_params: Dict[str, Any] | None = None,
+) -> None:
     mkt = item["market"]
     sym = item["symbol"]
     algo_id = item["algo_id"]
@@ -140,7 +162,36 @@ def _render_detail(item: Dict[str, Any], name: str, points: List[DailyRecommenda
     m3.metric("추천 점수", score_txt, score_delta)
     m4.metric("10일 중 추천일", f"{summary['signal_days']} / {len(points)}일")
 
-    st.plotly_chart(_build_replay_chart(points, mkt, f"{title} 종가 & 추천 점수"), width="stretch")
+    sma_period = int((algo_params or {}).get("sma_period", 10) or 10)
+    tab_replay, tab_daily, tab_monthly = st.tabs(
+        [
+            "📅 10거래일 추천 변화",
+            "📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)",
+            f"🗓️ 월봉 · SMA({sma_period}) 추세",
+        ]
+    )
+    with tab_replay:
+        st.plotly_chart(_build_replay_chart(points, mkt, f"{title} 종가 & 추천 점수"), width="stretch")
+
+    ohlcv_df = _load_ohlcv_cached(data_provider, sym, mkt) if data_provider is not None else pd.DataFrame()
+    with tab_daily:
+        if ohlcv_df.empty:
+            st.caption("일봉 기술지표 차트를 표시할 데이터가 없습니다.")
+        else:
+            daily_fig = build_screening_daily_chart(ohlcv_df, mkt)
+            if daily_fig is not None:
+                st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
+            else:
+                st.caption("일봉 기술지표 차트를 생성할 데이터가 부족합니다.")
+    with tab_monthly:
+        if ohlcv_df.empty:
+            st.caption("월봉 차트를 표시할 데이터가 없습니다.")
+        else:
+            monthly_fig = build_screening_monthly_chart(ohlcv_df, sma_period=sma_period)
+            if monthly_fig is not None:
+                st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
+            else:
+                st.caption("월봉 차트를 생성할 데이터가 부족합니다.")
 
     added_conds = summary["added_conditions"]
     dropped_conds = summary["dropped_conditions"]
@@ -187,6 +238,7 @@ def render_watchlist(services: AppServices) -> None:
         horizontal=True,
     )
     if c_refresh.button("🔄 새로고침", width="stretch", help="캐시를 비우고 최근 10거래일 변화를 다시 계산합니다."):
+        _load_ohlcv_cached.clear()
         _compute_replay_cached.clear()
         services.sheet.invalidate_cache("Watchlist")
         st.rerun()
@@ -263,9 +315,12 @@ def render_watchlist(services: AppServices) -> None:
 
     selected_entry = next((e for e in enriched if e["item"]["watch_id"] == selected_wid), None)
     if selected_entry is not None:
+        sel_item = selected_entry["item"]
         _render_detail(
-            selected_entry["item"],
+            sel_item,
             selected_entry["name"],
             selected_entry["points"],
             selected_entry["summary"],
+            data_provider=services.data_provider,
+            algo_params=algo_cfgs.get(sel_item["algo_id"], {}).get("params", {}),
         )
