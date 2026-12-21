@@ -142,13 +142,22 @@ def _render_detail(
     summary: Dict[str, Any],
     data_provider: Any = None,
     algo_params: Dict[str, Any] | None = None,
+    sheet: Any = None,
 ) -> None:
     mkt = item["market"]
     sym = item["symbol"]
     algo_id = item["algo_id"]
     title = f"{name} ({sym})" if name and name != sym else sym
 
-    st.subheader(f"📈 {title} · `{algo_id}` 최근 {len(points)}거래일 변화")
+    if sheet is not None:
+        h_col, del_col = st.columns([4, 1])
+        h_col.subheader(f"📈 {title} · `{algo_id}` 최근 {len(points)}거래일 변화")
+        if del_col.button("🗑️ 관심종목 해제", key=f"wl_del_{item['watch_id']}", width="stretch"):
+            sheet.remove_watchlist_item(item["watch_id"])
+            st.toast("관심종목에서 해제했습니다.")
+            st.rerun()
+    else:
+        st.subheader(f"📈 {title} · `{algo_id}` 최근 {len(points)}거래일 변화")
     if not points:
         st.info("일봉 데이터를 불러오지 못해 추이를 표시할 수 없습니다.")
         return
@@ -223,6 +232,27 @@ def _render_detail(
     st.dataframe(pd.DataFrame(timeline_rows), hide_index=True, width="stretch")
 
 
+@st.dialog("📋 관심종목 상세 (최근 10거래일)", width="large")
+def _watchlist_detail_dialog(
+    item: Dict[str, Any],
+    name: str,
+    points: List[DailyRecommendationPoint],
+    summary: Dict[str, Any],
+    data_provider: Any = None,
+    algo_params: Dict[str, Any] | None = None,
+    sheet: Any = None,
+) -> None:
+    _render_detail(
+        item,
+        name,
+        points,
+        summary,
+        data_provider=data_provider,
+        algo_params=algo_params,
+        sheet=sheet,
+    )
+
+
 def render_watchlist(services: AppServices) -> None:
     st.title("⭐ 관심종목 (일별 추천 변화)")
     st.caption(
@@ -281,6 +311,7 @@ def render_watchlist(services: AppServices) -> None:
         disp = f"{name} ({it['symbol']})" if name and name != it["symbol"] else it["symbol"]
         summary_rows.append(
             {
+                "상세": "🔍 상세 ▸",
                 "종목": disp,
                 "시장": it["market"],
                 "알고리즘": it["algo_id"],
@@ -291,36 +322,47 @@ def render_watchlist(services: AppServices) -> None:
                 "10일 추이": sm["spark"] or "-",
             }
         )
-    st.dataframe(pd.DataFrame(summary_rows), hide_index=True, width="stretch")
 
-    st.divider()
-    option_labels = {
-        entry["item"]["watch_id"]: (
-            f"{entry['name']} ({entry['item']['symbol']}) · {entry['item']['market']} · {entry['item']['algo_id']}"
-            if entry["name"] and entry["name"] != entry["item"]["symbol"]
-            else f"{entry['item']['symbol']} · {entry['item']['market']} · {entry['item']['algo_id']}"
-        )
-        for entry in enriched
-    }
-    sel_col, del_col = st.columns([4, 1])
-    selected_wid = sel_col.selectbox(
-        "상세 조회 종목 선택",
-        options=[e["item"]["watch_id"] for e in enriched],
-        format_func=lambda wid: option_labels.get(wid, wid),
+    st.caption("표의 **🔍 상세 ▸** (또는 행의 아무 칸)를 누르면 최근 10거래일 변화·차트·조건 상세가 팝업으로 열립니다.")
+    watch_ids = [e["item"]["watch_id"] for e in enriched]
+    open_key = "watchlist_detail_open"
+    ver_key = "watchlist_table_ver"
+    table_key = f"watchlist_table_{int(st.session_state.get(ver_key, 0))}"
+
+    def _on_table_select() -> None:
+        state = st.session_state.get(table_key)
+        cells = list(((state or {}).get("selection") or {}).get("cells") or [])
+        row_idx = cells[0][0] if cells else None
+        if row_idx is not None and 0 <= int(row_idx) < len(watch_ids):
+            st.session_state[open_key] = watch_ids[int(row_idx)]
+            st.session_state[ver_key] = int(st.session_state.get(ver_key, 0)) + 1
+
+    st.dataframe(
+        pd.DataFrame(summary_rows),
+        hide_index=True,
+        width="stretch",
+        on_select=_on_table_select,
+        selection_mode="single-cell",
+        key=table_key,
+        column_config={
+            "상세": st.column_config.TextColumn(
+                "상세",
+                width="small",
+                help="행의 아무 칸이나 누르면 최근 10거래일 상세와 차트가 팝업으로 열립니다.",
+            ),
+        },
     )
-    if del_col.button("🗑️ 관심종목 해제", width="stretch"):
-        services.sheet.remove_watchlist_item(selected_wid)
-        st.toast("관심종목에서 해제했습니다.")
-        st.rerun()
 
-    selected_entry = next((e for e in enriched if e["item"]["watch_id"] == selected_wid), None)
+    to_open = st.session_state.pop(open_key, None)
+    selected_entry = next((e for e in enriched if e["item"]["watch_id"] == to_open), None)
     if selected_entry is not None:
         sel_item = selected_entry["item"]
-        _render_detail(
+        _watchlist_detail_dialog(
             sel_item,
             selected_entry["name"],
             selected_entry["points"],
             selected_entry["summary"],
             data_provider=services.data_provider,
             algo_params=algo_cfgs.get(sel_item["algo_id"], {}).get("params", {}),
+            sheet=services.sheet,
         )
