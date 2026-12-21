@@ -222,6 +222,106 @@ def test_kr_fujimoto_126_kijun_exit_after_stage2_exit() -> None:
     assert us_sig is not None and us_sig.metadata["next_exit_stage"] == 3
 
 
+def test_kr_fujimoto_126_small_qty_full_exit() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+    # Build series where MACD hist crosses down into negative (triggers Exit 2)
+    df = _fujimoto_df(
+        [20000 - i * 100 for i in range(80)]
+        + [12100, 12300, 12500, 12700, 12600, 12400, 12200, 12000, 11800, 11600, 11500, 11450, 11420]
+    )
+
+    # exit_stage=1 (ratio=2/8=0.25): qty=2 -> round(0.5)=0 -> full exit (2 shares, stage 3)
+    small_lot = Lot(
+        "l_sm2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=2, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 1},
+    )
+    sig_small = algo.evaluate_exit(small_lot, df)
+    assert sig_small is not None
+    assert sig_small.qty == 2
+    assert sig_small.qty_ratio == 1.0
+    assert sig_small.metadata["next_exit_stage"] == 3
+    assert "소량 보유 전량 청산" in sig_small.reason_text
+
+    # exit_stage=1 (ratio=2/8=0.25): qty=4 -> round(1.0)=1 -> normal split exit (1 share, stage 2)
+    normal_lot = Lot(
+        "l_nm4", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=4, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 1},
+    )
+    sig_normal = algo.evaluate_exit(normal_lot, df)
+    assert sig_normal is not None
+    assert sig_normal.qty == 1
+    assert sig_normal.qty_ratio == 0.25
+    assert sig_normal.metadata["next_exit_stage"] == 2
+
+    # exit_stage=0 (ratio=3/9): qty=1 -> round(0.33)=0 -> full exit (1 share, stage 3)
+    one_lot = Lot(
+        "l_sm1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=1, avg_price=11500.0, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    sig_one = algo.evaluate_exit(one_lot, df)
+    assert sig_one is not None
+    assert sig_one.qty == 1
+    assert sig_one.qty_ratio == 1.0
+    assert sig_one.metadata["next_exit_stage"] == 3
+
+
+def test_kr_fujimoto_126_stage2_exit_filters_and_tighter_stop() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+
+    # 1) Stage 2 uses tighter default stop loss (-3.5%) while Stage 1/3 keep -5%
+    df_drop = _fujimoto_df([10000] * 40 + [9900, 9800, 9700, 9600])  # -4% vs avg_price=10000, MACD already < 0
+    lot_s2 = Lot(
+        "l_st2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=3, avg_price=10000.0, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    sig_s2 = algo.evaluate_exit(lot_s2, df_drop)
+    assert sig_s2 is not None
+    assert sig_s2.metadata["next_exit_stage"] == 3
+    assert "비상 손절" in sig_s2.reason_text
+
+    lot_s1 = Lot(
+        "l_st1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=9, avg_price=10000.0, algo_state={"entry_stage": 1, "exit_stage": 0},
+    )
+    assert algo.evaluate_exit(lot_s1, df_drop) is None
+
+    # 2) Exit 1 (RSI >= 70 drop) requires >= +3% profit so Stage 3 is not prematurely blocked
+    from core.indicators import calculate_technical_indicators
+    df_rsi = _fujimoto_df([10000 + i * 20 for i in range(40)] + [10800 + i * 200 for i in range(10)] + [11900])
+    ind_rsi = calculate_technical_indicators(df_rsi, min_bars=5)
+    assert ind_rsi is not None
+    assert float(ind_rsi["rsi14"].tail(6).iloc[:-1].max()) >= 70.0
+    assert float(ind_rsi["rsi14"].iloc[-1]) < 70.0
+    curr_rsi_price = float(ind_rsi["close"].iloc[-1])
+
+    lot_low_pnl = Lot(
+        "l_rsi_low", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=9, avg_price=curr_rsi_price / 1.01, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    assert algo.evaluate_exit(lot_low_pnl, df_rsi) is None
+
+    lot_ok_pnl = Lot(
+        "l_rsi_ok", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=9, avg_price=curr_rsi_price / 1.04, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    sig_rsi = algo.evaluate_exit(lot_ok_pnl, df_rsi)
+    assert sig_rsi is not None and sig_rsi.metadata["next_exit_stage"] == 1
+
+    # 3) macd_stayed_negative does not fire on shallow pullback above tenkan_sen with small pnl
+    df_rebound = _fujimoto_df(
+        [20000 - i * 100 for i in range(80)]
+        + [12100, 12300, 12500, 12700, 12600, 12400, 12200, 12250, 12350]
+    )
+    ind_r = calculate_technical_indicators(df_rebound, min_bars=5)
+    assert ind_r is not None
+    if float(ind_r["macd_hist"].iloc[-1]) < 0.0 and float(ind_r["close"].iloc[-1]) >= float(ind_r["tenkan_sen"].iloc[-1]):
+        lot_shallow = Lot(
+            "l_m_sh", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+            qty=9, avg_price=float(ind_r["close"].iloc[-1]), algo_state={"entry_stage": 2, "exit_stage": 0},
+        )
+        assert algo.evaluate_exit(lot_shallow, df_rebound) is None
+
+
 def test_us_monthly_trend_and_fujimoto_use_usd_pricing() -> None:
     # US Monthly Trend: 12 monthly bars in USD with decimal prices
     closes = [100.0] * 10 + [98.5, 106.25]

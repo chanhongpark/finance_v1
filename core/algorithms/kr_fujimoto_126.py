@@ -60,6 +60,7 @@ def _common_entry_params(require_three_up_default: bool) -> List[ParamSpec]:
         ParamSpec("rsi_oversold", "1단계 RSI 과매도 기준", "float", 30.0, "1단계 매수 RSI 기준선", 15.0, 45.0, 1.0),
         ParamSpec("rsi_overbought", "1차 청산 RSI 과열 기준", "float", 70.0, "1차 청산 RSI 과열 기준선", 60.0, 85.0, 1.0),
         ParamSpec("stop_loss_rate", "비상 손절률", "float", -0.05, "비상 손절 기준 수익률 (-0.05 = -5%)", -0.20, -0.01, 0.005),
+        ParamSpec("stage2_stop_loss_rate", "2단계 비상 손절률", "float", -0.035, "2단계 보유 중 비상 손절 기준 수익률 (-0.035 = -3.5%)", -0.20, -0.01, 0.005),
         ParamSpec(
             "require_three_up", "3증(증수·증익·증배) 필터", "bool", require_three_up_default,
             "네이버 금융 연간 재무제표 기준 매출·영업이익·현금배당이 모두 증가한 종목만 매수 (확인 불가 시 매수 보류)",
@@ -302,11 +303,15 @@ class KRFujimoto126Algorithm(Algorithm):
         cloud_bottom = float(last["cloud_bottom"])
 
         pnl_rate = (curr_price - lot.avg_price) / lot.avg_price
-        stop_loss = float(p["stop_loss_rate"])
+        entry_stage = int(lot.algo_state.get("entry_stage", 1) or 1)
+        stop_loss = (
+            float(p.get("stage2_stop_loss_rate", -0.035))
+            if entry_stage == 2
+            else float(p["stop_loss_rate"])
+        )
         rsi_ob = float(p["rsi_overbought"])
         exit3_kijun_enabled = _as_bool(p.get("exit3_kijun_break", True))
         current_exit_stage = int(lot.algo_state.get("exit_stage", 0))
-        entry_stage = int(lot.algo_state.get("entry_stage", 1) or 1)
 
         recent_max_rsi = float(df["rsi14"].tail(6).iloc[:-1].max())
 
@@ -321,16 +326,19 @@ class KRFujimoto126Algorithm(Algorithm):
             and kijun > 0.0
             and curr_price < kijun
         )
+        below_tenkan = (not pd.isna(tenkan)) and tenkan > 0.0 and curr_price < tenkan
         macd_cross_down = prev_macd_hist >= 0.0 and macd_hist < 0.0
         macd_stayed_negative = (
             entry_stage >= 2
             and macd_hist < 0.0
             and current_exit_stage < 2
             and float(df["macd_hist"].tail(10).max()) > 0.0
+            and (pnl_rate <= -0.015 or below_tenkan)
         )
         stage2_macd = macd_cross_down or macd_stayed_negative
-        stage1_rsi = (recent_max_rsi >= rsi_ob and curr_rsi < rsi_ob) or (
-            pnl_rate >= 0.03 and recent_max_rsi >= (rsi_ob - 5.0) and curr_rsi < prev_rsi and curr_price < tenkan
+        stage1_rsi = pnl_rate >= 0.03 and (
+            (recent_max_rsi >= rsi_ob and curr_rsi < rsi_ob)
+            or (recent_max_rsi >= (rsi_ob - 5.0) and curr_rsi < prev_rsi and curr_price < tenkan)
         )
 
         target_stage = 0
@@ -363,12 +371,20 @@ class KRFujimoto126Algorithm(Algorithm):
         if target_stage == 3:
             sell_qty = lot.qty
             ratio = 1.0
-        elif target_stage == 2:
-            ratio = (3.0 / 9.0) if current_exit_stage == 0 else (2.0 / 8.0)
-            sell_qty = min(lot.qty, max(1, int(round(lot.qty * ratio))))
         else:
-            ratio = 1.0 / 9.0
-            sell_qty = min(lot.qty, max(1, int(round(lot.qty * ratio))))
+            if target_stage == 2:
+                ratio = (3.0 / 9.0) if current_exit_stage == 0 else (2.0 / 8.0)
+            else:
+                ratio = 1.0 / 9.0
+            rounded_qty = int(round(lot.qty * ratio))
+            if rounded_qty < 1:
+                # Too few shares to split proportionally -> exit in full instead of distorting into equal splits
+                sell_qty = lot.qty
+                ratio = 1.0
+                target_stage = 3
+                reason = f"{reason} → 소량 보유 전량 청산"
+            else:
+                sell_qty = min(lot.qty, rounded_qty)
 
         return Signal(
             action=SignalAction.SELL,
