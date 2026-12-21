@@ -14,7 +14,8 @@ Entry stages (1 : 2 : 6 = total 9 units):
 Exit stages (reverse 1 : 2 : 6, migrated from dalpan_kis/core/indicators.py):
 - Exit 1 (1/9): RSI(14) overbought >= 70 then drops below 70 (or profit >= 3% & RSI turning down below tenkan)
 - Exit 2 (2/9): MACD Dead Cross (macd_hist < 0)
-- Exit 3 (6/9, all remaining): Close breaks below Ichimoku cloud_bottom or stop loss
+- Exit 3 (6/9, all remaining): Close breaks below Ichimoku cloud_bottom (entry_stage >= 3),
+  stop loss, or close breaks below kijun_sen after Exit 2 (when exit3_kijun_break is enabled)
 
 Exit gating by entry stage:
 - Cloud-bottom exit applies only once Stage 3 (cloud breakout) has been entered. Stage 1/2 entries
@@ -70,6 +71,10 @@ def _common_entry_params(require_three_up_default: bool) -> List[ParamSpec]:
         ParamSpec(
             "max_add_drawdown", "추가매수 허용 최대 하락률", "float", -0.10,
             "2·3단계 추가매수는 현재가가 보유 평단 대비 이 비율 이상일 때만 허용 (물타기 방지)", -0.30, 0.0, 0.01,
+        ),
+        ParamSpec(
+            "exit3_kijun_break", "2차 청산 후 기준선 이탈 전량 청산", "bool", True,
+            "2차 분할 청산 완료(exit_stage=2) 후 종가가 일목 기준선(kijun_sen)을 하회하면 남은 6/9 물량을 전량 청산",
         ),
     ]
 
@@ -292,11 +297,13 @@ class KRFujimoto126Algorithm(Algorithm):
         macd_hist = float(last["macd_hist"])
         prev_macd_hist = float(prev["macd_hist"])
         tenkan = float(last["tenkan_sen"])
+        kijun = float(last["kijun_sen"])
         cloud_bottom = float(last["cloud_bottom"])
 
         pnl_rate = (curr_price - lot.avg_price) / lot.avg_price
         stop_loss = float(p["stop_loss_rate"])
         rsi_ob = float(p["rsi_overbought"])
+        exit3_kijun_enabled = _as_bool(p.get("exit3_kijun_break", True))
         current_exit_stage = int(lot.algo_state.get("exit_stage", 0))
         entry_stage = int(lot.algo_state.get("entry_stage", 1) or 1)
 
@@ -305,6 +312,14 @@ class KRFujimoto126Algorithm(Algorithm):
         # Cloud-bottom exit is a trend-end signal only after the cloud breakout entry (Stage 3).
         stage3_cloud = entry_stage >= 3 and curr_price < cloud_bottom
         stage3_stop = pnl_rate <= stop_loss
+        # Protect remaining 6/9 position after Exit 2 by exiting on a Kijun-sen breakdown.
+        stage3_kijun = (
+            exit3_kijun_enabled
+            and current_exit_stage >= 2
+            and not pd.isna(kijun)
+            and kijun > 0.0
+            and curr_price < kijun
+        )
         macd_cross_down = prev_macd_hist >= 0.0 and macd_hist < 0.0
         macd_stayed_negative = (
             entry_stage >= 2
@@ -321,14 +336,17 @@ class KRFujimoto126Algorithm(Algorithm):
         conditions: List[Condition] = []
         reason = ""
 
-        if stage3_stop or stage3_cloud:
+        if stage3_stop or stage3_cloud or stage3_kijun:
             target_stage = 3
             if stage3_stop:
                 conditions.append(Condition("수익률(%)", round(pnl_rate * 100, 2), round(stop_loss * 100, 2), "<=", True, "비상 손절 도달"))
                 reason = f"3차 전량 청산 (비상 손절 {pnl_rate*100:+.1f}%)"
-            else:
+            elif stage3_cloud:
                 conditions.append(Condition("일목 구름대 하단 이탈", self._round_price(curr_price), self._round_price(cloud_bottom), "<", True, "추세 종료"))
                 reason = f"3차 전량 청산 (구름대 하단 {self._fmt_price(cloud_bottom)} 이탈)"
+            else:
+                conditions.append(Condition("일목 기준선 이탈", self._round_price(curr_price), self._round_price(kijun), "<", True, "2차 청산 후 잔여 물량 수익 보호"))
+                reason = f"3차 전량 청산 (2차 청산 후 기준선 {self._fmt_price(kijun)} 이탈)"
         elif stage2_macd:
             target_stage = 2
             conditions.append(Condition("MACD Hist 데드크로스", round(macd_hist, 2), 0.0, "<", True, "모멘텀 음전환"))

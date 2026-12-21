@@ -176,6 +176,52 @@ def test_kr_fujimoto_126_macd_negative_fallback_only_after_stage2_entry() -> Non
     assert sig_cross.metadata["next_exit_stage"] == 2
 
 
+def test_kr_fujimoto_126_kijun_exit_after_stage2_exit() -> None:
+    from core.indicators import calculate_technical_indicators
+
+    algo = default_registry.require("kr_fujimoto_126")
+    # Strong uptrend followed by a mild pullback: price drops below kijun_sen while staying well above cloud_bottom
+    prices = [10000 + i * 20 for i in range(60)] + [11200 + i * 150 for i in range(20)] + [14000, 13600, 13200, 12900, 12600]
+    df = _fujimoto_df(prices)
+    ind = calculate_technical_indicators(df, min_bars=5)
+    assert ind is not None
+    last = ind.iloc[-1]
+    assert float(last["close"]) < float(last["kijun_sen"])
+    assert float(last["close"]) > float(last["cloud_bottom"])
+
+    # After Exit 2, breaking below kijun_sen triggers a full Exit 3 even while profitable & above cloud_bottom
+    lot_exit2 = Lot(
+        "l_kj2", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=6, avg_price=11000.0, algo_state={"entry_stage": 3, "exit_stage": 2},
+    )
+    sig = algo.evaluate_exit(lot_exit2, df)
+    assert sig is not None
+    assert sig.action.value == "SELL"
+    assert sig.qty == 6
+    assert sig.metadata["next_exit_stage"] == 3
+    assert "기준선" in sig.reason_text
+
+    # Before Exit 2, the kijun_sen Exit 3 rule does not fire (only Exit 2 MACD may fire)
+    lot_exit1 = Lot(
+        "l_kj1", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=8, avg_price=11000.0, algo_state={"entry_stage": 3, "exit_stage": 1},
+    )
+    sig_exit1 = algo.evaluate_exit(lot_exit1, df)
+    assert sig_exit1 is None or sig_exit1.metadata["next_exit_stage"] != 3
+
+    # Can be disabled via param
+    assert algo.evaluate_exit(lot_exit2, df, params={"exit3_kijun_break": False}) is None
+
+    # US variant inherits the same rule
+    us_algo = default_registry.require("us_fujimoto_126")
+    us_lot = Lot(
+        "l_us_kj2", "NVDA", "US", "us_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=6, avg_price=11000.0, algo_state={"entry_stage": 3, "exit_stage": 2},
+    )
+    us_sig = us_algo.evaluate_exit(us_lot, df)
+    assert us_sig is not None and us_sig.metadata["next_exit_stage"] == 3
+
+
 def test_us_monthly_trend_and_fujimoto_use_usd_pricing() -> None:
     # US Monthly Trend: 12 monthly bars in USD with decimal prices
     closes = [100.0] * 10 + [98.5, 106.25]

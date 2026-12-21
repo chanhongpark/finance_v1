@@ -186,8 +186,13 @@ def compute_lot_guidance_with_status(
         rsi_ob = float(p.get("rsi_overbought", 70.0))
         ma_n = int(float(p.get("stage2_ma_period", 20) or 0))
         max_dd = float(p.get("max_add_drawdown", -0.10))
+        raw_kijun_exit = p.get("exit3_kijun_break", True)
+        exit3_kijun_enabled = (
+            raw_kijun_exit if isinstance(raw_kijun_exit, bool)
+            else str(raw_kijun_exit).strip().lower() in {"1", "true", "yes", "y", "on"}
+        )
 
-        cloud_top = cloud_bottom = None
+        cloud_top = cloud_bottom = kijun_sen = None
         ind = None
         if cached_df is not None and not cached_df.empty:
             work_df = _stitch_live_price_for_indicators(
@@ -197,10 +202,13 @@ def compute_lot_guidance_with_status(
             if ind is not None and not ind.empty:
                 ct = float(ind["cloud_top"].iloc[-1])
                 cb = float(ind["cloud_bottom"].iloc[-1])
+                kj = float(ind["kijun_sen"].iloc[-1])
                 if ct > 0:
                     cloud_top = ct
                 if cb > 0:
                     cloud_bottom = cb
+                if not pd.isna(kj) and kj > 0:
+                    kijun_sen = kj
 
         if exit_stage > 0 and entry_stage < 3:
             items.append(f"⏸️ 추가매수 중단: 분할 청산 진행 중 ({entry_stage}/3단계에서 종료)")
@@ -223,6 +231,10 @@ def compute_lot_guidance_with_status(
             sell_txt = "(1차): RSI≥70 이탈 시(1/9)"
         elif exit_stage == 1:
             sell_txt = "(2차): MACD 데드크로스 시(2/9)"
+        elif exit3_kijun_enabled and kijun_sen is not None:
+            sell_txt = f"(3차): 기준선 **{_fmt_mkt_price(kijun_sen, is_kr)}** 이탈{_fmt_gap_from_curr(current_price, kijun_sen)} 시 전량청산"
+        elif exit3_kijun_enabled:
+            sell_txt = "(3차): 기준선 이탈 시 전량청산"
         else:
             sell_txt = "(3차): 전량청산"
         if entry_stage < 3:
@@ -242,6 +254,8 @@ def compute_lot_guidance_with_status(
                 live_status = ("🚨 손절 전량매도 도달", "danger")
             elif exit_stage < 3 and eff_entry_stage >= 3 and cloud_bottom is not None and curr_px < cloud_bottom:
                 live_status = ("🚨 구름하단 이탈 전량매도", "danger")
+            elif exit_stage == 2 and exit3_kijun_enabled and kijun_sen is not None and curr_px < kijun_sen:
+                live_status = ("🚨 기준선 이탈 전량매도", "danger")
             elif ind is not None and len(ind) >= 2:
                 last = ind.iloc[-1]
                 prev = ind.iloc[-2]
