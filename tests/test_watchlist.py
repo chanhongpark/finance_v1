@@ -231,3 +231,65 @@ def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
     assert not at2.exception
     assert len(at2.dataframe) >= 2
     assert any(s.label == "상세 조회 종목 선택" and len(s.options) == 2 for s in at2.selectbox)
+
+
+def test_screening_detail_popup_toggles_watchlist(tmp_path: Path) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.ensure_schema()
+    item = {
+        "symbol": "AAPL",
+        "bars": 120,
+        "last_date": "2026-12-21",
+        "last_close": 210.5,
+        "live": False,
+        "algos": [
+            {
+                "algo_id": "us_cup_and_handle",
+                "algo_name": "컵앤핸들",
+                "verdict": "NO_SIGNAL",
+                "conditions": [],
+                "notes": [],
+            },
+            {
+                "algo_id": "us_infinite_buying",
+                "algo_name": "무한매수",
+                "verdict": "NO_SIGNAL",
+                "conditions": [],
+                "notes": [],
+            },
+        ],
+    }
+
+    def _run():
+        import streamlit as st
+        from ui.components.screening_report import _render_symbol_detail
+
+        _render_symbol_detail(
+            st.session_state["_item"],
+            "US",
+            lambda s, m: s,
+            data_provider=None,
+            sheet=st.session_state["_sheet"],
+            reopen_key="us_report_open",
+        )
+
+    at = AppTest.from_function(_run, default_timeout=30)
+    at.session_state["_item"] = item
+    at.session_state["_sheet"] = sheet
+    at.run()
+    assert not at.exception
+    # Only supported algorithm (us_cup_and_handle) gets the watchlist button; us_infinite_buying is excluded
+    watch_btns = [b for b in at.button if b.label in ("☆ 관심등록", "★ 관심해제")]
+    assert len(watch_btns) == 1
+    assert watch_btns[0].label == "☆ 관심등록"
+
+    watch_btns[0].click().run()
+    assert not at.exception
+    assert at.session_state["us_report_open"] == "AAPL"
+    items = load_watchlist_items(sheet, use_cache=False)
+    assert len(items) == 1 and items[0]["watch_id"] == "US:AAPL:us_cup_and_handle"
+    assert items[0]["added_price"] == pytest.approx(210.5)
+    assert any(b.label == "★ 관심해제" for b in at.button)

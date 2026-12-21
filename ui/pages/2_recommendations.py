@@ -347,6 +347,7 @@ def _render_kr_screening_tab(services: AppServices) -> None:
             services.data_provider.format_symbol_display,
             key_prefix="kr",
             data_provider=services.data_provider,
+            sheet=services.sheet,
         )
 
 
@@ -460,6 +461,7 @@ def _render_us_screening_tab(services: AppServices) -> None:
             services.data_provider.format_symbol_display,
             key_prefix="us",
             data_provider=services.data_provider,
+            sheet=services.sheet,
         )
 
 

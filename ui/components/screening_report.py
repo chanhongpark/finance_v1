@@ -18,6 +18,12 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from core.indicators import calculate_technical_indicators, normalize_ohlcv, resample_to_monthly
+from core.watchlist import (
+    is_watchlist_supported,
+    is_watchlisted,
+    load_watchlist_items,
+    toggle_watchlist_item,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -758,8 +764,43 @@ def _symbol_detail_dialog(
     market: str,
     format_symbol: Callable[[str, str], str],
     data_provider: Optional[Any] = None,
+    sheet: Optional[Any] = None,
+    reopen_key: Optional[str] = None,
 ) -> None:
-    _render_symbol_detail(item, market, format_symbol, data_provider=data_provider)
+    _render_symbol_detail(
+        item,
+        market,
+        format_symbol,
+        data_provider=data_provider,
+        sheet=sheet,
+        reopen_key=reopen_key,
+    )
+
+
+def _toggle_detail_watchlist(
+    sheet: Any,
+    symbol: str,
+    market: str,
+    algo_id: str,
+    added_price: Optional[float],
+    reopen_key: Optional[str],
+) -> None:
+    try:
+        added, _wid = toggle_watchlist_item(
+            sheet,
+            symbol=symbol,
+            market=market,
+            algo_id=algo_id,
+            added_price=added_price,
+        )
+        if added:
+            st.toast(f"★ {symbol} ({algo_id}) 관심종목에 등록했습니다.")
+        else:
+            st.toast(f"☆ {symbol} ({algo_id}) 관심종목에서 해제했습니다.")
+    except Exception as exc:
+        st.error(f"⚠️ 관심종목을 개인 Sheet에 저장하지 못했습니다: {exc}")
+    if reopen_key:
+        st.session_state[reopen_key] = symbol
 
 
 def _render_symbol_detail(
@@ -767,9 +808,17 @@ def _render_symbol_detail(
     market: str,
     format_symbol: Callable[[str, str], str],
     data_provider: Optional[Any] = None,
+    sheet: Optional[Any] = None,
+    reopen_key: Optional[str] = None,
 ) -> None:
     display = format_symbol(item["symbol"], market)
     live = " (실시간)" if item.get("live") else ""
+    watchlist_items: List[Dict[str, Any]] = []
+    if sheet is not None:
+        try:
+            watchlist_items = load_watchlist_items(sheet)
+        except Exception as exc:
+            logger.warning("Detail popup watchlist load failed for %s (%s): %s", item["symbol"], market, exc)
     with st.container():
         st.markdown(
             _md(
@@ -779,9 +828,29 @@ def _render_symbol_detail(
         )
         _render_symbol_charts(item, market, data_provider)
         for algo_row in item.get("algos", []):
-            name = algo_row.get("algo_name", algo_row.get("algo_id", ""))
+            algo_id = str(algo_row.get("algo_id", "") or "")
+            name = algo_row.get("algo_name", algo_id)
             phase = " · 실시간 시세 반영" if algo_row.get("phase") == "live" else ""
-            st.markdown(f"**{_md(name)}** — {_md(table_cell(algo_row))}{phase}")
+            if sheet is not None and is_watchlist_supported(algo_id):
+                h_col, w_col = st.columns([4, 1])
+                h_col.markdown(f"**{_md(name)}** — {_md(table_cell(algo_row))}{phase}")
+                watched = is_watchlisted(watchlist_items, market, item["symbol"], algo_id)
+                w_col.button(
+                    "★ 관심해제" if watched else "☆ 관심등록",
+                    key=f"detail_watch_{market}_{item['symbol']}_{algo_id}",
+                    width="stretch",
+                    on_click=_toggle_detail_watchlist,
+                    kwargs={
+                        "sheet": sheet,
+                        "symbol": item["symbol"],
+                        "market": market,
+                        "algo_id": algo_id,
+                        "added_price": item.get("last_close"),
+                        "reopen_key": reopen_key,
+                    },
+                )
+            else:
+                st.markdown(f"**{_md(name)}** — {_md(table_cell(algo_row))}{phase}")
             holding = algo_row.get("holding")
             if holding:
                 state = holding.get("algo_state") or {}
@@ -811,6 +880,7 @@ def render_screening_report(
     format_symbol: Callable[[str, str], str],
     key_prefix: str,
     data_provider: Optional[Any] = None,
+    sheet: Optional[Any] = None,
 ) -> None:
     """Runs as its own fragment: filter changes / table clicks rerun only this report, not the whole tab."""
     if not report:
@@ -906,4 +976,11 @@ def render_screening_report(
     to_open = st.session_state.pop(open_key, None)
     item = next((i for i in items if i["symbol"] == to_open), None)
     if item is not None:
-        _symbol_detail_dialog(item, market, format_symbol, data_provider=data_provider)
+        _symbol_detail_dialog(
+            item,
+            market,
+            format_symbol,
+            data_provider=data_provider,
+            sheet=sheet,
+            reopen_key=open_key,
+        )
