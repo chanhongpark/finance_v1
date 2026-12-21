@@ -125,7 +125,8 @@ def _shared_param_specs() -> List[ParamSpec]:
 class KRCupAndHandleAlgorithm(Algorithm):
     id = "kr_cup_and_handle"
     version = "1.1.0"
-    name = "컵앤핸들 돌파 (Cup & Handle)"
+    icon = "☕"
+    name = "☕ 컵앤핸들 돌파 (Cup & Handle)"
     description = (
         "U자형 바닥(컵)과 얕은 조정(핸들) 이후 거래량 증가와 함께 피봇 저항선을 돌파할 때 매수하고, "
         "목표 익절·손절·핸들 저점 이탈 시 청산합니다. 장중에는 경과 시간 기준 예상 일 거래량으로 돌파를 확인합니다."
@@ -528,7 +529,8 @@ class KRCupAndHandleAlgorithm(Algorithm):
 class USCupAndHandleAlgorithm(KRCupAndHandleAlgorithm):
     id = "us_cup_and_handle"
     version = "1.1.0"
-    name = "컵앤핸들 돌파 (Cup & Handle)"
+    icon = "☕"
+    name = "☕ 컵앤핸들 돌파 (Cup & Handle)"
     description = (
         "미국 주식/ETF 대상 U자형 바닥(컵)과 얕은 조정(핸들) 이후 거래량 증가와 함께 피봇 저항선을 돌파할 때 매수하고, "
         "목표 익절·손절·핸들 저점 이탈 시 청산합니다. 장중에는 경과 시간 기준 예상 일 거래량으로 돌파를 확인합니다."

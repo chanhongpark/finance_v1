@@ -594,7 +594,9 @@ def render_lot_card(
             top_l, top_r = st.columns([4, 1])
             top_m = top_r
 
-        algo_badge = "⚠️ 미할당(manual)" if lot.algo_id == "manual" else f"`{lot.algo_id}` v{lot.algo_version}"
+        algo_obj = default_registry.get(lot.algo_id)
+        algo_icon = f"{algo_obj.icon} " if algo_obj is not None and algo_obj.icon else ""
+        algo_badge = "⚠️ 미할당(manual)" if lot.algo_id == "manual" else f"{algo_icon}`{lot.algo_id}` v{lot.algo_version}"
         symbol_title = _format_symbol_title(lot.symbol, lot.market, symbol_name)
         top_l.markdown(f"**{symbol_title}** ({lot.market}) · {algo_badge} · 보유 {metrics.holding_days}일")
         if show_map:
@@ -687,9 +689,11 @@ def render_signal_card(
             c1, c2 = st.columns([3, 1])
             c_watch = None
         action_icon = "🟢 매수" if signal.action.value == "BUY" else "🔴 매도"
+        algo_obj = default_registry.get(signal.algo_id)
+        algo_icon = f"{algo_obj.icon} " if algo_obj is not None and algo_obj.icon else ""
         symbol_title = _format_symbol_title(signal.symbol, signal.market.value, symbol_name)
         c1.markdown(
-            f"**{action_icon} {symbol_title}** ({signal.market.value}) · `{signal.algo_id}` (점수 {signal.score:.0f})"
+            f"**{action_icon} {symbol_title}** ({signal.market.value}) · {algo_icon}`{signal.algo_id}` (점수 {signal.score:.0f})"
         )
         if c_watch is not None and on_watch_click is not None:
             watch_label = "★ 관심해제" if is_watchlisted else "☆ 관심등록"

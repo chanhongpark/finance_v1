@@ -61,7 +61,8 @@ LEGACY_STATE_KEYS: Tuple[str, ...] = (
 class USInfiniteBuyingAlgorithm(Algorithm):
     id = "us_infinite_buying"
     version = "4.0.0"
-    name = "라오어 무한매수법 V4.0 (미국)"
+    icon = "♾️"
+    name = "♾️ 라오어 무한매수법 V4.0 (미국)"
     description = (
         "라오어 무한매수법 V4.0 (체결 기반 T값, 별% 공식, 리버스모드). "
         "일반모드: 전반전(T < 분할수/2) 별지점·평단 LOC 절반씩 매수, 후반전(T >= 분할수/2) 별지점 LOC 1회 매수, "

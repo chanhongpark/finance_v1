@@ -83,7 +83,8 @@ def _common_entry_params(require_three_up_default: bool) -> List[ParamSpec]:
 class KRFujimoto126Algorithm(Algorithm):
     id = "kr_fujimoto_126"
     version = "1.0.0"
-    name = "후지모토 1:2:6 분할매매"
+    icon = "🪜"
+    name = "🪜 후지모토 1:2:6 분할매매"
     description = (
         "3증(증수·증익·증배) 종목에 한해 1단계(RSI 과매도 반등, 1/9) → 2단계(MACD 양수·상승+20일선 회복, 2/9) → "
         "3단계(구름대 돌파+전환선>기준선, 6/9)로 분할 매수하고, 역방향 1:2:6(RSI 과열이탈 → MACD 데드크로스 → "
@@ -391,7 +392,8 @@ class KRFujimoto126Algorithm(Algorithm):
 class USFujimoto126Algorithm(KRFujimoto126Algorithm):
     id = "us_fujimoto_126"
     version = "1.0.0"
-    name = "후지모토 1:2:6 분할매매"
+    icon = "🪜"
+    name = "🪜 후지모토 1:2:6 분할매매"
     description = (
         "미국 주식/ETF 대상 1단계(RSI 과매도 반등, 1/9) → 2단계(MACD 양수·상승+20일선 회복, 2/9) → "
         "3단계(일목 구름대 돌파, 6/9)로 분할 매수하고, 역방향 1:2:6으로 분할 청산합니다."

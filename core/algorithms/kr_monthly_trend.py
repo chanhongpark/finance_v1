@@ -26,7 +26,8 @@ from core.ledger.models import Lot
 class KRMonthlyTrendAlgorithm(Algorithm):
     id = "kr_monthly_trend"
     version = "1.0.0"
-    name = "월봉 10이평 추세추종 (GTAA)"
+    icon = "📈"
+    name = "📈 월봉 10이평 추세추종 (GTAA)"
     description = (
         "국내 대형주 대상 월봉 종가가 10개월 단순이동평균(SMA10)을 상향 돌파하거나 "
         "안정적으로 상회할 때 매수하고, 10개월선 하향 이탈 또는 비상 손절/목표 익절 시 청산합니다."
@@ -390,7 +391,8 @@ class KRMonthlyTrendAlgorithm(Algorithm):
 class USMonthlyTrendAlgorithm(KRMonthlyTrendAlgorithm):
     id = "us_monthly_trend"
     version = "1.0.0"
-    name = "월봉 10이평 추세추종 (GTAA)"
+    icon = "📈"
+    name = "📈 월봉 10이평 추세추종 (GTAA)"
     description = (
         "미국 주식/ETF 대상 월봉 종가가 10개월 단순이동평균(SMA10)을 상향 돌파하거나 "
         "안정적으로 상회할 때 매수하고, 10개월선 하향 이탈 또는 비상 손절/목표 익절 시 청산합니다."

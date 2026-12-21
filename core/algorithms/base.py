@@ -229,6 +229,7 @@ class Algorithm(ABC):
     """
     id: str = ""
     version: str = "1.0.0"
+    icon: str = ""
     name: str = ""
     description: str = ""
     market: Market = Market.KR
