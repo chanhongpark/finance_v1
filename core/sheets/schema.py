@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Dict, List
 
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 
 SHEET_SCHEMAS: Dict[str, List[str]] = {
     "Settings": [
@@ -90,6 +90,15 @@ SHEET_SCHEMAS: Dict[str, List[str]] = {
         "opinion",
         "summary",
         "detail",
+    ],
+    "Watchlist": [
+        "watch_id",
+        "symbol",
+        "market",
+        "algo_id",
+        "added_at",
+        "added_price",
+        "memo",
     ],
 }
 

@@ -1,0 +1,271 @@
+"""Page 6: Watchlist — on-demand 10-trading-day recommendation change tracker (KR & US, excluding US Infinite Buying)."""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
+from core.algorithms import default_registry
+from core.watchlist import (
+    DailyRecommendationPoint,
+    WATCHLIST_LOOKBACK_DAYS,
+    WATCHLIST_REPLAY_DAYS,
+    load_watchlist_items,
+    replay_last_n_days,
+    summarize_change,
+)
+from ui.auth import AppServices
+
+
+@st.cache_data(ttl="1h", max_entries=500)
+def _get_symbol_name_cached(_data_provider, symbol: str, market: str) -> str:
+    try:
+        return _data_provider.get_symbol_name(symbol, market)
+    except Exception:
+        return symbol
+
+
+@st.cache_data(ttl="1h", max_entries=200)
+def _compute_replay_cached(
+    _data_provider,
+    symbol: str,
+    market: str,
+    algo_id: str,
+    params_json: str,
+    n_days: int = WATCHLIST_REPLAY_DAYS,
+) -> List[DailyRecommendationPoint]:
+    algo = default_registry.get(algo_id)
+    if algo is None:
+        return []
+    df = _data_provider.get_daily_ohlcv(
+        symbol,
+        market=market,
+        lookback_days=WATCHLIST_LOOKBACK_DAYS,
+        include_live_quote=False,
+    )
+    params = json.loads(params_json) if params_json else {}
+    return replay_last_n_days(algo, symbol, df, params=params, n_days=n_days)
+
+
+def _fmt_price(val: float | None, market: str) -> str:
+    if val is None or val <= 0:
+        return "-"
+    return f"{val:,.0f}원" if market.upper() == "KR" else f"${val:,.2f}"
+
+
+def _build_replay_chart(points: List[DailyRecommendationPoint], market: str, title: str) -> go.Figure:
+    dates = [p.date for p in points]
+    closes = [p.close for p in points]
+    scores = [p.score if p.has_signal else 0.0 for p in points]
+    sig_dates = [p.date for p in points if p.has_signal]
+    sig_closes = [p.close for p in points if p.has_signal]
+    sig_texts = [f"{p.date}<br>점수: {p.score:.0f}<br>제시가: {_fmt_price(p.price, market)}" for p in points if p.has_signal]
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        row_heights=[0.68, 0.32],
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=closes,
+            mode="lines+markers",
+            name="종가",
+            line=dict(color="#3b82f6", width=2),
+            marker=dict(size=6),
+        ),
+        row=1,
+        col=1,
+    )
+    if sig_dates:
+        fig.add_trace(
+            go.Scatter(
+                x=sig_dates,
+                y=sig_closes,
+                mode="markers",
+                name="매수 추천일",
+                text=sig_texts,
+                hovertemplate="%{text}<extra></extra>",
+                marker=dict(color="#16a34a", size=12, symbol="triangle-up", line=dict(color="#ffffff", width=1)),
+            ),
+            row=1,
+            col=1,
+        )
+    fig.add_trace(
+        go.Bar(
+            x=dates,
+            y=scores,
+            name="추천 점수",
+            marker_color=["#16a34a" if p.has_signal else "#e5e7eb" for p in points],
+        ),
+        row=2,
+        col=1,
+    )
+    fig.update_yaxes(title_text="종가", row=1, col=1)
+    fig.update_yaxes(title_text="점수", range=[0, 105], row=2, col=1)
+    fig.update_layout(
+        title=title,
+        height=420,
+        margin=dict(l=12, r=12, t=40, b=12),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        hovermode="x unified",
+    )
+    return fig
+
+
+def _render_detail(item: Dict[str, Any], name: str, points: List[DailyRecommendationPoint], summary: Dict[str, Any]) -> None:
+    mkt = item["market"]
+    sym = item["symbol"]
+    algo_id = item["algo_id"]
+    title = f"{name} ({sym})" if name and name != sym else sym
+
+    st.subheader(f"📈 {title} · `{algo_id}` 최근 {len(points)}거래일 변화")
+    if not points:
+        st.info("일봉 데이터를 불러오지 못해 추이를 표시할 수 없습니다.")
+        return
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("최근 변화", summary["label"])
+    close_delta = f"{summary['close_pct']:+.2f}%" if summary["close_pct"] is not None else None
+    m2.metric("최근 종가", _fmt_price(summary["latest_close"], mkt), close_delta)
+    score_txt = f"{summary['latest_score']:.0f}" if summary["latest_score"] is not None else "-"
+    score_delta = f"{summary['score_delta']:+.0f}" if summary["score_delta"] is not None else None
+    m3.metric("추천 점수", score_txt, score_delta)
+    m4.metric("10일 중 추천일", f"{summary['signal_days']} / {len(points)}일")
+
+    st.plotly_chart(_build_replay_chart(points, mkt, f"{title} 종가 & 추천 점수"), width="stretch")
+
+    added_conds = summary["added_conditions"]
+    dropped_conds = summary["dropped_conditions"]
+    if added_conds or dropped_conds:
+        dc1, dc2 = st.columns(2)
+        dc1.markdown("**➕ 직전일 대비 새로 충족된 조건**")
+        if added_conds:
+            dc1.markdown(" ".join(f"`{c}`" for c in added_conds))
+        else:
+            dc1.caption("없음")
+        dc2.markdown("**➖ 직전일 대비 이탈한 조건**")
+        if dropped_conds:
+            dc2.markdown(" ".join(f"`{c}`" for c in dropped_conds))
+        else:
+            dc2.caption("없음")
+
+    timeline_rows = []
+    for p in reversed(points):
+        timeline_rows.append(
+            {
+                "거래일": p.date,
+                "종가": _fmt_price(p.close, mkt),
+                "상태": "🟢 매수 추천" if p.has_signal else "⚪ 대기",
+                "점수": f"{p.score:.0f}" if p.has_signal else "-",
+                "제시가": _fmt_price(p.price, mkt) if p.has_signal else "-",
+                "사유": p.reason_text if p.has_signal else "-",
+            }
+        )
+    st.dataframe(pd.DataFrame(timeline_rows), hide_index=True, width="stretch")
+
+
+def render_watchlist(services: AppServices) -> None:
+    st.title("⭐ 관심종목 (일별 추천 변화)")
+    st.caption(
+        f"추천 화면에서 등록한 국내·미국 관심종목(무한매수 제외)의 최근 {WATCHLIST_REPLAY_DAYS}거래일 "
+        "추천 변화를 일봉(기술적 조건) 기준으로 온디맨드 재계산해 보여줍니다."
+    )
+
+    c_filter, c_refresh = st.columns([3, 1])
+    market_filter = c_filter.radio(
+        "시장 필터",
+        options=["ALL", "KR", "US"],
+        format_func=lambda m: {"ALL": "전체", "KR": "국내 (KR)", "US": "미국 (US)"}[m],
+        horizontal=True,
+    )
+    if c_refresh.button("🔄 새로고침", width="stretch", help="캐시를 비우고 최근 10거래일 변화를 다시 계산합니다."):
+        _compute_replay_cached.clear()
+        services.sheet.invalidate_cache("Watchlist")
+        st.rerun()
+
+    items = load_watchlist_items(services.sheet)
+    if market_filter != "ALL":
+        items = [it for it in items if it["market"] == market_filter]
+
+    if not items:
+        st.info("등록된 관심종목이 없습니다. **추천** 메뉴에서 국내/미국 매수 추천 카드의 `☆ 관심등록` 버튼을 눌러 추가해 주세요.")
+        return
+
+    algo_cfgs = services.sheet.load_algorithm_configs()
+    enriched: List[Dict[str, Any]] = []
+    progress = st.progress(0.0, text="관심종목 일별 변화 계산 중...")
+    try:
+        for i, item in enumerate(items):
+            progress.progress(i / max(1, len(items)), text=f"{item['symbol']} ({item['algo_id']}) 분석 중...")
+            params = algo_cfgs.get(item["algo_id"], {}).get("params", {})
+            params_json = json.dumps(params, sort_keys=True, ensure_ascii=False)
+            points = _compute_replay_cached(
+                services.data_provider,
+                item["symbol"],
+                item["market"],
+                item["algo_id"],
+                params_json,
+                WATCHLIST_REPLAY_DAYS,
+            )
+            summary = summarize_change(points)
+            name = _get_symbol_name_cached(services.data_provider, item["symbol"], item["market"])
+            enriched.append({"item": item, "name": name, "points": points, "summary": summary})
+    finally:
+        progress.empty()
+
+    summary_rows = []
+    for entry in enriched:
+        it = entry["item"]
+        sm = entry["summary"]
+        name = entry["name"]
+        disp = f"{name} ({it['symbol']})" if name and name != it["symbol"] else it["symbol"]
+        summary_rows.append(
+            {
+                "종목": disp,
+                "시장": it["market"],
+                "알고리즘": it["algo_id"],
+                "등록일": it["added_at"] or "-",
+                "최근 종가": _fmt_price(sm["latest_close"], it["market"]),
+                "일별 변화": sm["label"],
+                "점수": f"{sm['latest_score']:.0f}" if sm["latest_score"] is not None else "-",
+                "10일 추이": sm["spark"] or "-",
+            }
+        )
+    st.dataframe(pd.DataFrame(summary_rows), hide_index=True, width="stretch")
+
+    st.divider()
+    option_labels = {
+        entry["item"]["watch_id"]: (
+            f"{entry['name']} ({entry['item']['symbol']}) · {entry['item']['market']} · {entry['item']['algo_id']}"
+            if entry["name"] and entry["name"] != entry["item"]["symbol"]
+            else f"{entry['item']['symbol']} · {entry['item']['market']} · {entry['item']['algo_id']}"
+        )
+        for entry in enriched
+    }
+    sel_col, del_col = st.columns([4, 1])
+    selected_wid = sel_col.selectbox(
+        "상세 조회 종목 선택",
+        options=[e["item"]["watch_id"] for e in enriched],
+        format_func=lambda wid: option_labels.get(wid, wid),
+    )
+    if del_col.button("🗑️ 관심종목 해제", width="stretch"):
+        services.sheet.remove_watchlist_item(selected_wid)
+        st.toast("관심종목에서 해제했습니다.")
+        st.rerun()
+
+    selected_entry = next((e for e in enriched if e["item"]["watch_id"] == selected_wid), None)
+    if selected_entry is not None:
+        _render_detail(
+            selected_entry["item"],
+            selected_entry["name"],
+            selected_entry["points"],
+            selected_entry["summary"],
+        )

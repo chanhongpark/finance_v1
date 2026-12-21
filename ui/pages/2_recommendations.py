@@ -9,6 +9,11 @@ import streamlit as st
 from core.algorithms import Market, USInfiniteBuyingAlgorithm, default_registry
 from core.execution.runner import run_kr_screening, run_us_screening
 from core.ledger.models import LotStatus
+from core.watchlist import (
+    is_watchlisted,
+    load_watchlist_items,
+    toggle_watchlist_item,
+)
 from ui.auth import AppServices
 from ui.components.order_dialog import is_signal_consumed, open_order_confirmation_dialog
 from ui.components.responsive_cards import render_signal_card
@@ -82,6 +87,24 @@ def _algo_checkbox_key(user_id: str, algo_id: str) -> str:
 
 def _algo_save_failed_key(user_id: str, scope: str) -> str:
     return f"rec_algo_save_failed_{user_id}_{scope}"
+
+
+def _handle_watch_toggle(services: AppServices, signal) -> None:
+    """Toggle watchlist membership in the personal Watchlist sheet tab."""
+    try:
+        added, _wid = toggle_watchlist_item(
+            services.sheet,
+            symbol=signal.symbol,
+            market=signal.market.value,
+            algo_id=signal.algo_id,
+            added_price=signal.price,
+        )
+        if added:
+            st.toast(f"★ {signal.symbol} ({signal.algo_id}) 관심종목에 등록했습니다.")
+        else:
+            st.toast(f"☆ {signal.symbol} ({signal.algo_id}) 관심종목에서 해제했습니다.")
+    except Exception as exc:
+        st.error(f"⚠️ 관심종목을 개인 Sheet에 저장하지 못했습니다: {exc}")
 
 
 def _try_save_setting(services: AppServices, key: str, value: str) -> bool:
@@ -306,12 +329,15 @@ def _render_kr_screening_tab(services: AppServices) -> None:
         st.subheader(f"🟢 신규 / 추가 매수 제안 ({len(result['buy'])}건)")
         if not result["buy"]:
             st.caption("현재 진입 조건을 충족한 종목이 없습니다.")
+        kr_watchlist_items = load_watchlist_items(services.sheet) if result["buy"] else []
         for idx, sig in enumerate(result["buy"]):
             render_signal_card(
                 sig,
                 idx + 1000,
                 on_order_click=lambda s: open_order_confirmation_dialog(services, s),
                 symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+                is_watchlisted=is_watchlisted(kr_watchlist_items, sig.market.value, sig.symbol, sig.algo_id),
+                on_watch_click=lambda s: _handle_watch_toggle(services, s),
             )
 
         st.divider()
@@ -416,12 +442,15 @@ def _render_us_screening_tab(services: AppServices) -> None:
         st.subheader(f"🟢 미국 신규 / 추가 매수 제안 ({len(us_result['buy'])}건)")
         if not us_result["buy"]:
             st.caption("현재 진입 조건을 충족한 미국 종목이 없습니다.")
+        us_watchlist_items = load_watchlist_items(services.sheet) if us_result["buy"] else []
         for idx, sig in enumerate(us_result["buy"]):
             render_signal_card(
                 sig,
                 idx + 4000,
                 on_order_click=lambda s: open_order_confirmation_dialog(services, s),
                 symbol_name=_get_symbol_name_cached(services.data_provider, sig.symbol, sig.market.value),
+                is_watchlisted=is_watchlisted(us_watchlist_items, sig.market.value, sig.symbol, sig.algo_id),
+                on_watch_click=lambda s: _handle_watch_toggle(services, s),
             )
 
         st.divider()

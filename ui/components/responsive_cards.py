@@ -663,14 +663,28 @@ def render_signal_card(
     idx: int,
     on_order_click: Callable[[Signal], None],
     symbol_name: Optional[str] = None,
+    is_watchlisted: bool = False,
+    on_watch_click: Optional[Callable[[Signal], None]] = None,
 ) -> None:
     with st.container(border=True):
-        c1, c2 = st.columns([3, 1])
+        if on_watch_click is not None:
+            c1, c_watch, c2 = st.columns([3, 1, 1])
+        else:
+            c1, c2 = st.columns([3, 1])
+            c_watch = None
         action_icon = "🟢 매수" if signal.action.value == "BUY" else "🔴 매도"
         symbol_title = _format_symbol_title(signal.symbol, signal.market.value, symbol_name)
         c1.markdown(
             f"**{action_icon} {symbol_title}** ({signal.market.value}) · `{signal.algo_id}` (점수 {signal.score:.0f})"
         )
+        if c_watch is not None and on_watch_click is not None:
+            watch_label = "★ 관심해제" if is_watchlisted else "☆ 관심등록"
+            if c_watch.button(
+                watch_label,
+                key=f"watch_{signal.algo_id}_{signal.symbol}_{idx}",
+                width="stretch",
+            ):
+                on_watch_click(signal)
         if c2.button("주문 확인", key=f"ord_{signal.algo_id}_{signal.symbol}_{idx}", type="primary", width="stretch"):
             on_order_click(signal)
 

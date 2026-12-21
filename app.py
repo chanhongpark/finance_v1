@@ -34,6 +34,10 @@ def _recommendations_page() -> None:
     _render_page("ui.pages.2_recommendations", "render_recommendations")
 
 
+def _watchlist_page() -> None:
+    _render_page("ui.pages.6_watchlist", "render_watchlist")
+
+
 def _history_page() -> None:
     _render_page("ui.pages.3_history", "render_history")
 
@@ -65,6 +69,13 @@ page = st.navigation(
             icon=":material/recommend:",
             url_path="recommendations",
             help="알고리즘 스크리닝 결과와 매수·매도 추천 시그널을 확인합니다.",
+        ),
+        st.Page(
+            _watchlist_page,
+            title="관심종목",
+            icon=":material/bookmark:",
+            url_path="watchlist",
+            help="추천에서 등록한 국내·미국 관심종목의 최근 10거래일 추천 변화를 확인합니다.",
         ),
         st.Page(
             _history_page,

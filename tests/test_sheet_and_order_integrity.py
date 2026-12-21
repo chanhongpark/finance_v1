@@ -555,8 +555,8 @@ def test_sync_queues_pending_order_update_when_fill_write_fails(tmp_path: Path) 
 
 
 def test_corrupted_pending_queue_is_fail_closed_and_schema_version_bumped(tmp_path: Path) -> None:
-    """Review #6 & #7: Corrupted pending_writes.json returns True (fail-closed) and SCHEMA_VERSION is 1.1.0."""
-    assert SCHEMA_VERSION == "1.1.0"
+    """Review #6 & #7: Corrupted pending_writes.json returns True (fail-closed) and SCHEMA_VERSION is 1.2.0."""
+    assert SCHEMA_VERSION == "1.2.0"
     ctx = _make_ctx(tmp_path)
     sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
     sheet._pending_queue_path.write_text("{corrupted json", encoding="utf-8")

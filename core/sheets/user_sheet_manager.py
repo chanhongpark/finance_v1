@@ -871,3 +871,22 @@ class UserSheetManager:
     # ------------------------------------------------------------------
     def load_opinions(self, use_cache: bool = True) -> List[Dict[str, Any]]:
         return self._read_tab("Opinions", use_cache=use_cache)
+
+    # ------------------------------------------------------------------
+    # Watchlist (Tracked recommendation items for daily change replay)
+    # ------------------------------------------------------------------
+    def load_watchlist(self, use_cache: bool = True) -> List[Dict[str, Any]]:
+        return self._read_tab("Watchlist", use_cache=use_cache)
+
+    def save_watchlist(self, items: List[Dict[str, Any]]) -> None:
+        headers = SHEET_SCHEMAS["Watchlist"]
+        rows = [[row.get(col, "") for col in headers] for row in items]
+        self._backend.overwrite_table("Watchlist", headers, rows)
+        self.invalidate_cache("Watchlist")
+
+    def upsert_watchlist_item(self, item: Dict[str, Any]) -> bool:
+        return self._safe_upsert("Watchlist", "watch_id", [item])
+
+    def remove_watchlist_item(self, watch_id: str) -> None:
+        items = [r for r in self.load_watchlist(use_cache=False) if str(r.get("watch_id", "")).strip() != watch_id]
+        self.save_watchlist(items)

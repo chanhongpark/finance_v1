@@ -1,0 +1,233 @@
+"""Tests for Watchlist sheet tab, 10-trading-day replay engine, and Watchlist Streamlit page."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+import pytest
+
+from core.algorithms import Algorithm, Condition, Market, PriceType, Signal, SignalAction, USInfiniteBuyingAlgorithm
+from core.context import ExecutionMode, UserContext, UserCredentials, UserSettings
+from core.kis.client import MockKISClient
+from core.notifier.telegram import TelegramNotifier
+from core.sheets.schema import SCHEMA_VERSION, SHEET_SCHEMAS
+from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
+from core.watchlist import (
+    DailyRecommendationPoint,
+    is_watchlist_supported,
+    is_watchlisted,
+    load_watchlist_items,
+    make_watch_id,
+    replay_last_n_days,
+    summarize_change,
+    toggle_watchlist_item,
+)
+
+
+def _make_ctx(tmp_path: Path) -> UserContext:
+    return UserContext(
+        user_id="wl_tester",
+        credentials=UserCredentials(is_mock=True),
+        sheet_id="sheet_wl",
+        settings=UserSettings(execution_mode=ExecutionMode.SEMI_AUTO),
+        base_data_dir=tmp_path / "data",
+    )
+
+
+def _make_df(n: int = 20, start: float = 100.0) -> pd.DataFrame:
+    dates = pd.date_range("2026-11-01", periods=n, freq="B")
+    return pd.DataFrame(
+        [
+            {
+                "date": d.strftime("%Y-%m-%d"),
+                "open": start + i,
+                "high": start + i + 1,
+                "low": start + i - 1,
+                "close": start + i,
+                "volume": 1000 + i * 10,
+            }
+            for i, d in enumerate(dates)
+        ]
+    )
+
+
+class _DummyAlgo(Algorithm):
+    id = "dummy_entry_algo"
+    version = "1.0.0"
+    name = "Dummy"
+    description = "Dummy test algorithm"
+    market = Market.KR
+
+    def evaluate_entry(
+        self,
+        symbol: str,
+        data: pd.DataFrame,
+        params: Optional[Dict[str, Any]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Signal]:
+        close = float(data["close"].iloc[-1])
+        if close >= 115.0:
+            return Signal(
+                action=SignalAction.BUY,
+                algo_id=self.id,
+                algo_version=self.version,
+                symbol=symbol,
+                market=self.market,
+                price_type=PriceType.LIMIT,
+                price=close,
+                score=70.0 + (close - 115.0),
+                reason_text=f"종가 {close:.0f} 돌파",
+                conditions=[
+                    Condition("돌파", close, 115.0, ">=", True, "돌파"),
+                    Condition("추세", close, 117.0, ">=", close >= 117.0, "추세"),
+                ],
+            )
+        return None
+
+    def evaluate_exit(self, lot, data, params=None, extra=None):
+        return None
+
+
+def test_watchlist_schema_and_sheet_crud(tmp_path: Path) -> None:
+    assert "Watchlist" in SHEET_SCHEMAS
+    assert SCHEMA_VERSION == "1.2.0"
+
+    sheet = UserSheetManager(_make_ctx(tmp_path), InMemorySheetBackend("sheet_wl"))
+    sheet.ensure_schema()
+    assert load_watchlist_items(sheet) == []
+
+    # Add KR and US items
+    added_kr, wid_kr = toggle_watchlist_item(sheet, "005930", "KR", "kr_cup_and_handle", added_price=75000.0)
+    added_us, wid_us = toggle_watchlist_item(sheet, "nvda", "US", "us_fujimoto_126", added_price=140.25)
+    assert added_kr is True and wid_kr == "KR:005930:kr_cup_and_handle"
+    assert added_us is True and wid_us == "US:NVDA:us_fujimoto_126"
+
+    items = load_watchlist_items(sheet, use_cache=False)
+    assert len(items) == 2
+    assert is_watchlisted(items, "KR", "005930", "kr_cup_and_handle")
+    assert is_watchlisted(items, "US", "NVDA", "us_fujimoto_126")
+    assert make_watch_id("us", "nvda", "us_fujimoto_126") == wid_us
+
+    # Toggle off KR
+    added_kr_again, _ = toggle_watchlist_item(sheet, "005930", "KR", "kr_cup_and_handle")
+    assert added_kr_again is False
+    assert len(load_watchlist_items(sheet, use_cache=False)) == 1
+
+    # Remove US directly
+    sheet.remove_watchlist_item(wid_us)
+    assert load_watchlist_items(sheet, use_cache=False) == []
+
+
+def test_watchlist_excludes_us_infinite_buying(tmp_path: Path) -> None:
+    sheet = UserSheetManager(_make_ctx(tmp_path), InMemorySheetBackend("sheet_wl"))
+    sheet.ensure_schema()
+
+    assert is_watchlist_supported("us_infinite_buying") is False
+    assert is_watchlist_supported("kr_cup_and_handle") is True
+    assert is_watchlist_supported("us_cup_and_handle") is True
+
+    with pytest.raises(ValueError):
+        toggle_watchlist_item(sheet, "TQQQ", "US", "us_infinite_buying")
+
+    assert replay_last_n_days(USInfiniteBuyingAlgorithm(), "TQQQ", _make_df(20), n_days=10) == []
+
+
+def test_replay_last_n_days_returns_10_days_and_change_summary() -> None:
+    df = _make_df(20, start=100.0)  # closes 100..119
+    points = replay_last_n_days(_DummyAlgo(), "005930", df, n_days=10)
+
+    assert len(points) == 10
+    assert points[0].close == pytest.approx(110.0)
+    assert points[-1].close == pytest.approx(119.0)
+    assert [p.has_signal for p in points] == [False] * 5 + [True] * 5
+
+    sm = summarize_change(points)
+    assert sm["label"] == "매수 유지 (점수 +1)"
+    assert sm["signal_days"] == 5
+    assert sm["spark"] == "⬜⬜⬜⬜⬜🟩🟩🟩🟩🟩"
+    assert sm["score_delta"] == pytest.approx(1.0)
+    assert sm["added_conditions"] == []
+    assert sm["dropped_conditions"] == []
+
+
+def test_summarize_change_states_and_condition_diff() -> None:
+    p_off = DailyRecommendationPoint("2026-11-10", 100.0, False)
+    p_on1 = DailyRecommendationPoint(
+        "2026-11-11",
+        102.0,
+        True,
+        action="BUY",
+        score=80.0,
+        price=102.0,
+        conditions=[{"name": "A", "passed": True}, {"name": "B", "passed": False}],
+    )
+    p_on2 = DailyRecommendationPoint(
+        "2026-11-12",
+        101.0,
+        True,
+        action="BUY",
+        score=75.0,
+        price=101.0,
+        conditions=[{"name": "A", "passed": False}, {"name": "B", "passed": True}],
+    )
+
+    assert summarize_change([p_off, p_on1])["label"] == "신규 매수"
+    assert summarize_change([p_on1, p_on2])["label"] == "매수 유지 (점수 -5)"
+    assert summarize_change([p_on1, p_on2])["added_conditions"] == ["B"]
+    assert summarize_change([p_on1, p_on2])["dropped_conditions"] == ["A"]
+    assert summarize_change([p_on1, p_off])["label"] == "시그널 이탈"
+    assert summarize_change([p_off, p_off])["label"] == "대기 중"
+
+
+class _FakeProvider:
+    def __init__(self, df: pd.DataFrame) -> None:
+        self.df = df
+
+    def get_daily_ohlcv(self, symbol, market="US", lookback_days=450, include_live_quote=False):
+        return self.df.copy()
+
+    def get_symbol_name(self, symbol, market="KR"):
+        return {"005930": "삼성전자", "NVDA": "NVIDIA"}.get(symbol, symbol)
+
+
+def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
+    import importlib
+    from streamlit.testing.v1 import AppTest
+    from ui.auth import AppServices
+
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, InMemorySheetBackend(ctx.sheet_id))
+    sheet.ensure_schema()
+    services = AppServices(
+        ctx=ctx,
+        sheet=sheet,
+        kis=MockKISClient(ctx),
+        data_provider=_FakeProvider(_make_df(30, start=100.0)),
+        notifier=TelegramNotifier(ctx, dry_run=True),
+    )
+
+    def _run():
+        import importlib
+        import streamlit as st
+
+        mod = importlib.import_module("ui.pages.6_watchlist")
+        mod.render_watchlist(st.session_state["_svc"])
+
+    # Empty state
+    at = AppTest.from_function(_run, default_timeout=30)
+    at.session_state["_svc"] = services
+    at.run()
+    assert not at.exception
+    assert any("등록된 관심종목이 없습니다" in i.value for i in at.info)
+
+    # Populated KR + US state
+    toggle_watchlist_item(sheet, "005930", "KR", "kr_cup_and_handle", added_price=120.0)
+    toggle_watchlist_item(sheet, "NVDA", "US", "us_fujimoto_126", added_price=120.0)
+
+    at2 = AppTest.from_function(_run, default_timeout=30)
+    at2.session_state["_svc"] = services
+    at2.run()
+    assert not at2.exception
+    assert len(at2.dataframe) >= 2
+    assert any(s.label == "상세 조회 종목 선택" and len(s.options) == 2 for s in at2.selectbox)
