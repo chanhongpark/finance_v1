@@ -777,6 +777,9 @@ def _symbol_detail_dialog(
     )
 
 
+_DETAIL_WATCH_FLASH_KEY = "_detail_watch_flash"
+
+
 def _toggle_detail_watchlist(
     sheet: Any,
     symbol: str,
@@ -785,6 +788,7 @@ def _toggle_detail_watchlist(
     added_price: Optional[float],
     reopen_key: Optional[str],
 ) -> None:
+    """Pure state-only callback (no st.toast/st.error inside fragment callback)."""
     try:
         added, _wid = toggle_watchlist_item(
             sheet,
@@ -794,11 +798,11 @@ def _toggle_detail_watchlist(
             added_price=added_price,
         )
         if added:
-            st.toast(f"★ {symbol} ({algo_id}) 관심종목에 등록했습니다.")
+            st.session_state[_DETAIL_WATCH_FLASH_KEY] = ("toast", f"★ {symbol} ({algo_id}) 관심종목에 등록했습니다.")
         else:
-            st.toast(f"☆ {symbol} ({algo_id}) 관심종목에서 해제했습니다.")
+            st.session_state[_DETAIL_WATCH_FLASH_KEY] = ("toast", f"☆ {symbol} ({algo_id}) 관심종목에서 해제했습니다.")
     except Exception as exc:
-        st.error(f"⚠️ 관심종목을 개인 Sheet에 저장하지 못했습니다: {exc}")
+        st.session_state[_DETAIL_WATCH_FLASH_KEY] = ("error", f"⚠️ 관심종목을 개인 Sheet에 저장하지 못했습니다: {exc}")
     if reopen_key:
         st.session_state[reopen_key] = symbol
 
@@ -811,6 +815,13 @@ def _render_symbol_detail(
     sheet: Optional[Any] = None,
     reopen_key: Optional[str] = None,
 ) -> None:
+    flash = st.session_state.pop(_DETAIL_WATCH_FLASH_KEY, None)
+    if flash is not None:
+        kind, msg = flash
+        if kind == "error":
+            st.error(msg)
+        else:
+            st.toast(msg)
     display = format_symbol(item["symbol"], market)
     live = " (실시간)" if item.get("live") else ""
     watchlist_items: List[Dict[str, Any]] = []
