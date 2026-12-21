@@ -630,7 +630,10 @@ def _format_signed_qty(qty: int) -> str:
 
 def _render_kr_fundamental_supply_expander(services: AppServices, symbol: str) -> None:
     """Collapsible KR fundamental (ROE/부채비율/영업이익률/PBR/배당수익률/분기 YoY) & investor supply panel."""
-    with st.expander("📊 펀더멘털 · 수급 상세 (네이버 금융)", expanded=False):
+    exp = st.expander("펀더멘털 · 수급 상세 (네이버 금융)", icon=":material/analytics:", expanded=False, on_change="rerun")
+    if not exp.open:
+        return
+    with exp:
         provider = getattr(services.data_provider, "fundamental_provider", None)
         if not hasattr(provider, "get_order_insight"):
             provider = NaverFundamentalProvider()

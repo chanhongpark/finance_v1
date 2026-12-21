@@ -340,7 +340,6 @@ def _render_kr_screening_tab(services: AppServices) -> None:
                 on_watch_click=lambda s: _handle_watch_toggle(services, s),
             )
 
-        st.divider()
         render_screening_report(
             result.get("diagnostics", []),
             "KR",
@@ -454,7 +453,6 @@ def _render_us_screening_tab(services: AppServices) -> None:
                 on_watch_click=lambda s: _handle_watch_toggle(services, s),
             )
 
-        st.divider()
         render_screening_report(
             us_result.get("diagnostics", []),
             "US",
@@ -536,7 +534,7 @@ def _render_us_infinite_tab(services: AppServices) -> None:
 
 
 def render_recommendations(services: AppServices) -> None:
-    st.title("🎯 오늘의 추천 (매수 / 매도)")
+    st.title("오늘의 추천 (매수 / 매도)", icon=":material/recommend:")
 
     tab_kr, tab_us_screen, tab_us_inf = st.tabs(
         [

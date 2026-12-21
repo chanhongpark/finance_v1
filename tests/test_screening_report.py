@@ -152,7 +152,7 @@ def test_screening_report_component_renders(tmp_path: Path) -> None:
     assert at.selectbox(key="t_report_pick").value is None
 
     # Any later rerun outside the popup closes it (detail is not rendered inline below the table)
-    at.radio(key="t_report_filter").set_value("신호 있음").run()
+    at.segmented_control(key="t_report_filter").set_value("신호 있음").run()
     assert not at.exception
     assert not any("| 판정 |" in m.value for m in at.markdown)
 

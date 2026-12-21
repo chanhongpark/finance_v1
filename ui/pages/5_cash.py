@@ -166,12 +166,11 @@ def _render_cash_overview_fragment(services: AppServices) -> None:
 
     overview: Dict[str, Any] = payload["data"]
     _render_kr_section(overview.get("kr"), overview.get("kr_error"))
-    st.divider()
     _render_us_section(overview.get("us"), overview.get("us_error"))
 
 
 def render_cash(services: AppServices) -> None:
-    st.title("💰 예수금 / 매수가능금액")
+    st.title("예수금 / 매수가능금액", icon=":material/account_balance_wallet:")
     if services.is_offline_demo:
         st.info("⚙️ 로컬/데모 모드입니다. 모의 예수금(MockKISClient) 기준으로 표시됩니다.")
     _render_cash_overview_fragment(services)

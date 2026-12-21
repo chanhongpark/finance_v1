@@ -177,30 +177,35 @@ def _render_detail(
             "📅 10거래일 추천 변화",
             "📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)",
             f"🗓️ 월봉 · SMA({sma_period}) 추세",
-        ]
+        ],
+        on_change="rerun",
     )
-    with tab_replay:
-        st.plotly_chart(_build_replay_chart(points, mkt, f"{title} 종가 & 추천 점수"), width="stretch")
+    if tab_replay.open:
+        with tab_replay:
+            st.plotly_chart(_build_replay_chart(points, mkt, f"{title} 종가 & 추천 점수"), width="stretch")
 
-    ohlcv_df = _load_ohlcv_cached(data_provider, sym, mkt) if data_provider is not None else pd.DataFrame()
-    with tab_daily:
-        if ohlcv_df.empty:
-            st.caption("일봉 기술지표 차트를 표시할 데이터가 없습니다.")
-        else:
-            daily_fig = build_screening_daily_chart(ohlcv_df, mkt)
-            if daily_fig is not None:
-                st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
-            else:
-                st.caption("일봉 기술지표 차트를 생성할 데이터가 부족합니다.")
-    with tab_monthly:
-        if ohlcv_df.empty:
-            st.caption("월봉 차트를 표시할 데이터가 없습니다.")
-        else:
-            monthly_fig = build_screening_monthly_chart(ohlcv_df, sma_period=sma_period)
-            if monthly_fig is not None:
-                st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
-            else:
-                st.caption("월봉 차트를 생성할 데이터가 부족합니다.")
+    if tab_daily.open or tab_monthly.open:
+        ohlcv_df = _load_ohlcv_cached(data_provider, sym, mkt) if data_provider is not None else pd.DataFrame()
+        if tab_daily.open:
+            with tab_daily:
+                if ohlcv_df.empty:
+                    st.caption("일봉 기술지표 차트를 표시할 데이터가 없습니다.")
+                else:
+                    daily_fig = build_screening_daily_chart(ohlcv_df, mkt)
+                    if daily_fig is not None:
+                        st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
+                    else:
+                        st.caption("일봉 기술지표 차트를 생성할 데이터가 부족합니다.")
+        if tab_monthly.open:
+            with tab_monthly:
+                if ohlcv_df.empty:
+                    st.caption("월봉 차트를 표시할 데이터가 없습니다.")
+                else:
+                    monthly_fig = build_screening_monthly_chart(ohlcv_df, sma_period=sma_period)
+                    if monthly_fig is not None:
+                        st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
+                    else:
+                        st.caption("월봉 차트를 생성할 데이터가 부족합니다.")
 
     added_conds = summary["added_conditions"]
     dropped_conds = summary["dropped_conditions"]
@@ -254,20 +259,21 @@ def _watchlist_detail_dialog(
 
 
 def render_watchlist(services: AppServices) -> None:
-    st.title("⭐ 관심종목 (일별 추천 변화)")
+    st.title("관심종목 (일별 추천 변화)", icon=":material/bookmark:")
     st.caption(
         f"추천 화면에서 등록한 국내·미국 관심종목(무한매수 제외)의 최근 {WATCHLIST_REPLAY_DAYS}거래일 "
         "추천 변화를 일봉(기술적 조건) 기준으로 온디맨드 재계산해 보여줍니다."
     )
 
-    c_filter, c_refresh = st.columns([3, 1])
-    market_filter = c_filter.radio(
+    c_filter, c_refresh = st.columns([3, 1], vertical_alignment="bottom")
+    market_filter = c_filter.segmented_control(
         "시장 필터",
         options=["ALL", "KR", "US"],
+        default="ALL",
         format_func=lambda m: {"ALL": "전체", "KR": "국내 (KR)", "US": "미국 (US)"}[m],
-        horizontal=True,
-    )
-    if c_refresh.button("🔄 새로고침", width="stretch", help="캐시를 비우고 최근 10거래일 변화를 다시 계산합니다."):
+        label_visibility="collapsed",
+    ) or "ALL"
+    if c_refresh.button("새로고침", icon=":material/refresh:", width="stretch", help="캐시를 비우고 최근 10거래일 변화를 다시 계산합니다."):
         _load_ohlcv_cached.clear()
         _compute_replay_cached.clear()
         services.sheet.invalidate_cache("Watchlist")

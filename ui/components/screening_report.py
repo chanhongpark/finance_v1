@@ -742,20 +742,23 @@ def _render_symbol_charts(item: Dict[str, Any], market: str, data_provider: Any)
         st.caption(_md("☕ 컵앤핸들 주요 값: " + " · ".join(cup_parts)))
 
     tab_daily, tab_monthly = st.tabs(
-        ["📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)", f"📅 월봉 · SMA({sma_period}) 추세"]
+        ["📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)", f"📅 월봉 · SMA({sma_period}) 추세"],
+        on_change="rerun",
     )
-    with tab_daily:
-        daily_fig = build_screening_daily_chart(df, market, cup_pattern=cup_pat)
-        if daily_fig is not None:
-            st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
-        else:
-            st.caption("일봉 기술지표 차트를 생성할 데이터가 부족합니다.")
-    with tab_monthly:
-        monthly_fig = build_screening_monthly_chart(df, sma_period=sma_period)
-        if monthly_fig is not None:
-            st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
-        else:
-            st.caption("월봉 차트를 생성할 데이터가 부족합니다.")
+    if tab_daily.open:
+        with tab_daily:
+            daily_fig = build_screening_daily_chart(df, market, cup_pattern=cup_pat)
+            if daily_fig is not None:
+                st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
+            else:
+                st.caption("일봉 기술지표 차트를 생성할 데이터가 부족합니다.")
+    if tab_monthly.open:
+        with tab_monthly:
+            monthly_fig = build_screening_monthly_chart(df, sma_period=sma_period)
+            if monthly_fig is not None:
+                st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
+            else:
+                st.caption("월봉 차트를 생성할 데이터가 부족합니다.")
 
 
 @st.dialog("📋 종목 스크리닝 상세", width="large")
@@ -905,13 +908,13 @@ def render_screening_report(
         "조건별 실제값·기준값·기준까지 남은 차이가 팝업으로 열립니다."
     )
 
-    view = st.radio(
+    view = st.segmented_control(
         "표시 범위",
         ["전체", "신호 있음", "신호 없음"],
-        horizontal=True,
+        default="전체",
         key=f"{key_prefix}_report_filter",
         label_visibility="collapsed",
-    )
+    ) or "전체"
     if view == "신호 있음":
         items = [i for i in report if _symbol_has_signal(i)]
     elif view == "신호 없음":

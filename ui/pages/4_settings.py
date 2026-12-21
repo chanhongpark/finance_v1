@@ -11,7 +11,7 @@ from ui.components.tooltips import build_algorithm_tooltip
 
 
 def render_settings(services: AppServices) -> None:
-    st.title("⚙️ 설정")
+    st.title("설정", icon=":material/settings:")
     st.caption(f"모든 설정은 개인 Google Sheet(`{services.sheet.sheet_id}`)에 저장되며 타 사용자와 완전히 분리됩니다.")
 
     user_settings = services.sheet.load_user_settings()

@@ -152,7 +152,7 @@ def _render_audit_tab(services: AppServices) -> None:
 
 
 def render_history(services: AppServices) -> None:
-    st.title("📒 거래 기록 (원장)")
+    st.title("거래 기록 (원장)", icon=":material/receipt_long:")
 
     t_lots, t_fills, t_signals, t_audit = st.tabs(
         ["운영 건 (Lots)", "Fills (체결 원장)", "Signals (시그널 근거)", "Audit (감사 로그)"],
