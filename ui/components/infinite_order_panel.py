@@ -61,6 +61,20 @@ _CASH_HELP = (
     "**잔금 = 예산 + 현 사이클 실현손익 − 보유 원가**\n\n"
     "T가 분할수 − 1을 넘으면(원금 소진) 리버스모드로 전환됩니다."
 )
+_REVERSE_BASE_HELP = (
+    "**직전 5거래일 종가 평균 (당일 진행 캔들 제외)**\n\n"
+    "리버스 2단계 주문의 기준가입니다.\n"
+    "- 매도: 보유수량 × 2/분할수 를 기준가에 LOC 매도\n"
+    "- 매수: 잔금/4 를 (기준가 − 0.01) 에 LOC 쿼터매수\n\n"
+    "리버스 1단계(첫 매도 전)에는 기준가 대신 무조건 매도만 실행됩니다."
+)
+_RECOVERY_HELP = (
+    "**복귀 기준가 = 평단가 × (1 − 목표수익률)**\n\n"
+    "아래 3가지를 모두 충족하면 일반모드로 복귀합니다.\n"
+    "1. 리버스 1단계 무조건 매도 체결 완료\n"
+    "2. T ≤ 분할수 − 1\n"
+    "3. 현재가 > 복귀 기준가"
+)
 
 
 @dataclass
@@ -114,12 +128,15 @@ def load_infinite_context(services: Any, signal: Signal) -> Optional[InfiniteOrd
         if current_price <= 0:
             return None
         algo = USInfiniteBuyingAlgorithm()
+        session_date = market_now("US").strftime("%Y-%m-%d")
         rt = algo.runtime_snapshot(signal.symbol, lot=lot, params=params, current_price=current_price)
+        if rt["reverse"] and df is not None and not df.empty:
+            rt["reverse_base_price"] = algo.reverse_base_price(df, session_date=session_date)
         recs: List[Signal] = []
         if df is not None and not df.empty:
             recs = algo.generate_daily_signals(
                 signal.symbol, df, lot=lot, params=params,
-                extra={"session_date": market_now("US").strftime("%Y-%m-%d"), "current_price": current_price},
+                extra={"session_date": session_date, "current_price": current_price},
             )
         return InfiniteOrderContext(lot=lot, rt=rt, recommendations=recs)
     except Exception:  # evidence only: never block the order flow
@@ -155,7 +172,22 @@ def render_status_panel(rt: Dict[str, Any]) -> None:
             text=f"진행 회차 T = {t_val:g} / {division} ({t_val / max(1, division) * 100:.0f}%)",
         )
         c1, c2, c3, c4 = st.columns(4)
-        if rt["has_pos"]:
+        if rt["reverse"]:
+            c1.metric(
+                "5일 평균 기준가",
+                _usd(rt.get("reverse_base_price")),
+                "리버스 2단계 LOC" if rt["reverse_first_sell_done"] else "1단계 무조건 매도",
+                delta_color="off",
+                help=_REVERSE_BASE_HELP,
+            )
+            c2.metric(
+                "복귀 기준가",
+                _usd(rt.get("recovery_price")),
+                f"평단 -{rt['target_roi'] * 100:.0f}%",
+                delta_color="off",
+                help=_RECOVERY_HELP,
+            )
+        elif rt["has_pos"]:
             c1.metric(
                 "별% · 별지점", f"{rt['star_pct']:+.2f}%", _usd(rt["star_point"]), delta_color="off", help=_STAR_HELP
             )

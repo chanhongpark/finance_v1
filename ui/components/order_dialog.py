@@ -1158,11 +1158,15 @@ def open_order_confirmation_dialog(
     if inf_ctx is not None:
         rt = inf_ctx.rt
         chart_meta = dict(active_signal.metadata or {})
-        for key_name in ("star_point", "target_price"):
-            if rt.get(key_name):
-                chart_meta[key_name] = rt[key_name]
-        if rt["reverse"] and rt.get("recovery_price"):
-            chart_meta["recovery_price"] = rt["recovery_price"]
+        if rt["reverse"]:
+            if rt.get("reverse_base_price") and not chart_meta.get("base_price"):
+                chart_meta["base_price"] = rt["reverse_base_price"]
+            if rt.get("recovery_price"):
+                chart_meta["recovery_price"] = rt["recovery_price"]
+        else:
+            for key_name in ("star_point", "target_price"):
+                if rt.get(key_name):
+                    chart_meta[key_name] = rt[key_name]
         chart_signal = dataclasses.replace(active_signal, metadata=chart_meta)
     _render_evidence_chart(services, chart_signal, sent_price if price_type.requires_price else None)
     if active_signal.conditions:
