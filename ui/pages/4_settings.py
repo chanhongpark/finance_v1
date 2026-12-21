@@ -156,9 +156,55 @@ def _render_algorithm_expander(
     cfg = algo_cfgs.get(algo.id, {"enabled": True, "params": {}})
     raw_algo_params = dict(cfg.get("params", {}) or {})
     merged = algo.merge_params(raw_algo_params)
+    is_cup = algo.id in ("kr_cup_and_handle", "us_cup_and_handle")
+    cup_preset: str | None = None
+    cup_preset_keys: frozenset[str] = frozenset()
+    display_params = dict(merged)
 
     with st.expander(f"{algo.name} ({algo.market.value} · v{algo.version})", expanded=False):
         st.caption(algo.description, help=build_algorithm_tooltip(algo))
+        if is_cup:
+            from core.algorithms.kr_cup_and_handle import (
+                CUP_PRESET_KEYS,
+                CUP_PRESET_LABELS,
+                CUP_PRESETS,
+            )
+
+            cup_preset_keys = CUP_PRESET_KEYS
+            preset_opts = ["strict", "balanced", "aggressive", "manual"]
+            saved_preset = str(merged.get("preset", "strict") or "strict").strip().lower()
+            if saved_preset not in preset_opts:
+                saved_preset = "strict"
+            cup_preset = st.radio(
+                "조건 프리셋",
+                options=preset_opts,
+                index=preset_opts.index(saved_preset),
+                format_func=lambda k: CUP_PRESET_LABELS[k],
+                horizontal=True,
+                key=f"cup_preset_{algo.id}",
+                help="엄격(현재 값) · 보통(균형안) · 적극(적극안) 중 선택하거나, 매뉴얼을 선택해 직전 설정값에서 원하는 항목만 직접 수정할 수 있습니다.",
+            )
+            last_key = f"cup_last_effective_{algo.id}"
+            if cup_preset in CUP_PRESETS:
+                display_params = dict(merged)
+                display_params.update(CUP_PRESETS[cup_preset])
+                display_params["preset"] = cup_preset
+                st.session_state[last_key] = dict(display_params)
+                st.caption(
+                    f"ℹ️ **{CUP_PRESET_LABELS[cup_preset]}** 프리셋 값이 적용됩니다. "
+                    "일부 항목만 조정하려면 **매뉴얼 (직접 설정)**을 선택하세요."
+                )
+            else:
+                # manual: start from the last active/saved effective settings
+                prev_eff = st.session_state.get(last_key)
+                if isinstance(prev_eff, dict):
+                    display_params = dict(prev_eff)
+                else:
+                    display_params = dict(merged)
+                    st.session_state[last_key] = dict(display_params)
+                display_params["preset"] = "manual"
+                st.caption("✏️ **매뉴얼 모드**: 마지막 설정값을 기준으로 원하는 항목을 직접 변경한 뒤 저장하세요.")
+
         with st.form(f"algo_form_{algo.id}"):
             enabled_help = (
                 "해제하면 미국 무한매수 자동 실행에서 제외됩니다."
@@ -167,12 +213,18 @@ def _render_algorithm_expander(
             )
             enabled = st.toggle("알고리즘 활성화", value=bool(cfg.get("enabled", True)), help=enabled_help)
             updated_params = {}
+            if is_cup and cup_preset:
+                updated_params["preset"] = cup_preset
             if algo.id == "us_infinite_buying":
                 st.caption("아래 전역 값은 개별 설정이 없는 신규 종목의 기본값으로 사용됩니다.")
             for spec in algo.params_schema:
-                cur = merged.get(spec.key, spec.default)
+                cur = display_params.get(spec.key, spec.default)
+                field_disabled = is_cup and (cup_preset != "manual") and (spec.key in cup_preset_keys)
+                field_key = f"cup_p_{algo.id}_{cup_preset}_{spec.key}" if is_cup else None
                 if spec.param_type == "bool":
-                    updated_params[spec.key] = st.checkbox(spec.label, value=bool(cur), help=spec.description)
+                    updated_params[spec.key] = st.checkbox(
+                        spec.label, value=bool(cur), help=spec.description, disabled=field_disabled, key=field_key
+                    )
                 elif spec.param_type == "select" and spec.options:
                     coerced_cur = cur
                     if cur not in spec.options and all(isinstance(o, int) for o in spec.options):
@@ -181,7 +233,9 @@ def _render_algorithm_expander(
                         except (TypeError, ValueError):
                             coerced_cur = cur
                     idx = spec.options.index(coerced_cur) if coerced_cur in spec.options else 0
-                    updated_params[spec.key] = st.selectbox(spec.label, options=spec.options, index=idx, help=spec.description)
+                    updated_params[spec.key] = st.selectbox(
+                        spec.label, options=spec.options, index=idx, help=spec.description, disabled=field_disabled, key=field_key
+                    )
                 elif spec.param_type == "int":
                     updated_params[spec.key] = int(
                         st.number_input(
@@ -191,6 +245,8 @@ def _render_algorithm_expander(
                             value=int(cur),
                             step=int(spec.step or 1),
                             help=spec.description,
+                            disabled=field_disabled,
+                            key=field_key,
                         )
                     )
                 else:
@@ -202,6 +258,8 @@ def _render_algorithm_expander(
                             value=float(cur),
                             step=float(spec.step or 0.01),
                             help=spec.description,
+                            disabled=field_disabled,
+                            key=field_key,
                         )
                     )
 
@@ -268,6 +326,8 @@ def _render_algorithm_expander(
 
             if st.form_submit_button(f"{algo.name} 설정 저장"):
                 services.sheet.save_algorithm_config(algo.id, enabled=enabled, params=updated_params)
+                if is_cup:
+                    st.session_state[f"cup_last_effective_{algo.id}"] = dict(updated_params)
                 st.session_state.pop(f"rec_algo_{services.ctx.user_id}_{algo.id}", None)
                 if algo.id == "us_infinite_buying" and sym_configs_out:
                     lots_to_sync = []

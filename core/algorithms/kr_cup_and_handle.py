@@ -32,6 +32,66 @@ _PRIOR_GAIN_LOOKBACK_BARS = 60
 _STAGE2_MAX_PIVOT_GAP_PCT = 0.05
 _INTRADAY_RESOLVABLE_CONDS = frozenset({"피봇 돌파", "거래량 배수"})
 
+CUP_PRESET_LABELS: Dict[str, str] = {
+    "strict": "엄격 (현재 값)",
+    "balanced": "보통 (균형안)",
+    "aggressive": "적극 (적극안)",
+    "manual": "매뉴얼 (직접 설정)",
+}
+
+CUP_PRESETS: Dict[str, Dict[str, Any]] = {
+    "strict": {
+        "min_cup_bars": 20,
+        "max_cup_bars": 80,
+        "min_handle_depth": 0.02,
+        "min_bottom_ratio": 0.40,
+        "min_prior_gain": 0.15,
+        "vol_breakout_mult": 1.3,
+        "max_chase_pct": 0.05,
+        "max_drawdown_from_52w_high": 0.25,
+        "allow_near_pivot": False,
+        "buy_score_threshold": 65,
+        "max_rim_diff": 0.08,
+        "peak_order": 3,
+        "pre_high_tol": 1.02,
+        "wide_pre_high_tol": 1.05,
+    },
+    "balanced": {
+        "min_cup_bars": 15,
+        "max_cup_bars": 100,
+        "min_handle_depth": 0.01,
+        "min_bottom_ratio": 0.25,
+        "min_prior_gain": 0.08,
+        "vol_breakout_mult": 1.1,
+        "max_chase_pct": 0.07,
+        "max_drawdown_from_52w_high": 0.35,
+        "allow_near_pivot": True,
+        "buy_score_threshold": 55,
+        "max_rim_diff": 0.12,
+        "peak_order": 2,
+        "pre_high_tol": 1.05,
+        "wide_pre_high_tol": 1.10,
+    },
+    "aggressive": {
+        "min_cup_bars": 12,
+        "max_cup_bars": 120,
+        "min_handle_depth": 0.005,
+        "min_bottom_ratio": 0.20,
+        "min_prior_gain": 0.05,
+        "vol_breakout_mult": 1.0,
+        "max_chase_pct": 0.10,
+        "max_drawdown_from_52w_high": 0.45,
+        "allow_near_pivot": True,
+        "buy_score_threshold": 50,
+        "max_rim_diff": 0.15,
+        "peak_order": 2,
+        "pre_high_tol": 1.08,
+        "wide_pre_high_tol": 1.15,
+    },
+}
+
+CUP_PRESET_KEYS = frozenset(CUP_PRESETS["strict"].keys())
+
 
 def _shared_param_specs() -> List[ParamSpec]:
     """Market-independent Cup & Handle parameters (budget spec is appended per market)."""
@@ -45,6 +105,10 @@ def _shared_param_specs() -> List[ParamSpec]:
         ParamSpec("min_handle_depth", "핸들 최소 조정폭", "float", 0.02, "우측 고점 대비 핸들 최소 하락률 (평평한 횡보 제외)", 0.0, 0.10, 0.005),
         ParamSpec("min_bottom_ratio", "U자 바닥 비율", "float", 0.40, "컵 하단 1/3 구간에 머문 봉 비율 하한 (직선 V자 ≈ 0.33)", 0.20, 0.70, 0.05),
         ParamSpec("min_prior_gain", "선행 상승률", "float", 0.15, "좌측 고점 이전 60봉(약 3개월) 내 최소 상승률", 0.05, 0.60, 0.01),
+        ParamSpec("max_rim_diff", "좌우 림 높이 차이 상한", "float", 0.08, "좌측 고점(p1)과 우측 고점(p2)의 최대 허용 높이 차이 비율", 0.02, 0.25, 0.01),
+        ParamSpec("peak_order", "스윙 고점 판정 봉수", "int", 3, "좌우 몇 개 봉보다 높아야 스윙 고점으로 인정할지 기준", 1, 5, 1),
+        ParamSpec("pre_high_tol", "직전 25봉 저항 허용 배수", "float", 1.02, "좌측 고점 직전 25봉 최고가 허용 배수 (1.02 = +2%)", 1.0, 1.20, 0.01),
+        ParamSpec("wide_pre_high_tol", "직전 60봉 저항 허용 배수", "float", 1.05, "좌측 고점 이전 60봉 최고가 허용 배수 (1.05 = +5%)", 1.0, 1.30, 0.01),
         ParamSpec("vol_breakout_mult", "돌파 거래량 배수", "float", 1.3, "20일 평균 거래량 대비 돌파 최소 배수", 1.0, 4.0, 0.1),
         ParamSpec("intraday_grace_minutes", "장 초반 거래량 판정 유예(분)", "int", 30, "정규장 시작 후 이 시간 전에는 장중 예상 거래량이 불안정하므로 돌파 판정 보류", 0, 120, 5),
         ParamSpec("max_chase_pct", "돌파 추격 상한", "float", 0.05, "피봇 대비 현재가 최대 상승률 (초과 시 추격 매수 제외)", 0.01, 0.15, 0.005),
@@ -73,6 +137,22 @@ class KRCupAndHandleAlgorithm(Algorithm):
     params_schema = _shared_param_specs() + [
         ParamSpec("budget_per_stock_krw", "종목당 기본 예산(원)", "float", 500_000.0, "1회 진입 시 배정 예산", 100_000.0, 20_000_000.0, 100_000.0),
     ]
+
+    def merge_params(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        ov = dict(overrides or {})
+        raw_preset = ov.get("preset")
+        preset = str(raw_preset or "").strip().lower()
+        if preset in CUP_PRESETS:
+            merged = super().merge_params(None)
+            merged.update(CUP_PRESETS[preset])
+            for k, v in ov.items():
+                if k != "preset" and k not in CUP_PRESET_KEYS:
+                    merged[k] = v
+            merged["preset"] = preset
+            return merged
+        merged = super().merge_params(ov)
+        merged["preset"] = "manual" if preset == "manual" else "strict"
+        return merged
 
     def _intraday_volume_state(self, df: pd.DataFrame, now: Optional[datetime]) -> Optional[Dict[str, float]]:
         """
@@ -160,6 +240,10 @@ class KRCupAndHandleAlgorithm(Algorithm):
             min_prior_gain=float(p["min_prior_gain"]),
             min_handle_depth=float(p["min_handle_depth"]),
             min_bottom_ratio=float(p["min_bottom_ratio"]),
+            max_rim_diff=float(p["max_rim_diff"]),
+            peak_order=int(p["peak_order"]),
+            pre_high_tol=float(p["pre_high_tol"]),
+            wide_pre_high_tol=float(p["wide_pre_high_tol"]),
             curr_vol_fraction=vol_fraction,
             diag=pattern_diag,
         )

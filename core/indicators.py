@@ -233,6 +233,8 @@ def detect_cup_and_handle(
     min_prior_gain: float = 0.15,
     min_handle_depth: float = 0.02,
     min_bottom_ratio: float = 0.40,
+    pre_high_tol: float = 1.02,
+    wide_pre_high_tol: float = 1.05,
     curr_vol_fraction: float = 1.0,
     diag: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -382,12 +384,12 @@ def detect_cup_and_handle(
             has_p1_in_range = True
 
             pre_high = float(np.max(high[overhead_start:p1_idx]))
-            if pre_high > p1_price * 1.02:
+            if pre_high > p1_price * float(pre_high_tol):
                 _record_reject(5, f"좌측 고점(p1) 직전 {overhead_lookback}봉 내 상위 저항 존재")
                 continue
             gain_start = max(0, p1_idx - max(1, int(prior_gain_lookback)))
             wide_pre_high = float(np.max(high[gain_start:p1_idx]))
-            if wide_pre_high > p1_price * 1.05:
+            if wide_pre_high > p1_price * float(wide_pre_high_tol):
                 _record_reject(6, f"좌측 고점(p1) 이전 {prior_gain_lookback}봉 내 상위 저항 존재 (하락 반등 제외)")
                 continue
             # Prior uptrend check over a wider lookback (default 60 bars ≈ 3 months) so steady large-cap advances qualify.
