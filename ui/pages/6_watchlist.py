@@ -10,6 +10,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from core.algorithms import Condition, Market, PriceType, Signal, SignalAction, default_registry
+from core.indicators import calculate_technical_indicators, resample_to_monthly
 from core.watchlist import (
     DailyRecommendationPoint,
     WATCHLIST_LOOKBACK_DAYS,
@@ -24,6 +25,24 @@ from ui.components.screening_report import (
     build_screening_daily_chart,
     build_screening_monthly_chart,
 )
+
+_SMC_ALGO_IDS = {"kr_smc", "us_smc"}
+_CUP_ALGO_IDS = {"kr_cup_and_handle", "us_cup_and_handle"}
+_FUJIMOTO_ALGO_IDS = {"kr_fujimoto_126", "us_fujimoto_126"}
+_MONTHLY_ALGO_IDS = {"kr_monthly_trend", "us_monthly_trend"}
+
+
+def _extract_algo_pattern(algo_id: str, sym: str, ohlcv_df: pd.DataFrame, algo_params: Dict[str, Any] | None, diag_key: str) -> Dict[str, Any] | None:
+    algo = default_registry.get(algo_id)
+    if algo is None:
+        return None
+    diag: Dict[str, Any] = {}
+    try:
+        algo.evaluate_entry(sym, ohlcv_df, params=algo_params, extra={"diagnostics": diag})
+    except Exception:
+        return None
+    raw = diag.get(diag_key)
+    return raw if isinstance(raw, dict) else None
 
 
 @st.cache_data(ttl="1h", max_entries=500)
@@ -277,15 +296,29 @@ def _render_detail(
     m3.metric("추천 점수", score_txt, score_delta)
     m4.metric("10일 중 추천일", f"{summary['signal_days']} / {len(points)}일")
 
-    sma_period = int((algo_params or {}).get("sma_period", 10) or 10)
-    tab_replay, tab_daily, tab_monthly = st.tabs(
-        [
-            "📅 10거래일 추천 변화",
-            "📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)",
-            f"🗓️ 월봉 · SMA({sma_period}) 추세",
-        ],
-        on_change="rerun",
-    )
+    sma_period = int((algo_params or {}).get("sma_period", (algo_params or {}).get("monthly_sma_period", 10)) or 10)
+    is_monthly_algo = algo_id in _MONTHLY_ALGO_IDS
+    if algo_id in _SMC_ALGO_IDS:
+        daily_tab_label = "🧲 일봉 · SMC 패턴 (OB · FVG · CHoCH)"
+    elif algo_id in _CUP_ALGO_IDS:
+        daily_tab_label = "☕ 일봉 · 컵앤핸들 패턴"
+    elif algo_id in _FUJIMOTO_ALGO_IDS:
+        daily_tab_label = "📊 일봉 · 후지모토 126 (일목 · RSI · MACD)"
+    else:
+        daily_tab_label = "📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)"
+    monthly_tab_label = f"🗓️ 월봉 · SMA({sma_period}) 추세"
+
+    if is_monthly_algo:
+        tab_replay, tab_monthly, tab_daily = st.tabs(
+            ["📅 10거래일 추천 변화", monthly_tab_label, daily_tab_label],
+            on_change="rerun",
+        )
+    else:
+        tab_replay, tab_daily, tab_monthly = st.tabs(
+            ["📅 10거래일 추천 변화", daily_tab_label, monthly_tab_label],
+            on_change="rerun",
+        )
+
     if tab_replay.open:
         with tab_replay:
             st.plotly_chart(_build_replay_chart(points, mkt, f"{title} 종가 & 추천 점수"), width="stretch")
@@ -297,7 +330,60 @@ def _render_detail(
                 if ohlcv_df.empty:
                     st.caption("일봉 기술지표 차트를 표시할 데이터가 없습니다.")
                 else:
-                    daily_fig = build_screening_daily_chart(ohlcv_df, mkt)
+                    smc_pat = None
+                    cup_pat = None
+                    if algo_id in _SMC_ALGO_IDS:
+                        raw_pat = _extract_algo_pattern(algo_id, sym, ohlcv_df, algo_params, "smc_pattern")
+                        if raw_pat and raw_pat.get("sweep_date") and raw_pat.get("choch_date"):
+                            smc_pat = raw_pat
+                        if smc_pat is not None:
+                            smc_parts: List[str] = [
+                                f"진입가 **{_fmt_price(smc_pat.get('entry_price'), mkt)}**",
+                                f"목표가 **{_fmt_price(smc_pat.get('target_price'), mkt)}**",
+                                f"손절가 **{_fmt_price(smc_pat.get('stop_loss_price'), mkt)}**",
+                                f"스윕 **{_fmt_price(smc_pat.get('sweep_low'), mkt)}** ({smc_pat.get('sweep_date')})",
+                                f"CHoCH **{_fmt_price(smc_pat.get('choch_level'), mkt)}** ({smc_pat.get('choch_date')})",
+                                f"R:R **{smc_pat.get('rr_ratio')}**",
+                            ]
+                            st.caption("🧲 SMC 주요 값: " + " · ".join(smc_parts))
+                        else:
+                            st.caption("🧲 현재 일봉 기준으로 유효한 SMC 패턴이 검출되지 않았습니다.")
+                    elif algo_id in _CUP_ALGO_IDS:
+                        raw_pat = _extract_algo_pattern(algo_id, sym, ohlcv_df, algo_params, "cup_pattern")
+                        if raw_pat and raw_pat.get("p1_date") and raw_pat.get("p2_date"):
+                            cup_pat = raw_pat
+                        if cup_pat is not None:
+                            cup_parts: List[str] = [
+                                f"피봇 **{_fmt_price(cup_pat.get('pivot_price'), mkt)}**",
+                                f"목표가 **{_fmt_price(cup_pat.get('target_price'), mkt)}**",
+                                f"손절가 **{_fmt_price(cup_pat.get('stop_loss_price'), mkt)}**",
+                                f"좌측고점 **{_fmt_price(cup_pat.get('p1_price'), mkt)}** ({cup_pat.get('p1_date')})",
+                                f"컵바닥 **{_fmt_price(cup_pat.get('cup_low_price'), mkt)}** ({cup_pat.get('cup_low_date')})",
+                                f"우측고점 **{_fmt_price(cup_pat.get('p2_price'), mkt)}** ({cup_pat.get('p2_date')})",
+                                f"핸들저점 **{_fmt_price(cup_pat.get('handle_low_price'), mkt)}** ({cup_pat.get('handle_low_date')})",
+                            ]
+                            st.caption("☕ 컵앤핸들 주요 값: " + " · ".join(cup_parts))
+                        else:
+                            st.caption("☕ 현재 일봉 기준으로 유효한 컵앤핸들 패턴이 검출되지 않았습니다.")
+                    elif algo_id in _FUJIMOTO_ALGO_IDS:
+                        ind_df = calculate_technical_indicators(ohlcv_df, min_bars=5)
+                        if ind_df is not None and not ind_df.empty:
+                            last = ind_df.iloc[-1]
+                            fuj_parts: List[str] = [f"종가 **{_fmt_price(last.get('close'), mkt)}**"]
+                            if pd.notna(last.get("rsi14")):
+                                fuj_parts.append(f"RSI(14) **{float(last['rsi14']):.1f}**")
+                            if pd.notna(last.get("tenkan_sen")):
+                                fuj_parts.append(f"전환선 **{_fmt_price(last['tenkan_sen'], mkt)}**")
+                            if pd.notna(last.get("kijun_sen")):
+                                fuj_parts.append(f"기준선 **{_fmt_price(last['kijun_sen'], mkt)}**")
+                            if pd.notna(last.get("cloud_bottom")) and pd.notna(last.get("cloud_top")):
+                                fuj_parts.append(
+                                    f"구름대 **{_fmt_price(last['cloud_bottom'], mkt)}~{_fmt_price(last['cloud_top'], mkt)}**"
+                                )
+                            if pd.notna(last.get("macd_hist")):
+                                fuj_parts.append(f"MACD Hist **{float(last['macd_hist']):+.2f}**")
+                            st.caption("📊 후지모토 126 주요 값: " + " · ".join(fuj_parts))
+                    daily_fig = build_screening_daily_chart(ohlcv_df, mkt, cup_pattern=cup_pat, smc_pattern=smc_pat)
                     if daily_fig is not None:
                         st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
                     else:
@@ -307,6 +393,17 @@ def _render_detail(
                 if ohlcv_df.empty:
                     st.caption("월봉 차트를 표시할 데이터가 없습니다.")
                 else:
+                    if is_monthly_algo:
+                        monthly_df = resample_to_monthly(ohlcv_df)
+                        if monthly_df is not None and len(monthly_df) >= sma_period:
+                            m_close = float(monthly_df["close"].iloc[-1])
+                            m_sma = float(monthly_df["close"].rolling(window=sma_period).mean().iloc[-1])
+                            if pd.notna(m_sma) and m_sma > 0:
+                                gap_pct = (m_close / m_sma - 1.0) * 100.0
+                                st.caption(
+                                    f"🗓️ 월봉 추세 주요 값: 종가 **{_fmt_price(m_close, mkt)}** · "
+                                    f"월봉 SMA({sma_period}) **{_fmt_price(m_sma, mkt)}** ({gap_pct:+.1f}%)"
+                                )
                     monthly_fig = build_screening_monthly_chart(ohlcv_df, sma_period=sma_period)
                     if monthly_fig is not None:
                         st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
