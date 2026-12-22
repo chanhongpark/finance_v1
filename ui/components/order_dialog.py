@@ -57,6 +57,7 @@ MONTHLY_CHART_BARS = 24
 FUJIMOTO_ALGO_IDS = {"kr_fujimoto_126", "us_fujimoto_126"}
 MONTHLY_TREND_ALGO_IDS = {"kr_monthly_trend", "us_monthly_trend"}
 CUP_AND_HANDLE_ALGO_IDS = {"kr_cup_and_handle", "us_cup_and_handle"}
+SMC_ALGO_IDS = {"kr_smc", "us_smc"}
 
 
 def kr_tick_size(price: float) -> int:
@@ -339,6 +340,7 @@ def _build_price_chart(
     is_monthly = signal.algo_id in MONTHLY_TREND_ALGO_IDS
     show_fujimoto = signal.algo_id in FUJIMOTO_ALGO_IDS
     cup_pat = meta.get("cup_pattern") if signal.algo_id in CUP_AND_HANDLE_ALGO_IDS else None
+    smc_pat = meta.get("smc_pattern") if signal.algo_id in SMC_ALGO_IDS else None
 
     if is_monthly:
         sma_period = int(meta.get("monthly_sma_period", 10) or 10)
@@ -549,6 +551,11 @@ def _build_price_chart(
                 row=1,
                 col=1,
             )
+
+    if isinstance(smc_pat, dict) and smc_pat.get("sweep_date") and smc_pat.get("choch_date"):
+        from ui.components.screening_report import _add_smc_chart_overlay
+
+        _add_smc_chart_overlay(fig, data, smc_pat, signal.market.value, draw_price_lines=False)
 
     vol_colors = ["#d6334c" if c >= o else "#2f6fdb" for o, c in zip(data["open"], data["close"])]
     fig.add_trace(go.Bar(x=data["date"], y=data["volume"], name="거래량", marker_color=vol_colors, opacity=0.6, showlegend=False), row=2, col=1)
@@ -859,6 +866,15 @@ def build_lot_order_signal(
                 meta["pivot_price"] = float(state["pivot_price"])
             if isinstance(state.get("cup_pattern"), dict):
                 meta["cup_pattern"] = state["cup_pattern"]
+        elif algo_id in SMC_ALGO_IDS:
+            tp_rate = float(p.get("target_profit_rate", 0.10))
+            sl_rate = float(p.get("stop_loss_rate", -0.05))
+            custom_tp = float(state.get("target_price", 0.0) or 0.0)
+            custom_sl = float(state.get("stop_loss_price", 0.0) or 0.0)
+            meta["target_price"] = custom_tp if custom_tp > 0 else round_to_tick(avg_price * (1.0 + tp_rate), market_str)
+            meta["stop_loss_price"] = custom_sl if custom_sl > 0 else round_to_tick(avg_price * (1.0 + sl_rate), market_str)
+            if isinstance(state.get("smc_pattern"), dict):
+                meta["smc_pattern"] = state["smc_pattern"]
         elif algo_id in FUJIMOTO_ALGO_IDS:
             sl_rate = float(p.get("stop_loss_rate", -0.05))
             meta["stop_loss_price"] = round_to_tick(avg_price * (1.0 + sl_rate), market_str)

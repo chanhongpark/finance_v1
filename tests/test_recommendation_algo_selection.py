@@ -249,32 +249,33 @@ def test_recommendations_page_checkbox_persists_per_user_and_blocks_empty_select
         at.session_state["_test_services"] = services
         return at.run()
 
-    # 1. User A starts with all 3 KR algorithms checked by default
+    # 1. User A starts with all 4 KR algorithms checked by default
     at_a = _run_kr_tab(services_a)
     assert not at_a.exception
-    assert len(at_a.checkbox) == 3
+    assert len(at_a.checkbox) == 4
     assert all(cb.value is True for cb in at_a.checkbox)
 
     # 2. User A unchecks the first algorithm -> immediately persisted to User A's personal Sheet
     at_a.checkbox[0].set_value(False).run()
     assert not at_a.exception
     cfg_a = sheet_a.load_algorithm_configs(use_cache=False)
-    assert sum(1 for v in cfg_a.values() if v["enabled"]) == 2
+    assert sum(1 for v in cfg_a.values() if v["enabled"]) == 3
     assert sum(1 for v in cfg_a.values() if not v["enabled"]) == 1
 
-    # 3. Fresh session for User A restores the 2-selected state
+    # 3. Fresh session for User A restores the 3-selected state
     at_a_reloaded = _run_kr_tab(services_a)
     assert not at_a_reloaded.exception
-    assert [cb.value for cb in at_a_reloaded.checkbox] == [False, True, True]
+    assert [cb.value for cb in at_a_reloaded.checkbox] == [False, True, True, True]
 
-    # 4. User B's session is completely isolated (still all 3 checked)
+    # 4. User B's session is completely isolated (still all 4 checked)
     at_b = _run_kr_tab(services_b)
     assert not at_b.exception
-    assert [cb.value for cb in at_b.checkbox] == [True, True, True]
+    assert [cb.value for cb in at_b.checkbox] == [True, True, True, True]
 
-    # 5. Unchecking all 3 for User A shows warning and disables Run button
+    # 5. Unchecking all 4 for User A shows warning and disables Run button
     at_a_reloaded.checkbox[1].set_value(False).run()
     at_a_reloaded.checkbox[2].set_value(False).run()
+    at_a_reloaded.checkbox[3].set_value(False).run()
     assert not at_a_reloaded.exception
     assert any("1개 이상 선택" in w.value for w in at_a_reloaded.warning)
     run_btn = next(b for b in at_a_reloaded.button if "스크리닝 실행" in b.label)
@@ -442,6 +443,7 @@ def test_runner_empty_selected_algo_ids_raises_and_all_disabled_adds_note(tmp_pa
             "kr_cup_and_handle": False,
             "kr_fujimoto_126": False,
             "kr_monthly_trend": False,
+            "kr_smc": False,
         }
     )
     res = run_kr_screening(ctx, sheet, provider, ["005930"], include_live_quotes_for_candidates=False)

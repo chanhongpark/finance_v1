@@ -1,0 +1,409 @@
+"""
+KR & US Smart Money Concepts (SMC) 4-Stage Reversal Algorithm.
+
+Stages:
+  1) Liquidity Sweep below prior swing low / equal lows with long lower wick & quick reclaim
+  2) CHoCH (Change of Character): close breakout above the most recent Lower High
+  3) Institutional footprint: Order Block (last bearish candle before impulse) + FVG (3-candle gap)
+  4) Pullback LIMIT entry at FVG/OB zone (supports pre-placed limit orders), SL below OB low, TP at prior major high
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+
+from core.algorithms.base import (
+    Algorithm,
+    Condition,
+    Market,
+    ParamSpec,
+    PriceType,
+    Signal,
+    SignalAction,
+)
+from core.algorithms.registry import register_algorithm
+from core.indicators import calculate_technical_indicators, detect_smc_setup
+from core.ledger.models import Lot
+
+
+def _shared_smc_param_specs() -> List[ParamSpec]:
+    return [
+        ParamSpec("swing_order", "스윙 고/저점 판정 봉수", "int", 3, "좌우 몇 개 봉 기준으로 스윙 고점·저점을 판정할지 설정", 1, 7, 1),
+        ParamSpec("sweep_lookback", "지지선 탐색 기간(봉)", "int", 60, "직전 저점 또는 동일 저점(Equal Lows) 탐색 기간", 15, 180, 5),
+        ParamSpec("eq_low_tol", "동일 저점 허용 오차", "float", 0.015, "2회 지지(Equal Lows)로 인정할 가격 차이 비율 (0.015 = 1.5%)", 0.003, 0.05, 0.005),
+        ParamSpec("min_lower_wick_ratio", "최소 아래꼬리 비율", "float", 0.40, "스윕 캔들 전체 길이 대비 아래꼬리 하한 비율", 0.15, 0.80, 0.05),
+        ParamSpec("max_sweep_depth", "최대 스윕 깊이", "float", 0.05, "지지선 하향 이탈 최대 허용폭 (초과 시 추세 붕괴로 제외)", 0.01, 0.15, 0.01),
+        ParamSpec("reclaim_max_bars", "지지선 복귀 유예(봉)", "int", 2, "지지선 이탈 후 종가 기준 복귀까지 허용하는 봉 수", 0, 5, 1),
+        ParamSpec("choch_max_bars", "CHoCH 돌파 제한(봉)", "int", 20, "유동성 스윕 후 직전 고점(Lower High) 돌파까지 허용 봉 수", 3, 60, 1),
+        ParamSpec("min_fvg_pct", "FVG 최소 갭 비율", "float", 0.005, "연속 3캔들 가격 불균형(FVG) 최소 폭 비율 (0.005 = 0.5%)", 0.001, 0.05, 0.001),
+        ParamSpec("require_fvg", "FVG 동반 필수", "bool", True, "유효한 FVG(시초가 갭 제외·몸통 확장)가 동반될 때만 셋업 인정"),
+        ParamSpec("max_gap_ratio", "시초가 갭 필터 임계치", "float", 0.02, "가운데 임펄스 캔들 시초가가 1번 캔들 고점 대비 이 비율을 초과해 점프하면 가짜 FVG로 제외 (0.02 = 2%)", 0.005, 0.10, 0.005),
+        ParamSpec("max_pullback_wait_bars", "눌림목 대기 한도(봉)", "int", 20, "CHoCH 돌파 이후 눌림목 지정가 대기 유효 기간(봉)", 3, 60, 1),
+        ParamSpec(
+            "entry_zone_mode",
+            "진입 구간 기준",
+            "select",
+            "overlap",
+            "지정가 매수 가격 산출 방식 (overlap: FVG 존재 시 max(OB상단, FVG중간), 없으면 OB상단)",
+            options=["overlap", "fvg_mid", "fvg_top", "ob_top"],
+        ),
+        ParamSpec("sl_buffer_pct", "손절 버퍼 비율", "float", 0.005, "오더블록(OB) 최저점 아래 추가 손절 여유 비율", 0.0, 0.05, 0.005),
+        ParamSpec("min_rr_ratio", "최소 손익비 (R:R)", "float", 2.0, "목표 수익폭 ÷ 손절폭 최소 기준", 1.0, 6.0, 0.2),
+        ParamSpec("tp_lookback", "목표가 탐색 기간(봉)", "int", 120, "직전 주요 고점(TP)을 탐색할 과거 봉 수", 30, 250, 10),
+        ParamSpec("vol_confirm_mult", "거래량 가점 배수", "float", 1.3, "CHoCH 돌파 봉 거래량이 20일 평균의 이 배수 이상이면 점수 가점", 1.0, 4.0, 0.1),
+        ParamSpec("min_trading_value", "최소 20일 평균 거래대금", "float", 0.0, "유동성 최소 필터 (0 = 비활성, 권장: 국내 100억 원 / 미국 1,000만 달러)", 0.0, 100_000_000_000.0, 1_000_000.0),
+        ParamSpec("require_uptrend_ma", "상위 추세 이평선(봉)", "int", 0, "종가가 해당 이동평균 이상일 때만 추천 (0 = 미사용, 예: 50 또는 120)", 0, 250, 10),
+        ParamSpec("max_hold_bars", "시간 손절 보유 한도(봉)", "int", 30, "진입 후 목표가·손절가 미도달 횡보 시 강제 청산(Time Stop) 거래일수 (0 = 비활성)", 0, 120, 5),
+        ParamSpec("target_profit_rate", "기본 목표 익절률(폴백)", "float", 0.10, "저장된 목표가가 없는 수동 Lot의 기본 익절률", 0.03, 0.50, 0.01),
+        ParamSpec("stop_loss_rate", "기본 손절률(폴백)", "float", -0.05, "저장된 손절가가 없는 수동 Lot의 기본 손절률", -0.20, -0.01, 0.005),
+        ParamSpec("buy_score_threshold", "최소 매수 점수", "int", 65, "매수 추천 최소 종합 점수", 0, 100, 5),
+    ]
+
+
+@register_algorithm
+class KRSMCAlgorithm(Algorithm):
+    id = "kr_smc"
+    version = "1.0.0"
+    icon = "🧲"
+    name = "🧲 SMC 유동성 스윕 (OB·FVG)"
+    description = (
+        "1단계 유동성 사냥(직전 저점 스윕+아래꼬리 복귀) → 2단계 추세 전환(CHoCH 돌파) → "
+        "3단계 오더블록(OB)·가격불균형(FVG) 구간 탐지 → 4단계 눌림목 지정가 진입(대기 포함)·"
+        "OB 저점 손절·직전 주요 고점 익절 전략입니다. 거래량 배수는 가점으로 반영합니다."
+    )
+    market = Market.KR
+    _budget_param_key: str = "budget_per_stock_krw"
+    _price_decimals: int = 0
+    _currency_symbol: str = "원"
+    params_schema = _shared_smc_param_specs() + [
+        ParamSpec("budget_per_stock_krw", "종목당 기본 예산(원)", "float", 500_000.0, "1회 진입 시 배정 예산", 100_000.0, 20_000_000.0, 100_000.0),
+    ]
+
+    def _round_price(self, price: float) -> float:
+        p = float(price)
+        if self._price_decimals > 0:
+            return round(p, self._price_decimals)
+        # KRX tick size rounding (KOSPI/KOSDAQ unified since 2023)
+        if p < 2_000:
+            tick = 1
+        elif p < 5_000:
+            tick = 5
+        elif p < 20_000:
+            tick = 10
+        elif p < 50_000:
+            tick = 50
+        elif p < 200_000:
+            tick = 100
+        elif p < 500_000:
+            tick = 500
+        else:
+            tick = 1_000
+        return float(round(p / tick) * tick)
+
+    def _fmt_price(self, price: float) -> str:
+        if self._price_decimals == 0:
+            return f"{price:,.0f}{self._currency_symbol}"
+        return f"{self._currency_symbol}{price:,.{self._price_decimals}f}"
+
+    def _build_smc_payload(self, pattern: Dict[str, Any]) -> Dict[str, Any]:
+        payload: Dict[str, Any] = dict(pattern)
+        for key in (
+            "support_low",
+            "sweep_low",
+            "choch_level",
+            "ob_low",
+            "ob_high",
+            "fvg_low",
+            "fvg_high",
+            "fvg_mid",
+            "entry_price",
+            "stop_loss_price",
+            "target_price",
+        ):
+            val = payload.get(key)
+            if isinstance(val, (int, float)):
+                payload[key] = self._round_price(float(val))
+        return payload
+
+    def evaluate_entry(
+        self,
+        symbol: str,
+        data: pd.DataFrame,
+        params: Optional[Dict[str, Any]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Signal]:
+        p = self.merge_params(params)
+        existing_lot = (extra or {}).get("existing_lot")
+        if existing_lot is not None and int(getattr(existing_lot, "qty", 0) or 0) > 0:
+            self._diag(extra, note="이미 보유 중 → 중복 매수 제외")
+            return None
+
+        df = calculate_technical_indicators(data, min_bars=25)
+        if df is None or len(df) < 25:
+            self._diag(extra, note=f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < 25봉)")
+            return None
+
+        pattern_diag: Dict[str, Any] = {}
+        pattern = detect_smc_setup(
+            df=df,
+            swing_order=int(p["swing_order"]),
+            sweep_lookback=int(p["sweep_lookback"]),
+            eq_low_tol=float(p["eq_low_tol"]),
+            min_lower_wick_ratio=float(p["min_lower_wick_ratio"]),
+            max_sweep_depth=float(p["max_sweep_depth"]),
+            reclaim_max_bars=int(p["reclaim_max_bars"]),
+            choch_max_bars=int(p["choch_max_bars"]),
+            min_fvg_pct=float(p["min_fvg_pct"]),
+            require_fvg=bool(p["require_fvg"]),
+            max_gap_ratio=float(p["max_gap_ratio"]),
+            max_pullback_wait_bars=int(p["max_pullback_wait_bars"]),
+            entry_zone_mode=str(p["entry_zone_mode"]),
+            sl_buffer_pct=float(p["sl_buffer_pct"]),
+            min_rr_ratio=float(p["min_rr_ratio"]),
+            tp_lookback=int(p["tp_lookback"]),
+            vol_confirm_mult=float(p["vol_confirm_mult"]),
+            min_trading_value=float(p["min_trading_value"]),
+            require_uptrend_ma=int(p["require_uptrend_ma"]),
+            diag=pattern_diag,
+        )
+        if not pattern or not pattern.get("is_pattern"):
+            detail = pattern_diag.get("reason") or "SMC 4단계 조건 불충족"
+            self._diag(extra, note=f"SMC 셋업 미검출: {detail}")
+            return None
+
+        smc_payload = self._build_smc_payload(pattern)
+        if isinstance((extra or {}).get("diagnostics"), dict):
+            extra["diagnostics"]["smc_pattern"] = dict(smc_payload)
+
+        entry_price = float(smc_payload["entry_price"])
+        stop_loss_price = float(smc_payload["stop_loss_price"])
+        target_price = float(smc_payload["target_price"])
+        choch_level = float(smc_payload["choch_level"])
+        rr_ratio = float(smc_payload["rr_ratio"])
+        score = float(smc_payload["score"])
+        status = str(smc_payload["status"])
+        status_label = "눌림목 구간 도달" if status == "in_zone" else "지정가 대기"
+        vol_ratio = float(smc_payload["vol_ratio"])
+        vol_confirmed = bool(smc_payload["vol_confirmed"])
+
+        self._diag(
+            extra,
+            note=(
+                f"SMC 검출 ({status_label}): 스윕 {self._fmt_price(float(smc_payload['sweep_low']))} · "
+                f"CHoCH {self._fmt_price(choch_level)} 돌파 · 진입 {self._fmt_price(entry_price)} · "
+                f"손절 {self._fmt_price(stop_loss_price)} · 목표 {self._fmt_price(target_price)} · "
+                f"R:R {rr_ratio:.2f} · CHoCH 거래량 {vol_ratio:.1f}x"
+                f"{' (가점+10)' if vol_confirmed else ''}"
+            ),
+        )
+
+        conditions: List[Condition] = [
+            Condition(
+                name="유동성 스윕",
+                value=f"-{smc_payload['sweep_depth_pct']}% / 꼬리 {smc_payload['lower_wick_ratio_pct']}%",
+                threshold=f"이탈≤{float(p['max_sweep_depth']) * 100:.1f}% / 꼬리≥{float(p['min_lower_wick_ratio']) * 100:.0f}%",
+                op="✓",
+                passed=True,
+                desc="직전 저점(지지선) 하향 이탈 후 긴 아래꼬리로 복귀 확인",
+            ),
+            Condition(
+                name="CHoCH 돌파",
+                value=self._round_price(choch_level),
+                threshold=str(smc_payload.get("choch_date") or ""),
+                op="돌파",
+                passed=True,
+                desc="직전 하락 파동의 고점(Lower High) 종가 돌파 확인",
+            ),
+            Condition(
+                name="OB/FVG 영역",
+                value=(
+                    f"OB {self._fmt_price(float(smc_payload['ob_low']))}~{self._fmt_price(float(smc_payload['ob_high']))}"
+                    + (
+                        f" / FVG {self._fmt_price(float(smc_payload['fvg_low']))}~{self._fmt_price(float(smc_payload['fvg_high']))}"
+                        if smc_payload.get("fvg_low") is not None
+                        else " / FVG 없음"
+                    )
+                ),
+                threshold=status_label,
+                op="지정가",
+                passed=True,
+                desc="기관 매집 흔적(OB/FVG) 기반 눌림목 지정가 진입 구간",
+            ),
+            Condition(
+                name="손익비(R:R)",
+                value=round(rr_ratio, 2),
+                threshold=round(float(p["min_rr_ratio"]), 2),
+                op=">=",
+                passed=rr_ratio >= float(p["min_rr_ratio"]),
+                desc="목표 수익폭 대비 손절폭 비율",
+            ),
+            Condition(
+                name="CHoCH 거래량(가점)",
+                value=round(vol_ratio, 2),
+                threshold=round(float(p["vol_confirm_mult"]), 2),
+                op=">=",
+                passed=True,
+                desc="필수 조건이 아닌 점수 가점 항목 (+10점)",
+            ),
+        ]
+
+        threshold_score = float(p["buy_score_threshold"])
+        cond_score = Condition(
+            name="종합점수",
+            value=round(score, 1),
+            threshold=threshold_score,
+            op=">=",
+            passed=score >= threshold_score,
+            desc="SMC 셋업 최소 종합 점수 충족",
+        )
+        conditions.append(cond_score)
+        self._diag(extra, *conditions)
+
+        if not cond_score.passed:
+            self._diag(extra, note=f"미추천 사유: 종합점수 미달 ({score:.1f}점 < 기준 {threshold_score:.0f}점)")
+            return None
+
+        budget = float(p[self._budget_param_key])
+        qty = max(1, int(budget // entry_price)) if budget >= entry_price and entry_price > 0 else 0
+        if qty <= 0:
+            self._diag(extra, note=f"종목당 예산({self._fmt_price(budget)})으로 1주({self._fmt_price(entry_price)}) 매수 불가")
+            return None
+
+        return Signal(
+            action=SignalAction.BUY,
+            algo_id=self.id,
+            algo_version=self.version,
+            symbol=symbol,
+            market=self.market,
+            price_type=PriceType.LIMIT,
+            price=entry_price,
+            qty=qty,
+            conditions=conditions,
+            score=score,
+            reason_text=(
+                f"SMC {status_label} 지정가 {self._fmt_price(entry_price)} "
+                f"(CHoCH {self._fmt_price(choch_level)}, R:R {rr_ratio:.1f})"
+            ),
+            metadata={
+                "target_price": target_price,
+                "stop_loss_price": stop_loss_price,
+                "smc_pattern": dict(smc_payload),
+            },
+        )
+
+    def evaluate_exit(
+        self,
+        lot: Lot,
+        data: pd.DataFrame,
+        params: Optional[Dict[str, Any]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Signal]:
+        if lot.qty <= 0 or lot.avg_price <= 0:
+            return None
+        p = self.merge_params(params)
+        df = calculate_technical_indicators(data, min_bars=5)
+        if df is None or df.empty:
+            return None
+
+        curr_price = float(df["close"].iloc[-1])
+        pnl_rate = (curr_price - lot.avg_price) / lot.avg_price
+        fallback_tp = float(p["target_profit_rate"])
+        fallback_sl = float(p["stop_loss_rate"])
+
+        state = lot.algo_state or {}
+        custom_stop = float(state.get("stop_loss_price", 0.0) or 0.0)
+        custom_target = float(state.get("target_price", 0.0) or 0.0)
+
+        conditions: List[Condition] = []
+        reason = ""
+        is_urgent_exit = False
+
+        max_hold_bars = int(p["max_hold_bars"])
+        bars_held = 0
+        if max_hold_bars > 0 and lot.buy_date and "date" in df.columns:
+            buy_date_str = str(lot.buy_date)[:10]
+            bars_held = int((df["date"].astype(str).str[:10] > buy_date_str).sum())
+
+        if (custom_stop > 0 and curr_price <= custom_stop) or (custom_stop <= 0 and pnl_rate <= fallback_sl):
+            ref = self._round_price(custom_stop) if custom_stop > 0 else round(fallback_sl * 100, 2)
+            val = self._round_price(curr_price) if custom_stop > 0 else round(pnl_rate * 100, 2)
+            conditions.append(
+                Condition("OB 손절가" if custom_stop > 0 else "수익률(%)", val, ref, "<=", True, "OB 저점 손절 도달")
+            )
+            reason = f"SMC 손절 도달 ({pnl_rate * 100:+.1f}%)"
+            is_urgent_exit = True
+        elif (custom_target > 0 and curr_price >= custom_target) or (custom_target <= 0 and pnl_rate >= fallback_tp):
+            ref = self._round_price(custom_target) if custom_target > 0 else round(fallback_tp * 100, 2)
+            val = self._round_price(curr_price) if custom_target > 0 else round(pnl_rate * 100, 2)
+            conditions.append(
+                Condition("주요고점 익절가" if custom_target > 0 else "수익률(%)", val, ref, ">=", True, "목표 익절 도달")
+            )
+            reason = f"SMC 목표 익절 도달 ({pnl_rate * 100:+.1f}%)"
+        elif max_hold_bars > 0 and bars_held >= max_hold_bars:
+            conditions.append(
+                Condition("보유 거래일수", bars_held, max_hold_bars, ">=", True, "횡보 기간 초과 시간 손절 (Time Stop)")
+            )
+            reason = f"SMC 시간 손절 ({bars_held}봉 ≥ {max_hold_bars}봉, {pnl_rate * 100:+.1f}%)"
+            is_urgent_exit = True
+
+        if not reason:
+            return None
+
+        # KR supports MARKET sells for guaranteed stop-loss fills on gap-downs.
+        # US KIS Open API does not support MARKET sells, so apply a 1% downside-buffered LIMIT price.
+        if is_urgent_exit:
+            if self.market == Market.KR:
+                exit_price_type = PriceType.MARKET
+                exit_price = self._round_price(curr_price)
+            else:
+                exit_price_type = PriceType.LIMIT
+                exit_price = self._round_price(curr_price * 0.99)
+        else:
+            exit_price_type = PriceType.LIMIT
+            exit_price = self._round_price(curr_price)
+
+        exit_meta: Dict[str, Any] = {}
+        if custom_target > 0:
+            exit_meta["target_price"] = custom_target
+        if custom_stop > 0:
+            exit_meta["stop_loss_price"] = custom_stop
+        if isinstance(state.get("smc_pattern"), dict):
+            exit_meta["smc_pattern"] = dict(state["smc_pattern"])
+
+        return Signal(
+            action=SignalAction.SELL,
+            algo_id=self.id,
+            algo_version=self.version,
+            symbol=lot.symbol,
+            market=self.market,
+            price_type=exit_price_type,
+            price=exit_price,
+            qty=lot.qty,
+            qty_ratio=1.0,
+            conditions=conditions,
+            score=100.0,
+            reason_text=reason,
+            lot_id=lot.lot_id,
+            metadata=exit_meta,
+        )
+
+
+@register_algorithm
+class USSMCAlgorithm(KRSMCAlgorithm):
+    id = "us_smc"
+    version = "1.0.0"
+    icon = "🧲"
+    name = "🧲 SMC 유동성 스윕 (OB·FVG)"
+    description = (
+        "미국 주식/ETF 대상 1단계 유동성 사냥(직전 저점 스윕+아래꼬리 복귀) → 2단계 추세 전환(CHoCH 돌파) → "
+        "3단계 오더블록(OB)·가격불균형(FVG) 구간 탐지 → 4단계 눌림목 지정가 진입(대기 포함)·"
+        "OB 저점 손절·직전 주요 고점 익절 전략입니다. 거래량 배수는 가점으로 반영합니다."
+    )
+    market = Market.US
+    _budget_param_key = "budget_per_stock_usd"
+    _price_decimals = 2
+    _currency_symbol = "$"
+    params_schema = _shared_smc_param_specs() + [
+        ParamSpec("budget_per_stock_usd", "종목당 기본 예산(USD)", "float", 500.0, "1회 진입 시 배정 예산 ($)", 100.0, 50_000.0, 100.0),
+    ]

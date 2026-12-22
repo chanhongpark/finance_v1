@@ -1,0 +1,265 @@
+"""
+Unit tests for Smart Money Concepts (SMC) 4-stage algorithm (KR & US),
+detector, exit logic, registry integration, and chart overlay.
+"""
+from __future__ import annotations
+
+import pandas as pd
+
+from core.algorithms import default_registry
+from core.algorithms.base import Market, PriceType, SignalAction
+from core.indicators import detect_smc_setup
+from core.ledger.models import Lot
+from ui.components.screening_report import build_screening_daily_chart
+
+
+def _make_smc_df(
+    *,
+    pullback_to_fvg: bool = False,
+    break_ob_low: bool = False,
+    high_choch_volume: bool = True,
+    currency_scale: float = 1.0,
+) -> pd.DataFrame:
+    """
+    Construct a deterministic 50-bar daily OHLCV DataFrame containing:
+      - Prior major high (~130) for TP
+      - Double bottom / Equal Lows (~100) at bars 14 and 24
+      - Lower High (~110) at bar 29
+      - Sweep bar (bar 34): bearish OB-like candle sweeping down to 97 with long lower wick, closing 101 (>100)
+      - Strong bullish impulse bars (35, 36, 37) creating an FVG and breaking CHoCH (110) at bar 37
+      - Trailing bars either staying above FVG (waiting_pullback), pulling into FVG (in_zone), or breaking OB low
+    """
+    rows = []
+    base_vol = 100_000.0
+    # Bars 0..33
+    closes = [
+        120, 124, 128, 132, 136, 140, 134, 128, 122, 117,  # 0..9  (major high at 5: 140)
+        114, 110, 106, 102, 100.5, 102, 105, 108, 111, 113,  # 10..19 (first low at 14: ~100)
+        111, 108, 105, 102, 100.6, 103, 106, 108, 109.5, 110.0,  # 20..29 (2nd low at 24, LH at 29)
+        108.5, 106.5, 104.5, 103.0,  # 30..33 drift down
+    ]
+    for i, c in enumerate(closes):
+        o = c + 0.5 if (i > 0 and c < closes[i - 1]) else c - 0.5
+        h = max(o, c) + 0.5
+        l = min(o, c) - 0.5
+        if i == 5:
+            h = 140.0
+        elif i == 14:
+            l = 100.0
+        elif i == 24:
+            l = 100.1
+        elif i == 29:
+            h = 110.0
+        rows.append((o, h, l, c, base_vol))
+
+    # Bar 34: Sweep + long lower wick + reclaim above 100.1 (bearish body => also serves as OB)
+    rows.append((102.0, 102.5, 97.0, 101.0, base_vol * 1.5))
+
+    # Bars 35..37: Bullish impulse creating FVG (bar35 high=103.5 < bar37 low=108.0) and CHoCH break (>110)
+    rows.append((101.2, 103.5, 101.0, 103.2, base_vol * 1.2))
+    rows.append((103.5, 108.5, 103.3, 108.2, base_vol * 1.8))
+    choch_vol = base_vol * (2.2 if high_choch_volume else 0.7)
+    rows.append((108.2, 113.0, 108.0, 112.5, choch_vol))
+
+    # Trailing bars 38..40
+    if break_ob_low:
+        rows.append((112.0, 112.2, 105.0, 106.0, base_vol))
+        rows.append((106.0, 106.2, 95.0, 96.0, base_vol))
+    elif pullback_to_fvg:
+        rows.append((112.5, 112.8, 109.0, 109.5, base_vol * 0.8))
+        rows.append((109.5, 109.8, 105.0, 105.8, base_vol * 0.7))
+    else:
+        rows.append((112.5, 114.0, 111.5, 113.5, base_vol * 0.9))
+        rows.append((113.5, 114.5, 112.0, 113.8, base_vol * 0.9))
+
+    dates = pd.date_range("2026-01-01", periods=len(rows), freq="B")
+    return pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "open": [r[0] * currency_scale for r in rows],
+            "high": [r[1] * currency_scale for r in rows],
+            "low": [r[2] * currency_scale for r in rows],
+            "close": [r[3] * currency_scale for r in rows],
+            "volume": [r[4] for r in rows],
+        }
+    )
+
+
+def test_smc_algorithms_registered():
+    kr = default_registry.get("kr_smc")
+    us = default_registry.get("us_smc")
+    assert kr is not None and kr.market == Market.KR
+    assert us is not None and us.market == Market.US
+
+
+def test_detect_smc_waiting_pullback_and_in_zone():
+    df_wait = _make_smc_df(pullback_to_fvg=False)
+    pat_wait = detect_smc_setup(df_wait)
+    assert pat_wait is not None
+    assert pat_wait["is_pattern"] is True
+    assert pat_wait["status"] == "waiting_pullback"
+    assert pat_wait["equal_lows_count"] >= 2
+    assert pat_wait["fvg_low"] is not None and pat_wait["fvg_high"] is not None
+    assert pat_wait["stop_loss_price"] < pat_wait["ob_low"]
+    assert pat_wait["target_price"] >= 140.0
+    assert pat_wait["rr_ratio"] >= 2.0
+
+    df_in = _make_smc_df(pullback_to_fvg=True)
+    pat_in = detect_smc_setup(df_in)
+    assert pat_in is not None
+    assert pat_in["status"] == "in_zone"
+
+
+def test_detect_smc_invalidated_when_ob_low_broken():
+    diag = {}
+    df = _make_smc_df(break_ob_low=True)
+    pat = detect_smc_setup(df, diag=diag)
+    assert pat is None
+    assert "reason" in diag
+
+
+def test_smc_volume_is_score_bonus_only():
+    df_high_vol = _make_smc_df(high_choch_volume=True, currency_scale=100.0)
+    df_low_vol = _make_smc_df(high_choch_volume=False, currency_scale=100.0)
+
+    algo = default_registry.require("kr_smc")
+    sig_hi = algo.evaluate_entry("005930", df_high_vol, params={"budget_per_stock_krw": 1_000_000})
+    sig_lo = algo.evaluate_entry("005930", df_low_vol, params={"budget_per_stock_krw": 1_000_000})
+
+    assert sig_hi is not None
+    assert sig_lo is not None
+    assert sig_hi.price_type == PriceType.LIMIT
+    assert sig_hi.action == SignalAction.BUY
+    assert sig_hi.score == sig_lo.score + 10.0
+
+
+def test_smc_us_entry_and_metadata():
+    df = _make_smc_df(pullback_to_fvg=False, currency_scale=1.0)
+    algo = default_registry.require("us_smc")
+    sig = algo.evaluate_entry("AAPL", df, params={"budget_per_stock_usd": 1_000.0})
+    assert sig is not None
+    assert sig.market == Market.US
+    assert sig.price_type == PriceType.LIMIT
+    assert "smc_pattern" in sig.metadata
+    assert sig.qty is not None and sig.qty >= 1
+
+
+def test_smc_evaluate_exit_sl_and_tp():
+    algo = default_registry.require("kr_smc")
+    lot = Lot(
+        lot_id="smc-1",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_smc",
+        algo_version="1.0.0",
+        qty=10,
+        avg_price=10_500.0,
+        buy_date="2026-02-20",
+        algo_state={"stop_loss_price": 9_600.0, "target_price": 13_200.0},
+    )
+
+    df_hold = pd.DataFrame({
+        "date": pd.date_range("2026-02-10", periods=10, freq="B").strftime("%Y-%m-%d"),
+        "open": [10_500.0] * 10, "high": [10_800.0] * 10, "low": [10_200.0] * 10, "close": [10_600.0] * 10, "volume": [10_000.0] * 10,
+    })
+    assert algo.evaluate_exit(lot, df_hold) is None
+
+    df_sl = df_hold.copy()
+    df_sl.loc[df_sl.index[-1], "close"] = 9_500.0
+    sig_sl = algo.evaluate_exit(lot, df_sl)
+    assert sig_sl is not None and sig_sl.action == SignalAction.SELL
+    assert sig_sl.price_type == PriceType.MARKET
+    assert "손절" in sig_sl.reason_text
+
+    df_tp = df_hold.copy()
+    df_tp.loc[df_tp.index[-1], "close"] = 13_300.0
+    sig_tp = algo.evaluate_exit(lot, df_tp)
+    assert sig_tp is not None and sig_tp.action == SignalAction.SELL
+    assert sig_tp.price_type == PriceType.LIMIT
+    assert "익절" in sig_tp.reason_text
+
+    # US SL uses downside-buffered LIMIT (since KIS US Open API has no MARKET sell)
+    us_algo = default_registry.require("us_smc")
+    us_lot = Lot(
+        lot_id="smc-us-1",
+        symbol="AAPL",
+        market="US",
+        algo_id="us_smc",
+        algo_version="1.0.0",
+        qty=5,
+        avg_price=105.0,
+        buy_date="2026-02-20",
+        algo_state={"stop_loss_price": 96.0, "target_price": 132.0},
+    )
+    df_us_sl = pd.DataFrame({
+        "date": pd.date_range("2026-02-10", periods=10, freq="B").strftime("%Y-%m-%d"),
+        "open": [105.0] * 10, "high": [108.0] * 10, "low": [94.0] * 10, "close": [95.0] * 10, "volume": [10_000.0] * 10,
+    })
+    us_sig_sl = us_algo.evaluate_exit(us_lot, df_us_sl)
+    assert us_sig_sl is not None and us_sig_sl.price_type == PriceType.LIMIT
+    assert us_sig_sl.price == round(95.0 * 0.99, 2)
+
+    # Time Stop triggers after max_hold_bars trading days strictly after buy_date
+    df_time = pd.DataFrame({
+        "date": pd.date_range("2026-02-19", periods=35, freq="B").strftime("%Y-%m-%d"),
+        "open": [10_500.0] * 35, "high": [10_800.0] * 35, "low": [10_200.0] * 35, "close": [10_600.0] * 35, "volume": [10_000.0] * 35,
+    })
+    sig_time = algo.evaluate_exit(lot, df_time, params={"max_hold_bars": 30})
+    assert sig_time is not None and sig_time.action == SignalAction.SELL
+    assert sig_time.price_type == PriceType.MARKET
+    assert "시간 손절" in sig_time.reason_text
+
+
+def test_smc_invalidation_by_intraday_low_and_first_mitigation():
+    # Intraday wick breaks SL (close stays above ob_low) -> must still invalidate
+    df_wick_sl = _make_smc_df(pullback_to_fvg=False)
+    df_wick_sl.loc[df_wick_sl.index[-1], "low"] = 95.0
+    diag = {}
+    assert detect_smc_setup(df_wick_sl, diag=diag) is None
+    assert "이탈" in diag.get("reason", "")
+
+    # Double-tap / already mitigated on bar before curr_idx -> must reject
+    df_mitigated = _make_smc_df(pullback_to_fvg=False)
+    df_mitigated.loc[df_mitigated.index[-2], "low"] = 105.5
+    diag2 = {}
+    assert detect_smc_setup(df_mitigated, diag=diag2) is None
+    assert "Mitigated" in diag2.get("reason", "")
+
+
+def test_smc_filters_fake_overnight_gap_fvg():
+    df = _make_smc_df(pullback_to_fvg=False)
+    # Turn bars 36 and 37 into tiny-body overnight jump gaps -> no valid FVG remains
+    df.loc[36, "open"] = 108.0
+    df.loc[36, "high"] = 108.5
+    df.loc[36, "low"] = 107.8
+    df.loc[36, "close"] = 108.2
+    df.loc[37, "open"] = 112.2
+    df.loc[37, "high"] = 113.0
+    df.loc[37, "low"] = 112.0
+    df.loc[37, "close"] = 112.5
+    diag = {}
+    assert detect_smc_setup(df, require_fvg=True, max_gap_ratio=0.02, diag=diag) is None
+    assert "FVG" in diag.get("reason", "")
+
+
+def test_smc_krx_tick_rounding_and_liquidity_filter():
+    algo = default_registry.require("kr_smc")
+    assert algo._round_price(10_503.4) == 10_500.0
+    assert algo._round_price(35_124.0) == 35_100.0
+    assert algo._round_price(1_234.7) == 1_235.0
+
+    df = _make_smc_df(pullback_to_fvg=False, currency_scale=100.0)
+    diag = {}
+    # 20-day avg trading value here is ~100k * 10,500 ≈ 1.05B KRW, so 10B filter must reject
+    assert detect_smc_setup(df, min_trading_value=10_000_000_000.0, diag=diag) is None
+    assert "거래대금" in diag.get("reason", "")
+
+
+def test_smc_chart_overlay_renders():
+    df = _make_smc_df(pullback_to_fvg=False, currency_scale=100.0)
+    pat = detect_smc_setup(df)
+    assert pat is not None
+    fig = build_screening_daily_chart(df, "KR", smc_pattern=pat)
+    assert fig is not None
+    # OB and FVG shapes added
+    assert len(fig.layout.shapes) >= 2

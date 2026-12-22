@@ -368,6 +368,154 @@ def _extract_cup_pattern(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _extract_smc_pattern(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return detected SMC setup payload from an item's algorithm diagnostics, if any."""
+    for algo_row in item.get("algos", []):
+        pat = algo_row.get("smc_pattern")
+        if isinstance(pat, dict) and pat.get("sweep_date") and pat.get("choch_date"):
+            return pat
+    return None
+
+
+def _add_smc_chart_overlay(
+    fig: go.Figure,
+    data: pd.DataFrame,
+    smc_pattern: Dict[str, Any],
+    market: str,
+    *,
+    draw_price_lines: bool = True,
+) -> None:
+    """Draw SMC Liquidity Sweep, CHoCH, Order Block (OB), FVG boxes, and Entry/SL/TP levels."""
+    if data is None or data.empty or not isinstance(smc_pattern, dict):
+        return
+    first_bar_dt = data["date"].iloc[0]
+    last_bar_dt = data["date"].iloc[-1]
+
+    def _in_range(dt: Any) -> bool:
+        return pd.notna(dt) and first_bar_dt <= dt <= last_bar_dt
+
+    def _finite_pos(val: Any) -> bool:
+        return isinstance(val, (int, float)) and float(val) > 0 and math.isfinite(float(val))
+
+    support_dt = pd.to_datetime(smc_pattern.get("support_date"), errors="coerce")
+    sweep_dt = pd.to_datetime(smc_pattern.get("sweep_date"), errors="coerce")
+    lh_dt = pd.to_datetime(smc_pattern.get("lh_date"), errors="coerce")
+    choch_dt = pd.to_datetime(smc_pattern.get("choch_date"), errors="coerce")
+    ob_dt = pd.to_datetime(smc_pattern.get("ob_date"), errors="coerce")
+    fvg_start_dt = pd.to_datetime(smc_pattern.get("fvg_start_date"), errors="coerce")
+
+    support_low = smc_pattern.get("support_low")
+    sweep_low = smc_pattern.get("sweep_low")
+    choch_level = smc_pattern.get("choch_level")
+    ob_low = smc_pattern.get("ob_low")
+    ob_high = smc_pattern.get("ob_high")
+    fvg_low = smc_pattern.get("fvg_low")
+    fvg_high = smc_pattern.get("fvg_high")
+
+    # 1) Support line & Liquidity Sweep point
+    if _in_range(sweep_dt) and _finite_pos(support_low):
+        x0 = max(support_dt, first_bar_dt) if pd.notna(support_dt) else first_bar_dt
+        if sweep_dt >= x0:
+            fig.add_trace(
+                go.Scatter(
+                    x=[x0, sweep_dt],
+                    y=[float(support_low), float(support_low)],
+                    mode="lines",
+                    name="직전 저점(지지)",
+                    line=dict(color="#64748b", width=1.2, dash="dot"),
+                ),
+                row=1, col=1,
+            )
+    if _in_range(sweep_dt) and _finite_pos(sweep_low):
+        fig.add_trace(
+            go.Scatter(
+                x=[sweep_dt],
+                y=[float(sweep_low)],
+                text=[f"스윕 {_fmt_chart_price(float(sweep_low), market)}"],
+                textposition="bottom center",
+                mode="markers+text",
+                name="유동성 스윕",
+                marker=dict(size=9, color="#dc2626", symbol="triangle-up"),
+            ),
+            row=1, col=1,
+        )
+
+    # 2) CHoCH breakout dashed line
+    if _in_range(choch_dt) and _finite_pos(choch_level):
+        x0 = max(lh_dt, first_bar_dt) if pd.notna(lh_dt) else first_bar_dt
+        if choch_dt >= x0:
+            fig.add_trace(
+                go.Scatter(
+                    x=[x0, choch_dt],
+                    y=[float(choch_level), float(choch_level)],
+                    text=["", f"CHoCH {_fmt_chart_price(float(choch_level), market)}"],
+                    textposition="top left",
+                    mode="lines+text",
+                    name="CHoCH 돌파",
+                    line=dict(color="#7c3aed", width=1.8, dash="dash"),
+                ),
+                row=1, col=1,
+            )
+
+    # 3) Order Block (OB) translucent box
+    if pd.notna(ob_dt) and _finite_pos(ob_low) and _finite_pos(ob_high) and float(ob_high) > float(ob_low):
+        x0 = max(ob_dt, first_bar_dt)
+        if last_bar_dt >= x0:
+            fig.add_shape(
+                type="rect",
+                x0=x0, x1=last_bar_dt,
+                y0=float(ob_low), y1=float(ob_high),
+                fillcolor="rgba(59, 130, 246, 0.16)",
+                line=dict(color="rgba(37, 99, 235, 0.55)", width=1),
+                row=1, col=1,
+            )
+            fig.add_annotation(
+                x=x0, y=float(ob_high),
+                text="OB", showarrow=False,
+                xanchor="left", yanchor="bottom",
+                font=dict(color="#2563eb", size=10),
+                row=1, col=1,
+            )
+
+    # 4) Fair Value Gap (FVG) translucent yellow box
+    if pd.notna(fvg_start_dt) and _finite_pos(fvg_low) and _finite_pos(fvg_high) and float(fvg_high) > float(fvg_low):
+        x0 = max(fvg_start_dt, first_bar_dt)
+        if last_bar_dt >= x0:
+            fig.add_shape(
+                type="rect",
+                x0=x0, x1=last_bar_dt,
+                y0=float(fvg_low), y1=float(fvg_high),
+                fillcolor="rgba(250, 204, 21, 0.22)",
+                line=dict(color="rgba(202, 138, 4, 0.65)", width=1, dash="dot"),
+                row=1, col=1,
+            )
+            fig.add_annotation(
+                x=x0, y=float(fvg_high),
+                text="FVG", showarrow=False,
+                xanchor="left", yanchor="bottom",
+                font=dict(color="#b45309", size=10),
+                row=1, col=1,
+            )
+
+    # 5) Entry / SL / TP lines (for screening report chart; order dialog renders its own)
+    if draw_price_lines:
+        for key, label, color, dash in (
+            ("entry_price", "진입가", "#0ea5e9", "dashdot"),
+            ("target_price", "목표가(TP)", "#1a9e5c", "dash"),
+            ("stop_loss_price", "손절가(SL)", "#d6334c", "dash"),
+        ):
+            y = smc_pattern.get(key)
+            if _finite_pos(y):
+                fig.add_hline(
+                    y=float(y),
+                    line=dict(color=color, width=1.2, dash=dash),
+                    annotation_text=f"{label} {_fmt_chart_price(float(y), market)}",
+                    annotation_position="top left",
+                    annotation_font_color=color,
+                    row=1, col=1,
+                )
+
+
 def _fmt_chart_price(price: float, market: str) -> str:
     return f"{price:,.2f}" if market.upper() == "US" else f"{price:,.0f}"
 
@@ -376,6 +524,7 @@ def build_screening_daily_chart(
     df: pd.DataFrame,
     market: str,
     cup_pattern: Optional[Dict[str, Any]] = None,
+    smc_pattern: Optional[Dict[str, Any]] = None,
 ) -> Optional[go.Figure]:
     """Build a 4-panel daily chart (Candles+MA+Ichimoku+Cup&Handle, Volume, RSI14, MACD) for screening evidence."""
     ind = calculate_technical_indicators(df, min_bars=5)
@@ -584,6 +733,9 @@ def build_screening_daily_chart(
         y_pad = max(y_hi - y_lo, y_hi * 0.01) * 0.05
         fig.update_yaxes(range=[y_lo - y_pad, y_hi + y_pad], row=1, col=1)
 
+    if isinstance(smc_pattern, dict) and smc_pattern.get("sweep_date") and smc_pattern.get("choch_date"):
+        _add_smc_chart_overlay(fig, data, smc_pattern, market, draw_price_lines=True)
+
     # Row 2: Volume + 20-day avg volume
     vol_colors = ["#d6334c" if c >= o else "#2f6fdb" for o, c in zip(data["open"], data["close"])]
     fig.add_trace(
@@ -741,13 +893,25 @@ def _render_symbol_charts(item: Dict[str, Any], market: str, data_provider: Any)
         ]
         st.caption(_md("☕ 컵앤핸들 주요 값: " + " · ".join(cup_parts)))
 
+    smc_pat = _extract_smc_pattern(item)
+    if smc_pat is not None:
+        smc_parts: List[str] = [
+            f"진입가 **{_fmt_price(smc_pat.get('entry_price'), market)}**",
+            f"목표가 **{_fmt_price(smc_pat.get('target_price'), market)}**",
+            f"손절가 **{_fmt_price(smc_pat.get('stop_loss_price'), market)}**",
+            f"스윕 **{_fmt_price(smc_pat.get('sweep_low'), market)}** ({smc_pat.get('sweep_date')})",
+            f"CHoCH **{_fmt_price(smc_pat.get('choch_level'), market)}** ({smc_pat.get('choch_date')})",
+            f"R:R **{smc_pat.get('rr_ratio')}**",
+        ]
+        st.caption(_md("🧲 SMC 주요 값: " + " · ".join(smc_parts)))
+
     tab_daily, tab_monthly = st.tabs(
         ["📈 일봉 · 기술지표 (MA · 일목 · RSI · MACD)", f"📅 월봉 · SMA({sma_period}) 추세"],
         on_change="rerun",
     )
     if tab_daily.open:
         with tab_daily:
-            daily_fig = build_screening_daily_chart(df, market, cup_pattern=cup_pat)
+            daily_fig = build_screening_daily_chart(df, market, cup_pattern=cup_pat, smc_pattern=smc_pat)
             if daily_fig is not None:
                 st.plotly_chart(daily_fig, width="stretch", config={"displayModeBar": False})
             else:

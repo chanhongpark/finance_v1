@@ -286,6 +286,24 @@ def detect_cup_and_handle(
     n = len(df)
     curr_idx = n - 1
     curr_price = float(close[curr_idx])
+
+    # Optional liquidity filter: 20-day average trading value (close * volume)
+    if float(min_trading_value) > 0:
+        tv_window = slice(max(0, curr_idx - 19), curr_idx + 1)
+        avg_trading_value = float(np.mean(close[tv_window] * vol[tv_window]))
+        if avg_trading_value < float(min_trading_value):
+            if diag is not None:
+                diag["reason"] = f"거래대금 부족 (20일 평균 {avg_trading_value:,.0f} < 기준 {float(min_trading_value):,.0f})"
+            return None
+
+    # Optional higher-timeframe trend filter: close >= SMA(require_uptrend_ma)
+    ma_len = int(require_uptrend_ma)
+    if ma_len > 0 and n >= ma_len:
+        ma_val = float(np.mean(close[curr_idx - ma_len + 1:curr_idx + 1]))
+        if curr_price < ma_val:
+            if diag is not None:
+                diag["reason"] = f"상위 추세 하회 (종가 {curr_price:,.2f} < MA{ma_len} {ma_val:,.2f})"
+            return None
     curr_vol = float(vol[curr_idx]) / min(1.0, max(1e-3, float(curr_vol_fraction)))
     vol_ma20 = (
         float(df["vol_ma20"].values[curr_idx])
@@ -516,3 +534,409 @@ def detect_cup_and_handle(
         diag["reason"] = furthest_reason or "컵앤핸들 조건 불충족"
 
     return best_pattern
+
+
+def _is_local_trough(values: np.ndarray, idx: int, left: int, right: int) -> bool:
+    """Return True if `idx` is a genuine local minimum over `[idx - left, idx + right]`."""
+    if left < 1 or right < 1 or idx < left or idx + right >= len(values):
+        return False
+    val = float(values[idx])
+    if val <= 0:
+        return False
+    left_slice = values[idx - left:idx]
+    right_slice = values[idx + 1:idx + right + 1]
+    return bool(
+        val <= float(np.min(left_slice))
+        and val <= float(np.min(right_slice))
+        and val < float(np.max(left_slice))
+        and val < float(np.max(right_slice))
+    )
+
+
+def detect_smc_setup(
+    df: pd.DataFrame,
+    swing_order: int = 3,
+    sweep_lookback: int = 60,
+    eq_low_tol: float = 0.015,
+    min_lower_wick_ratio: float = 0.40,
+    max_sweep_depth: float = 0.05,
+    reclaim_max_bars: int = 2,
+    choch_max_bars: int = 20,
+    min_fvg_pct: float = 0.005,
+    require_fvg: bool = True,
+    max_gap_ratio: float = 0.02,
+    max_pullback_wait_bars: int = 20,
+    entry_zone_mode: str = "overlap",
+    sl_buffer_pct: float = 0.005,
+    min_rr_ratio: float = 2.0,
+    tp_lookback: int = 120,
+    vol_confirm_mult: float = 1.3,
+    min_trading_value: float = 0.0,
+    require_uptrend_ma: int = 0,
+    diag: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Detect a 4-stage Smart Money Concepts (SMC) bullish reversal setup with strict no-look-ahead guards:
+      1) Liquidity Sweep below confirmed prior swing low / equal lows with long lower wick & quick reclaim
+      2) CHoCH (Change of Character): close breakout above the most recent confirmed Lower High
+      3) Institutional footprint:
+         - Valid bullish FVG (3-candle gap with bullish middle candle, overnight-gap filter, body expansion)
+         - Order Block (last bearish candle right before the FVG impulse start)
+      4) Pullback limit entry zone (rejects setups already SL-breached by low or already mitigated before today),
+         Stop Loss below OB low, Take Profit at confirmed prior major swing high
+    """
+    furthest_stage = -1
+    furthest_reason = ""
+
+    def _record_reject(stage: int, reason: str) -> None:
+        nonlocal furthest_stage, furthest_reason
+        if diag is not None and stage > furthest_stage:
+            furthest_stage = stage
+            furthest_reason = reason
+
+    order = max(1, int(swing_order))
+    min_required_len = max(25, order * 4 + 10)
+    if df is None or len(df) < min_required_len:
+        if diag is not None:
+            diag["reason"] = f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < {min_required_len}봉)"
+        return None
+
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in df.columns:
+            if diag is not None:
+                diag["reason"] = f"필수 컬럼 누락 ({col})"
+            return None
+
+    op = df["open"].astype(float).values
+    high = df["high"].astype(float).values
+    low = df["low"].astype(float).values
+    close = df["close"].astype(float).values
+    vol = df["volume"].astype(float).values
+    dates_arr = df["date"].astype(str).values if "date" in df.columns else None
+    n = len(df)
+    curr_idx = n - 1
+    curr_price = float(close[curr_idx])
+
+    # Optional liquidity filter: 20-day average trading value (close * volume)
+    if float(min_trading_value) > 0:
+        tv_window = slice(max(0, curr_idx - 19), curr_idx + 1)
+        avg_trading_value = float(np.mean(close[tv_window] * vol[tv_window]))
+        if avg_trading_value < float(min_trading_value):
+            if diag is not None:
+                diag["reason"] = f"거래대금 부족 (20일 평균 {avg_trading_value:,.0f} < 기준 {float(min_trading_value):,.0f})"
+            return None
+
+    # Optional higher-timeframe trend filter: close >= SMA(require_uptrend_ma)
+    ma_len = int(require_uptrend_ma)
+    if ma_len > 0 and n >= ma_len:
+        ma_val = float(np.mean(close[curr_idx - ma_len + 1:curr_idx + 1]))
+        if curr_price < ma_val:
+            if diag is not None:
+                diag["reason"] = f"상위 추세 하회 (종가 {curr_price:,.2f} < MA{ma_len} {ma_val:,.2f})"
+            return None
+
+    if "vol_ma20" in df.columns:
+        vol_ma_arr = df["vol_ma20"].astype(float).values
+    else:
+        vol_ma_arr = pd.Series(vol).shift(1).rolling(window=20, min_periods=1).mean().fillna(pd.Series(vol)).values
+
+    swing_lows = [i for i in range(order, n - order) if _is_local_trough(low, i, left=order, right=order)]
+    swing_highs = [i for i in range(order, n - order) if _is_local_peak(high, i, left=order, right=order)]
+    if not swing_lows:
+        if diag is not None:
+            diag["reason"] = f"스윙 저점(±{order}봉) 미검출"
+        return None
+    if not swing_highs:
+        if diag is not None:
+            diag["reason"] = f"스윙 고점(±{order}봉) 미검출"
+        return None
+
+    search_window = max(5, int(choch_max_bars) + int(max_pullback_wait_bars) + int(reclaim_max_bars))
+    s_min = max(order + 1, curr_idx - search_window)
+    s_max = curr_idx
+
+    best_setup: Optional[Dict[str, Any]] = None
+    best_key = (-1, -1)
+
+    _record_reject(0, f"최근 {search_window}봉 내 직전 저점 하향 스윕 미검출")
+
+    for s_idx in range(s_max, s_min - 1, -1):
+        # No-look-ahead: only swing lows already confirmed by `s_idx` (trough_idx + order <= s_idx)
+        prior_lows = [i for i in swing_lows if (s_idx - int(sweep_lookback)) <= i and (i + order) <= s_idx]
+        if not prior_lows:
+            continue
+
+        # Identify Equal Lows cluster (2+ touches within eq_low_tol), else fall back to most recent confirmed swing low
+        support_low: Optional[float] = None
+        support_idx: Optional[int] = None
+        equal_lows_count = 1
+        eq_candidates: List[tuple[int, float, int]] = []
+        for idx_a in prior_lows:
+            pa = float(low[idx_a])
+            if pa <= 0:
+                continue
+            cluster = [idx_b for idx_b in prior_lows if pa > 0 and abs(float(low[idx_b]) - pa) / pa <= float(eq_low_tol)]
+            if len(cluster) >= 2:
+                eq_candidates.append((len(cluster), float(np.min([low[k] for k in cluster])), max(cluster)))
+        if eq_candidates:
+            eq_candidates.sort(key=lambda t: (t[0], t[2]), reverse=True)
+            equal_lows_count, support_low, support_idx = eq_candidates[0]
+        else:
+            support_idx = prior_lows[-1]
+            support_low = float(low[support_idx])
+
+        if support_low is None or support_low <= 0 or support_idx is None:
+            continue
+
+        sweep_low = float(low[s_idx])
+        if sweep_low >= support_low:
+            continue
+
+        sweep_depth = (support_low - sweep_low) / support_low
+        if sweep_depth > float(max_sweep_depth):
+            _record_reject(
+                1,
+                f"스윕 깊이 과다 ({sweep_depth * 100:.1f}% > 상한 {max_sweep_depth * 100:.1f}%)",
+            )
+            continue
+
+        candle_range = float(high[s_idx] - low[s_idx])
+        lower_wick = max(0.0, min(float(op[s_idx]), float(close[s_idx])) - sweep_low)
+        lower_wick_ratio = (lower_wick / candle_range) if candle_range > 0 else 0.0
+        if lower_wick_ratio < float(min_lower_wick_ratio):
+            _record_reject(
+                2,
+                f"스윕 아래꼬리 부족 ({lower_wick_ratio * 100:.0f}% < 기준 {min_lower_wick_ratio * 100:.0f}%)",
+            )
+            continue
+
+        # Quick reclaim back above support_low
+        r_end = min(curr_idx, s_idx + max(0, int(reclaim_max_bars)))
+        reclaim_idx: Optional[int] = None
+        for r_i in range(s_idx, r_end + 1):
+            if float(close[r_i]) > support_low:
+                reclaim_idx = r_i
+                break
+        if reclaim_idx is None:
+            _record_reject(3, f"스윕 후 {reclaim_max_bars}봉 내 지지선 복귀 실패")
+            continue
+
+        # Step 2: CHoCH — most recent confirmed Lower High before sweep (peak_idx + order <= s_idx)
+        prior_highs = [i for i in swing_highs if (i + order) <= s_idx and float(high[i]) > support_low]
+        if not prior_highs:
+            _record_reject(4, "스윕 이전 확정된 직전 고점(Lower High) 미검출")
+            continue
+        lh_idx = prior_highs[-1]
+        choch_level = float(high[lh_idx])
+
+        c_end = min(curr_idx, s_idx + max(1, int(choch_max_bars)))
+        choch_idx: Optional[int] = None
+        for c_i in range(reclaim_idx, c_end + 1):
+            if float(close[c_i]) > choch_level:
+                choch_idx = c_i
+                break
+        if choch_idx is None:
+            _record_reject(5, f"CHoCH 돌파 대기 중 (직전 고점 {choch_level:,.2f} 미돌파)")
+            continue
+
+        bars_since_choch = curr_idx - choch_idx
+        if bars_since_choch > int(max_pullback_wait_bars):
+            _record_reject(
+                6,
+                f"CHoCH 이후 대기 한도 초과 ({bars_since_choch}봉 > {max_pullback_wait_bars}봉)",
+            )
+            continue
+
+        # Step 3a: Valid bullish FVG within [s_idx, min(choch_idx + 1, curr_idx)]
+        # (includes the CHoCH breakout candle itself as the middle impulse candle)
+        fvg_zone: Optional[Dict[str, Any]] = None
+        fvg_start = max(1, s_idx)
+        fvg_end = min(choch_idx + 1, n - 2)
+        for i in range(fvg_end, fvg_start - 1, -1):
+            gap_low = float(high[i - 1])
+            gap_high = float(low[i + 1])
+            if gap_high <= gap_low:
+                continue
+            gap_width = gap_high - gap_low
+            gap_pct = gap_width / max(float(close[i]), 1e-9)
+            if gap_pct < float(min_fvg_pct):
+                continue
+            # Middle impulse candle must be bullish with real body expansion (not a pure overnight gap)
+            mid_body = float(close[i]) - float(op[i])
+            if mid_body <= 0:
+                continue
+            if float(op[i]) > gap_low * (1.0 + max(0.0, float(max_gap_ratio))):
+                continue
+            if mid_body < gap_width:
+                continue
+            fvg_zone = {
+                "start_idx": i - 1,
+                "end_idx": i + 1,
+                "low": gap_low,
+                "high": gap_high,
+                "mid": (gap_low + gap_high) / 2.0,
+                "gap_pct": round(gap_pct * 100.0, 2),
+            }
+            break
+
+        if bool(require_fvg) and fvg_zone is None:
+            _record_reject(7, "유효 FVG 미검출 (시초가 갭 제외·몸통 확장 조건 불충족)")
+            continue
+
+        # Step 3b: Order Block — last bearish candle right BEFORE the FVG impulse start
+        # (falls back to choch_idx - 1 only when require_fvg=False and no FVG was found)
+        ob_search_end = int(fvg_zone["start_idx"]) if fvg_zone is not None else max(0, choch_idx - 1)
+        ob_idx: Optional[int] = None
+        for k in range(ob_search_end, max(-1, s_idx - 1), -1):
+            if float(close[k]) < float(op[k]):
+                ob_idx = k
+                break
+        if ob_idx is None:
+            for k in range(max(0, s_idx - 1), max(-1, s_idx - 3), -1):
+                if float(close[k]) < float(op[k]):
+                    ob_idx = k
+                    break
+        if ob_idx is None:
+            ob_idx = s_idx
+
+        ob_low = float(low[ob_idx])
+        ob_high = float(op[ob_idx]) if float(close[ob_idx]) < float(op[ob_idx]) else float(high[ob_idx])
+        if ob_high <= ob_low:
+            ob_high = float(high[ob_idx])
+        if ob_low <= 0:
+            continue
+
+        stop_loss_price = ob_low * (1.0 - max(0.0, float(sl_buffer_pct)))
+        if stop_loss_price <= 0:
+            continue
+
+        # Step 4a: Invalidation check using intraday LOW against stop_loss_price
+        if choch_idx < curr_idx and float(np.min(low[choch_idx + 1:curr_idx + 1])) <= stop_loss_price:
+            _record_reject(8, "CHoCH 이후 장중 저가가 손절가(OB 저점) 이탈 (셋업 무효화)")
+            continue
+
+        # Step 4b: Entry price & zone_top determination (deterministic single float)
+        mode = str(entry_zone_mode or "overlap").strip().lower()
+        if mode == "fvg_mid" and fvg_zone is not None:
+            entry_price = float(fvg_zone["mid"])
+            zone_top = float(fvg_zone["high"])
+        elif mode == "fvg_top" and fvg_zone is not None:
+            entry_price = float(fvg_zone["high"])
+            zone_top = float(fvg_zone["high"])
+        elif mode == "ob_top":
+            entry_price = ob_high
+            zone_top = ob_high
+        else:
+            # "overlap": deterministic single level; if FVG exists, anchor at max(ob_high, fvg_mid)
+            # (keeps entry inside/above OB high while respecting FVG midpoint); else OB top.
+            if fvg_zone is not None:
+                entry_price = max(ob_high, float(fvg_zone["mid"]))
+                zone_top = max(ob_high, float(fvg_zone["high"]))
+            else:
+                entry_price = ob_high
+                zone_top = ob_high
+
+        if entry_price <= stop_loss_price:
+            _record_reject(9, "진입가·손절가 구간 산출 불가")
+            continue
+
+        # Step 4c: First Mitigation filter — reject if price already tapped zone_top before today (Double Tap).
+        # Start checking strictly AFTER both CHoCH and the 3rd candle that completes the FVG
+        # so the FVG-forming candle itself never counts as mitigating its own zone.
+        mitigation_start = max(choch_idx + 1, int(fvg_zone["end_idx"]) + 1) if fvg_zone is not None else (choch_idx + 1)
+        if mitigation_start <= curr_idx - 1 and float(np.min(low[mitigation_start:curr_idx])) <= zone_top:
+            _record_reject(10, "이전 봉에서 이미 눌림목 구간 터치 완료 (Mitigated OB 제외)")
+            continue
+
+        risk = entry_price - stop_loss_price
+        tp_candidates = [
+            float(high[i])
+            for i in swing_highs
+            if (choch_idx - int(tp_lookback)) <= i
+            and (i + order) <= choch_idx
+            and float(high[i]) > max(choch_level, entry_price)
+        ]
+        tp_is_swing = bool(tp_candidates)
+        if tp_candidates:
+            target_price = max(tp_candidates)
+        else:
+            target_price = entry_price + risk * max(1.0, float(min_rr_ratio))
+
+        # Already hit target price after CHoCH -> setup played out
+        if choch_idx < curr_idx and float(np.max(high[choch_idx + 1:curr_idx + 1])) >= target_price:
+            _record_reject(11, "CHoCH 이후 목표가(직전 주요 고점) 선도달 완료")
+            continue
+
+        rr_ratio = (target_price - entry_price) / risk
+        if rr_ratio < float(min_rr_ratio):
+            _record_reject(12, f"손익비 부족 (R:R {rr_ratio:.2f} < 기준 {min_rr_ratio:.2f})")
+            continue
+
+        vol_ma = float(vol_ma_arr[choch_idx]) if choch_idx < len(vol_ma_arr) and vol_ma_arr[choch_idx] > 0 else 1.0
+        vol_ratio = float(vol[choch_idx]) / max(1e-9, vol_ma)
+        vol_confirmed = vol_ratio >= float(vol_confirm_mult)
+
+        # OB & FVG overlap or adjacency check (within 2% gap between FVG low and OB high)
+        ob_fvg_adjacent = False
+        if fvg_zone is not None:
+            ob_fvg_adjacent = (float(fvg_zone["low"]) <= ob_high * 1.02) and (float(fvg_zone["high"]) >= ob_low)
+
+        score = 50
+        if equal_lows_count >= 2:
+            score += 15
+        if lower_wick_ratio >= 0.55:
+            score += 10
+        if vol_confirmed:
+            score += 10
+        if ob_fvg_adjacent:
+            score += 10
+        if rr_ratio >= 3.0:
+            score += 5
+        score = min(100, score)
+
+        status = "in_zone" if (stop_loss_price < float(low[curr_idx]) <= zone_top or (ob_low < curr_price <= zone_top)) else "waiting_pullback"
+        sort_key = (score, choch_idx)
+        if sort_key > best_key:
+            best_key = sort_key
+            best_setup = {
+                "is_pattern": True,
+                "status": status,
+                "support_date": str(dates_arr[support_idx])[:10] if dates_arr is not None else None,
+                "support_low": round(support_low, 4),
+                "equal_lows_count": int(equal_lows_count),
+                "sweep_date": str(dates_arr[s_idx])[:10] if dates_arr is not None else None,
+                "sweep_low": round(sweep_low, 4),
+                "sweep_depth_pct": round(sweep_depth * 100.0, 2),
+                "lower_wick_ratio_pct": round(lower_wick_ratio * 100.0, 1),
+                "reclaim_date": str(dates_arr[reclaim_idx])[:10] if dates_arr is not None else None,
+                "lh_date": str(dates_arr[lh_idx])[:10] if dates_arr is not None else None,
+                "choch_date": str(dates_arr[choch_idx])[:10] if dates_arr is not None else None,
+                "choch_level": round(choch_level, 4),
+                "ob_date": str(dates_arr[ob_idx])[:10] if dates_arr is not None else None,
+                "ob_low": round(ob_low, 4),
+                "ob_high": round(ob_high, 4),
+                "fvg_start_date": (
+                    str(dates_arr[fvg_zone["start_idx"]])[:10] if (dates_arr is not None and fvg_zone) else None
+                ),
+                "fvg_end_date": (
+                    str(dates_arr[fvg_zone["end_idx"]])[:10] if (dates_arr is not None and fvg_zone) else None
+                ),
+                "fvg_low": round(float(fvg_zone["low"]), 4) if fvg_zone else None,
+                "fvg_high": round(float(fvg_zone["high"]), 4) if fvg_zone else None,
+                "fvg_mid": round(float(fvg_zone["mid"]), 4) if fvg_zone else None,
+                "fvg_gap_pct": fvg_zone["gap_pct"] if fvg_zone else None,
+                "entry_price": round(entry_price, 4),
+                "stop_loss_price": round(stop_loss_price, 4),
+                "target_price": round(target_price, 4),
+                "tp_is_swing_high": tp_is_swing,
+                "rr_ratio": round(rr_ratio, 2),
+                "vol_ratio": round(vol_ratio, 2),
+                "vol_confirmed": bool(vol_confirmed),
+                "ob_fvg_adjacent": bool(ob_fvg_adjacent),
+                "score": int(score),
+            }
+
+    if best_setup is None and diag is not None:
+        diag["reason"] = furthest_reason or "SMC 4단계 조건 불충족"
+
+    return best_setup

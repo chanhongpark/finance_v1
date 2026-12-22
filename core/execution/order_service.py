@@ -1228,6 +1228,8 @@ class OrderService:
             updated["pivot_price"] = signal.metadata["pivot_price"]
         if isinstance(signal.metadata.get("cup_pattern"), dict):
             updated["cup_pattern"] = dict(signal.metadata["cup_pattern"])
+        if isinstance(signal.metadata.get("smc_pattern"), dict):
+            updated["smc_pattern"] = dict(signal.metadata["smc_pattern"])
         return updated
 
     def _record_signal(self, signal: Signal, decision: str) -> None:

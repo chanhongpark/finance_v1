@@ -28,19 +28,22 @@ def test_registry_has_kr_3_and_us_4_algorithms() -> None:
         "kr_monthly_trend",
         "kr_cup_and_handle",
         "kr_fujimoto_126",
+        "kr_smc",
         "us_monthly_trend",
         "us_cup_and_handle",
         "us_fujimoto_126",
         "us_infinite_buying",
+        "us_smc",
     }
     kr_ids = {a.id for a in default_registry.list_all(market=Market.KR)}
     us_ids = {a.id for a in default_registry.list_all(market=Market.US)}
-    assert kr_ids == {"kr_monthly_trend", "kr_cup_and_handle", "kr_fujimoto_126"}
+    assert kr_ids == {"kr_monthly_trend", "kr_cup_and_handle", "kr_fujimoto_126", "kr_smc"}
     assert us_ids == {
         "us_monthly_trend",
         "us_cup_and_handle",
         "us_fujimoto_126",
         "us_infinite_buying",
+        "us_smc",
     }
 
 

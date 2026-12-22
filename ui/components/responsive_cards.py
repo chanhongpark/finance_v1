@@ -177,6 +177,26 @@ def compute_lot_guidance_with_status(
             else:
                 live_status = ("🔵 보유 유지", "neutral")
 
+    elif algo_id in {"kr_smc", "us_smc"}:
+        tp_rate = float(p.get("target_profit_rate", 0.10))
+        sl_rate = float(p.get("stop_loss_rate", -0.05))
+        custom_tp = float(state.get("target_price", 0.0) or 0.0)
+        custom_sl = float(state.get("stop_loss_price", 0.0) or 0.0)
+        tp_price = custom_tp if custom_tp > 0 else avg_price * (1.0 + tp_rate)
+        sl_price = custom_sl if custom_sl > 0 else avg_price * (1.0 + sl_rate)
+        tp_pct = (tp_price - avg_price) / avg_price * 100.0
+        sl_pct = (sl_price - avg_price) / avg_price * 100.0
+        items.append(f"🔴 익절(주요고점): **{_fmt_mkt_price(tp_price, is_kr)}** ({tp_pct:+.1f}%{_fmt_gap_from_curr(current_price, tp_price)})")
+        items.append(f"🛑 손절(OB저점): **{_fmt_mkt_price(sl_price, is_kr)}** ({sl_pct:+.1f}%{_fmt_gap_from_curr(current_price, sl_price)})")
+
+        if has_live:
+            if (custom_sl > 0 and curr_px <= custom_sl) or (custom_sl <= 0 and pnl_rate <= sl_rate):
+                live_status = ("🚨 손절 매도 도달", "danger")
+            elif (custom_tp > 0 and curr_px >= custom_tp) or (custom_tp <= 0 and pnl_rate >= tp_rate):
+                live_status = ("🔴 익절 매도 도달", "warn")
+            else:
+                live_status = ("🔵 보유 유지", "neutral")
+
     elif algo_id in {"kr_fujimoto_126", "us_fujimoto_126"}:
         sl_rate = float(p.get("stop_loss_rate", -0.05))
         sl_price = avg_price * (1.0 + sl_rate)

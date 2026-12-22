@@ -209,6 +209,8 @@ def _run_market_screening(
         }
         if isinstance(sink.get("cup_pattern"), dict):
             diag_entry["cup_pattern"] = dict(sink["cup_pattern"])
+        if isinstance(sink.get("smc_pattern"), dict):
+            diag_entry["smc_pattern"] = dict(sink["smc_pattern"])
         diag_map[(sym, algo.id)] = diag_entry
         return sig, bool(extra.get("stage2_candidate", False)), float(extra.get("stage2_pivot_gap", 1.0))
 

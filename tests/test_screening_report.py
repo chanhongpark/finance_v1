@@ -67,7 +67,7 @@ def test_kr_report_lists_every_symbol_and_algorithm_with_reasons(tmp_path: Path)
     assert set(report) == {"005930", "000660", "999999"}
 
     algo_ids = {r["algo_id"] for r in report["000660"]["algos"]}
-    assert algo_ids == {"kr_monthly_trend", "kr_cup_and_handle", "kr_fujimoto_126"}
+    assert algo_ids == {"kr_monthly_trend", "kr_cup_and_handle", "kr_fujimoto_126", "kr_smc"}
 
     # Recommended symbol: Fujimoto SIGNAL with RSI + 3증 conditions recorded
     fuj_ok = next(r for r in report["005930"]["algos"] if r["algo_id"] == "kr_fujimoto_126")
