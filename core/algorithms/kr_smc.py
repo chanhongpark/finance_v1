@@ -44,16 +44,18 @@ def _shared_smc_param_specs() -> List[ParamSpec]:
             "entry_zone_mode",
             "진입 구간 기준",
             "select",
-            "overlap",
-            "지정가 매수 가격 산출 방식 (overlap: FVG 존재 시 max(OB상단, FVG중간), 없으면 OB상단)",
-            options=["overlap", "fvg_mid", "fvg_top", "ob_top"],
+            "ob_top",
+            "지정가 매수 가격 산출 방식 (ob_top: OB 상단, overlap: max(OB상단, FVG중간), fvg_mid/fvg_top)",
+            options=["ob_top", "overlap", "fvg_mid", "fvg_top"],
         ),
         ParamSpec("sl_buffer_pct", "손절 버퍼 비율", "float", 0.005, "오더블록(OB) 최저점 아래 추가 손절 여유 비율", 0.0, 0.05, 0.005),
         ParamSpec("min_rr_ratio", "최소 손익비 (R:R)", "float", 2.0, "목표 수익폭 ÷ 손절폭 최소 기준", 1.0, 6.0, 0.2),
         ParamSpec("tp_lookback", "목표가 탐색 기간(봉)", "int", 120, "직전 주요 고점(TP)을 탐색할 과거 봉 수", 30, 250, 10),
         ParamSpec("vol_confirm_mult", "거래량 가점 배수", "float", 1.3, "CHoCH 돌파 봉 거래량이 20일 평균의 이 배수 이상이면 점수 가점", 1.0, 4.0, 0.1),
         ParamSpec("min_trading_value", "최소 20일 평균 거래대금", "float", 0.0, "유동성 최소 필터 (0 = 비활성, 권장: 국내 100억 원 / 미국 1,000만 달러)", 0.0, 100_000_000_000.0, 1_000_000.0),
-        ParamSpec("require_uptrend_ma", "상위 추세 이평선(봉)", "int", 0, "종가가 해당 이동평균 이상일 때만 추천 (0 = 미사용, 예: 50 또는 120)", 0, 250, 10),
+        ParamSpec("require_uptrend_ma", "상위 추세 이평선(봉)", "int", 0, "종가가 해당 이동평균 이상일 때만 추천 (0 = 미사용, 권장: 120 또는 200)", 0, 250, 10),
+        ParamSpec("hard_stop_buffer_pct", "장중 하드 스탑 버퍼", "float", 0.03, "장중 저가가 손절가 대비 이 비율만큼 추가 이탈 시 즉시 청산 (0 = 비활성, 기본 3%)", 0.0, 0.15, 0.01),
+        ParamSpec("breakeven_trigger_ratio", "본전 스탑 발동 비율", "float", 0.60, "목표 수익폭의 이 비율 이상 도달 후 복귀 시 본전(평단가) 청산 (0 = 비활성, 기본 60%)", 0.0, 0.95, 0.05),
         ParamSpec("max_hold_bars", "시간 손절 보유 한도(봉)", "int", 30, "진입 후 목표가·손절가 미도달 횡보 시 강제 청산(Time Stop) 거래일수 (0 = 비활성)", 0, 120, 5),
         ParamSpec("target_profit_rate", "기본 목표 익절률(폴백)", "float", 0.10, "저장된 목표가가 없는 수동 Lot의 기본 익절률", 0.03, 0.50, 0.01),
         ParamSpec("stop_loss_rate", "기본 손절률(폴백)", "float", -0.05, "저장된 손절가가 없는 수동 Lot의 기본 손절률", -0.20, -0.01, 0.005),
@@ -180,7 +182,22 @@ class KRSMCAlgorithm(Algorithm):
         stop_loss_price = float(smc_payload["stop_loss_price"])
         target_price = float(smc_payload["target_price"])
         choch_level = float(smc_payload["choch_level"])
-        rr_ratio = float(smc_payload["rr_ratio"])
+
+        # Re-verify R:R after tick-size / decimal rounding (prevents low-price KRX rounding drift)
+        min_rr = float(p["min_rr_ratio"])
+        if entry_price <= stop_loss_price or stop_loss_price <= 0:
+            self._diag(extra, note="미추천 사유: 호가 반올림 후 진입가·손절가 구간 역전")
+            return None
+        rounded_risk = entry_price - stop_loss_price
+        rr_ratio = round((target_price - entry_price) / rounded_risk, 2)
+        smc_payload["rr_ratio"] = rr_ratio
+        smc_payload["risk_pct"] = round((rounded_risk / entry_price) * 100.0, 2)
+        if isinstance((extra or {}).get("diagnostics"), dict):
+            extra["diagnostics"]["smc_pattern"] = dict(smc_payload)
+        if rr_ratio < min_rr:
+            self._diag(extra, note=f"미추천 사유: 호가 반올림 후 손익비 미달 (R:R {rr_ratio:.2f} < 기준 {min_rr:.2f})")
+            return None
+
         score = float(smc_payload["score"])
         status = str(smc_payload["status"])
         status_label = "눌림목 구간 도달" if status == "in_zone" else "지정가 대기"
@@ -308,13 +325,28 @@ class KRSMCAlgorithm(Algorithm):
             return None
 
         curr_price = float(df["close"].iloc[-1])
+        curr_low = float(df["low"].iloc[-1]) if "low" in df.columns else curr_price
         pnl_rate = (curr_price - lot.avg_price) / lot.avg_price
         fallback_tp = float(p["target_profit_rate"])
         fallback_sl = float(p["stop_loss_rate"])
+        hard_stop_buf = max(0.0, float(p["hard_stop_buffer_pct"]))
+        be_ratio = max(0.0, float(p["breakeven_trigger_ratio"]))
 
         state = lot.algo_state or {}
         custom_stop = float(state.get("stop_loss_price", 0.0) or 0.0)
         custom_target = float(state.get("target_price", 0.0) or 0.0)
+
+        # Break-even Stop: if price reached `be_ratio` of the way to target since buy_date, raise stop to avg_price
+        be_active = False
+        eff_stop = custom_stop
+        if be_ratio > 0 and custom_target > lot.avg_price and lot.buy_date and "date" in df.columns and "high" in df.columns:
+            buy_date_str = str(lot.buy_date)[:10]
+            held_df = df[df["date"].astype(str).str[:10] >= buy_date_str]
+            be_trigger_px = lot.avg_price + (custom_target - lot.avg_price) * be_ratio
+            if not held_df.empty and float(held_df["high"].astype(float).max()) >= be_trigger_px:
+                if eff_stop <= 0 or lot.avg_price > eff_stop:
+                    eff_stop = lot.avg_price
+                    be_active = True
 
         conditions: List[Condition] = []
         reason = ""
@@ -326,13 +358,26 @@ class KRSMCAlgorithm(Algorithm):
             buy_date_str = str(lot.buy_date)[:10]
             bars_held = int((df["date"].astype(str).str[:10] > buy_date_str).sum())
 
-        if (custom_stop > 0 and curr_price <= custom_stop) or (custom_stop <= 0 and pnl_rate <= fallback_sl):
-            ref = self._round_price(custom_stop) if custom_stop > 0 else round(fallback_sl * 100, 2)
-            val = self._round_price(curr_price) if custom_stop > 0 else round(pnl_rate * 100, 2)
+        hard_stop_px = custom_stop * (1.0 - hard_stop_buf) if (custom_stop > 0 and hard_stop_buf > 0) else 0.0
+        if hard_stop_px > 0 and curr_low <= hard_stop_px:
             conditions.append(
-                Condition("OB 손절가" if custom_stop > 0 else "수익률(%)", val, ref, "<=", True, "OB 저점 손절 도달")
+                Condition("장중 저가(하드스탑)", self._round_price(curr_low), self._round_price(hard_stop_px), "<=", True, "급락 방어 하드 스탑 도달")
             )
-            reason = f"SMC 손절 도달 ({pnl_rate * 100:+.1f}%)"
+            reason = f"SMC 하드 스탑 도달 (저가 {self._fmt_price(curr_low)} ≤ {self._fmt_price(hard_stop_px)}, {pnl_rate * 100:+.1f}%)"
+            is_urgent_exit = True
+        elif (eff_stop > 0 and curr_price <= eff_stop) or (eff_stop <= 0 and pnl_rate <= fallback_sl):
+            if be_active and eff_stop == lot.avg_price:
+                conditions.append(
+                    Condition("본전 스탑", self._round_price(curr_price), self._round_price(eff_stop), "<=", True, "수익권 도달 후 본전 복귀 청산")
+                )
+                reason = f"SMC 본전 스탑 도달 ({pnl_rate * 100:+.1f}%)"
+            else:
+                ref = self._round_price(eff_stop) if eff_stop > 0 else round(fallback_sl * 100, 2)
+                val = self._round_price(curr_price) if eff_stop > 0 else round(pnl_rate * 100, 2)
+                conditions.append(
+                    Condition("OB 손절가" if eff_stop > 0 else "수익률(%)", val, ref, "<=", True, "OB 저점 손절 도달")
+                )
+                reason = f"SMC 손절 도달 ({pnl_rate * 100:+.1f}%)"
             is_urgent_exit = True
         elif (custom_target > 0 and curr_price >= custom_target) or (custom_target <= 0 and pnl_rate >= fallback_tp):
             ref = self._round_price(custom_target) if custom_target > 0 else round(fallback_tp * 100, 2)

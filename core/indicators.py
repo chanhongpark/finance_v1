@@ -548,7 +548,7 @@ def detect_smc_setup(
     require_fvg: bool = True,
     max_gap_ratio: float = 0.02,
     max_pullback_wait_bars: int = 20,
-    entry_zone_mode: str = "overlap",
+    entry_zone_mode: str = "ob_top",
     sl_buffer_pct: float = 0.005,
     min_rr_ratio: float = 2.0,
     tp_lookback: int = 120,
@@ -751,6 +751,9 @@ def detect_smc_setup(
                 continue
             if mid_body < gap_width:
                 continue
+            # Skip FVGs already invalidated by a close below the FVG bottom after completion
+            if (i + 1) < curr_idx and float(np.min(close[i + 2:curr_idx + 1])) < gap_low:
+                continue
             fvg_zone = {
                 "start_idx": i - 1,
                 "end_idx": i + 1,
@@ -798,7 +801,7 @@ def detect_smc_setup(
             continue
 
         # Step 4b: Entry price & zone_top determination (deterministic single float)
-        mode = str(entry_zone_mode or "overlap").strip().lower()
+        mode = str(entry_zone_mode or "ob_top").strip().lower()
         if mode == "fvg_mid" and fvg_zone is not None:
             entry_price = float(fvg_zone["mid"])
             zone_top = float(fvg_zone["high"])
@@ -821,6 +824,16 @@ def detect_smc_setup(
         if entry_price <= stop_loss_price:
             _record_reject(9, "진입가·손절가 구간 산출 불가")
             continue
+
+        status = (
+            "in_zone"
+            if (stop_loss_price < float(low[curr_idx]) <= zone_top or (ob_low < curr_price <= zone_top))
+            else "waiting_pullback"
+        )
+        # When already inside the entry zone below `entry_price`, anchor at `min(entry_price, curr_price)`
+        # so qty, risk_pct, and R:R reflect the actual executable limit price.
+        if status == "in_zone" and stop_loss_price < curr_price < entry_price:
+            entry_price = curr_price
 
         # Step 4c: First Mitigation filter — reject if price already tapped zone_top before today (Double Tap).
         # Start checking strictly AFTER both CHoCH and the 3rd candle that completes the FVG
@@ -920,7 +933,6 @@ def detect_smc_setup(
         score = max(0, min(100, score - penalty))
         score_grade = "A" if score >= 80 else ("B" if score >= 65 else "C")
 
-        status = "in_zone" if (stop_loss_price < float(low[curr_idx]) <= zone_top or (ob_low < curr_price <= zone_top)) else "waiting_pullback"
         sort_key = (score, choch_idx)
         if sort_key > best_key:
             best_key = sort_key

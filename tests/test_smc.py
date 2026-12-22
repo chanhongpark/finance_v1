@@ -105,9 +105,12 @@ def test_detect_smc_waiting_pullback_and_in_zone():
     assert pat_wait["rr_ratio"] >= 2.0
 
     df_in = _make_smc_df(pullback_to_fvg=True)
-    pat_in = detect_smc_setup(df_in)
+    pat_in = detect_smc_setup(df_in, entry_zone_mode="overlap")
     assert pat_in is not None
     assert pat_in["status"] == "in_zone"
+
+    # Default entry_zone_mode is now "ob_top"
+    assert pat_wait["entry_price"] == pat_wait["ob_high"]
 
 
 def test_detect_smc_invalidated_when_ob_low_broken():
@@ -211,6 +214,24 @@ def test_smc_evaluate_exit_sl_and_tp():
     assert sig_time.price_type == PriceType.MARKET
     assert "시간 손절" in sig_time.reason_text
 
+    # Hard Stop triggers on intraday flash-crash low (<= stop_loss * 0.97) even when close is above SL
+    df_hard = df_hold.copy()
+    df_hard.loc[df_hard.index[-1], "low"] = 9_200.0  # <= 9,600 * 0.97 = 9,312
+    df_hard.loc[df_hard.index[-1], "close"] = 9_900.0
+    sig_hard = algo.evaluate_exit(lot, df_hard)
+    assert sig_hard is not None and sig_hard.price_type == PriceType.MARKET
+    assert "하드 스탑" in sig_hard.reason_text
+
+    # Break-even Stop triggers when high previously reached >= 60% of target gain and price returns to avg_price
+    df_be = df_hold.copy()
+    # df_hold index[-2] is 2026-02-20 (buy_date), index[-1] is 2026-02-23
+    # avg=10,500, target=13,200 => 60% trigger = 10,500 + 2,700 * 0.6 = 12,120
+    df_be.loc[df_be.index[-2], "high"] = 12_200.0
+    df_be.loc[df_be.index[-1], "close"] = 10_450.0
+    sig_be = algo.evaluate_exit(lot, df_be)
+    assert sig_be is not None and sig_be.price_type == PriceType.MARKET
+    assert "본전 스탑" in sig_be.reason_text
+
 
 def test_smc_invalidation_by_intraday_low_and_first_mitigation():
     # Intraday wick breaks SL (close stays above ob_low) -> must still invalidate
@@ -224,7 +245,7 @@ def test_smc_invalidation_by_intraday_low_and_first_mitigation():
     df_mitigated = _make_smc_df(pullback_to_fvg=False)
     df_mitigated.loc[df_mitigated.index[-2], "low"] = 105.5
     diag2 = {}
-    assert detect_smc_setup(df_mitigated, diag=diag2) is None
+    assert detect_smc_setup(df_mitigated, entry_zone_mode="overlap", diag=diag2) is None
     assert "Mitigated" in diag2.get("reason", "")
 
 
@@ -255,6 +276,21 @@ def test_smc_krx_tick_rounding_and_liquidity_filter():
     # 20-day avg trading value here is ~100k * 10,500 ≈ 1.05B KRW, so 10B filter must reject
     assert detect_smc_setup(df, min_trading_value=10_000_000_000.0, diag=diag) is None
     assert "거래대금" in diag.get("reason", "")
+
+
+def test_smc_skips_broken_upper_fvg():
+    df = _make_smc_df(pullback_to_fvg=False)
+    # Break the upper FVG (bar 37: bar36 high=108.5 ~ bar38 low=111.5) by closing below 108.5 on the last bar
+    # while staying well above OB low (97.0) and lower FVG (bar36: 103.5 ~ 108.0).
+    df.loc[df.index[-1], "open"] = 109.0
+    df.loc[df.index[-1], "high"] = 109.2
+    df.loc[df.index[-1], "low"] = 107.8
+    df.loc[df.index[-1], "close"] = 108.0
+    pat = detect_smc_setup(df)
+    assert pat is not None
+    # Upper FVG (108.5~111.5) was skipped; intact lower FVG (103.5~108.0) is selected instead
+    assert pat["fvg_low"] < 108.5
+    assert pat["entry_price"] == pat["ob_high"]
 
 
 def test_smc_chart_overlay_renders():
