@@ -373,6 +373,43 @@ def test_kr_fujimoto_126_cloud_bar_guard_and_stage2_kijun_loss_exit() -> None:
     assert "기준선" in sig_kj.reason_text
 
 
+def test_kr_fujimoto_126_exit_26bar_guard_keeps_stop_loss() -> None:
+    algo = default_registry.require("kr_fujimoto_126")
+
+    # Fewer than 26 bars: kijun-sen breakdown & MACD dead-cross exits are suppressed
+    short_kijun_df = _fujimoto_df([10000] * 15 + [9900, 9850, 9800, 9780])  # 19 bars, -2.2% vs 10000
+    assert len(short_kijun_df) < 26
+    s2_lot = Lot(
+        "l_s2_short", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=3, avg_price=10000.0, algo_state={"entry_stage": 2, "exit_stage": 0},
+    )
+    assert algo.evaluate_exit(s2_lot, short_kijun_df) is None
+
+    s3_after_exit2 = Lot(
+        "l_s3_short", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=6, avg_price=10000.0, algo_state={"entry_stage": 3, "exit_stage": 2},
+    )
+    assert algo.evaluate_exit(s3_after_exit2, short_kijun_df) is None
+
+    # MACD dead cross with < 26 bars is also suppressed
+    short_macd_df = _fujimoto_df([10000 + i * 50 for i in range(12)] + [10500, 10350, 10200, 10050])  # 16 bars
+    assert len(short_macd_df) < 26
+    s3_lot = Lot(
+        "l_s3_macd_short", "005930", "KR", "kr_fujimoto_126", "1.0.0", "2026-08-20",
+        qty=9, avg_price=9500.0, algo_state={"entry_stage": 3, "exit_stage": 0},
+    )
+    assert algo.evaluate_exit(s3_lot, short_macd_df) is None
+
+    # Emergency stop loss STILL triggers even when < 26 bars
+    short_stop_df = _fujimoto_df([10000] * 10 + [9400])  # 11 bars, -6.0% vs 10000
+    assert len(short_stop_df) < 26
+    sig_stop = algo.evaluate_exit(s2_lot, short_stop_df)
+    assert sig_stop is not None
+    assert sig_stop.qty == 3
+    assert sig_stop.metadata["next_exit_stage"] == 3
+    assert "비상 손절" in sig_stop.reason_text
+
+
 def test_us_monthly_trend_and_fujimoto_use_usd_pricing() -> None:
     # US Monthly Trend: 12 monthly bars in USD with decimal prices
     closes = [100.0] * 10 + [98.5, 106.25]

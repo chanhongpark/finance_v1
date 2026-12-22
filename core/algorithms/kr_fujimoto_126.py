@@ -49,6 +49,7 @@ from core.indicators import calculate_technical_indicators
 from core.ledger.models import Lot
 
 
+_TREND_INDICATOR_MIN_BARS = 26  # Kijun-sen (26) & MACD slow EMA (26)
 _ICHIMOKU_CLOUD_MIN_BARS = 78  # Senkou Span B (52) shifted forward (26)
 
 
@@ -328,7 +329,9 @@ class KRFujimoto126Algorithm(Algorithm):
         cloud_ready = len(df) >= _ICHIMOKU_CLOUD_MIN_BARS
         stage3_cloud = entry_stage >= 3 and cloud_ready and curr_price < cloud_bottom
         stage3_stop = pnl_rate <= stop_loss
-        kijun_valid = (not pd.isna(kijun)) and kijun > 0.0
+        # Kijun-sen (26) & MACD slow EMA (26) require at least 26 bars to avoid distorted signals.
+        indicator_ready = len(df) >= _TREND_INDICATOR_MIN_BARS
+        kijun_valid = indicator_ready and (not pd.isna(kijun)) and kijun > 0.0
         # Protect remaining 6/9 position after Exit 2 by exiting on a Kijun-sen breakdown.
         stage3_kijun = (
             exit3_kijun_enabled
@@ -352,7 +355,7 @@ class KRFujimoto126Algorithm(Algorithm):
             and float(df["macd_hist"].tail(10).max()) > 0.0
             and (pnl_rate <= -0.015 or below_tenkan)
         )
-        stage2_macd = macd_cross_down or macd_stayed_negative
+        stage2_macd = indicator_ready and (macd_cross_down or macd_stayed_negative)
         stage1_rsi = pnl_rate >= 0.03 and (
             (recent_max_rsi >= rsi_ob and curr_rsi < rsi_ob)
             or (recent_max_rsi >= (rsi_ob - 5.0) and curr_rsi < prev_rsi and curr_price < tenkan)
