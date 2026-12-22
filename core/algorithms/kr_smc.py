@@ -194,7 +194,8 @@ class KRSMCAlgorithm(Algorithm):
                 f"CHoCH {self._fmt_price(choch_level)} 돌파 · 진입 {self._fmt_price(entry_price)} · "
                 f"손절 {self._fmt_price(stop_loss_price)} · 목표 {self._fmt_price(target_price)} · "
                 f"R:R {rr_ratio:.2f} · CHoCH 거래량 {vol_ratio:.1f}x"
-                f"{' (가점+10)' if vol_confirmed else ''}"
+                f"{' (고거래량 가점)' if vol_ratio >= 1.5 else ''} · "
+                f"등급 {smc_payload.get('score_grade', '-')}"
             ),
         )
 

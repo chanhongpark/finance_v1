@@ -858,23 +858,67 @@ def detect_smc_setup(
         vol_ratio = float(vol[choch_idx]) / max(1e-9, vol_ma)
         vol_confirmed = vol_ratio >= float(vol_confirm_mult)
 
-        # OB & FVG overlap or adjacency check (within 2% gap between FVG low and OB high)
+        # OB & FVG overlap or adjacency check (metadata kept for chart/diagnostics; no longer auto-scored)
         ob_fvg_adjacent = False
         if fvg_zone is not None:
             ob_fvg_adjacent = (float(fvg_zone["low"]) <= ob_high * 1.02) and (float(fvg_zone["high"]) >= ob_low)
 
-        score = 50
-        if equal_lows_count >= 2:
-            score += 15
+        # Base score (40) + capped quality bonuses (+20 / +15 / +15 = max 90) - risk penalties
+        score = 40
+
+        # 1) Liquidity sweep quality (max +20)
+        sweep_bonus = 0
+        if equal_lows_count >= 3:
+            sweep_bonus += 15
+        elif equal_lows_count >= 2:
+            sweep_bonus += 10
         if lower_wick_ratio >= 0.55:
-            score += 10
-        if vol_confirmed:
-            score += 10
-        if ob_fvg_adjacent:
-            score += 10
-        if rr_ratio >= 3.0:
-            score += 5
-        score = min(100, score)
+            sweep_bonus += 5
+        if float(close[s_idx]) > float(op[s_idx]):
+            sweep_bonus += 5
+        score += min(20, sweep_bonus)
+
+        # 2) CHoCH breakout strength (max +15)
+        choch_bonus = 0
+        if vol_ratio >= 2.0:
+            choch_bonus += 15
+        elif vol_ratio >= 1.5:
+            choch_bonus += 10
+        choch_range = float(high[choch_idx] - low[choch_idx])
+        choch_body_ratio = (abs(float(close[choch_idx]) - float(op[choch_idx])) / choch_range) if choch_range > 0 else 0.0
+        if choch_body_ratio >= 0.60:
+            choch_bonus += 5
+        score += min(15, choch_bonus)
+
+        # 3) Structural position (Discount Zone <= 50% of impulse) & R:R (max +15)
+        impulse_high = float(np.max(high[s_idx:curr_idx + 1]))
+        equilibrium_price = (sweep_low + impulse_high) / 2.0
+        in_discount = entry_price <= equilibrium_price
+        struct_bonus = 0
+        if in_discount:
+            struct_bonus += 10
+        if rr_ratio >= 4.0:
+            struct_bonus += 10
+        elif rr_ratio >= 3.0:
+            struct_bonus += 5
+        score += min(15, struct_bonus)
+
+        # 4) Risk deductions (penalties)
+        penalty = 0
+        if bars_since_choch > 15:
+            penalty += 10
+        elif bars_since_choch > 10:
+            penalty += 5
+        risk_pct = risk / entry_price if entry_price > 0 else 0.0
+        if risk_pct > 0.07:
+            penalty += 5
+        # Overheated extension above MA50 only (no reverse-alignment penalty for reversal setups)
+        if n >= 50:
+            ma50 = float(np.mean(close[curr_idx - 49:curr_idx + 1]))
+            if ma50 > 0 and curr_price > ma50 * 1.20:
+                penalty += 5
+        score = max(0, min(100, score - penalty))
+        score_grade = "A" if score >= 80 else ("B" if score >= 65 else "C")
 
         status = "in_zone" if (stop_loss_price < float(low[curr_idx]) <= zone_top or (ob_low < curr_price <= zone_top)) else "waiting_pullback"
         sort_key = (score, choch_idx)
@@ -894,6 +938,7 @@ def detect_smc_setup(
                 "lh_date": str(dates_arr[lh_idx])[:10] if dates_arr is not None else None,
                 "choch_date": str(dates_arr[choch_idx])[:10] if dates_arr is not None else None,
                 "choch_level": round(choch_level, 4),
+                "choch_body_ratio_pct": round(choch_body_ratio * 100.0, 1),
                 "ob_date": str(dates_arr[ob_idx])[:10] if dates_arr is not None else None,
                 "ob_low": round(ob_low, 4),
                 "ob_high": round(ob_high, 4),
@@ -908,6 +953,10 @@ def detect_smc_setup(
                 "fvg_mid": round(float(fvg_zone["mid"]), 4) if fvg_zone else None,
                 "fvg_gap_pct": fvg_zone["gap_pct"] if fvg_zone else None,
                 "entry_price": round(entry_price, 4),
+                "equilibrium_price": round(equilibrium_price, 4),
+                "in_discount": bool(in_discount),
+                "bars_since_choch": int(bars_since_choch),
+                "risk_pct": round(risk_pct * 100.0, 2),
                 "stop_loss_price": round(stop_loss_price, 4),
                 "target_price": round(target_price, 4),
                 "tp_is_swing_high": tp_is_swing,
@@ -916,6 +965,7 @@ def detect_smc_setup(
                 "vol_confirmed": bool(vol_confirmed),
                 "ob_fvg_adjacent": bool(ob_fvg_adjacent),
                 "score": int(score),
+                "score_grade": score_grade,
             }
 
     if best_setup is None and diag is not None:

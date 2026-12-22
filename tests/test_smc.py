@@ -123,14 +123,16 @@ def test_smc_volume_is_score_bonus_only():
     df_low_vol = _make_smc_df(high_choch_volume=False, currency_scale=100.0)
 
     algo = default_registry.require("kr_smc")
-    sig_hi = algo.evaluate_entry("005930", df_high_vol, params={"budget_per_stock_krw": 1_000_000})
-    sig_lo = algo.evaluate_entry("005930", df_low_vol, params={"budget_per_stock_krw": 1_000_000})
+    sig_hi = algo.evaluate_entry("005930", df_high_vol, params={"budget_per_stock_krw": 1_000_000, "buy_score_threshold": 50})
+    sig_lo = algo.evaluate_entry("005930", df_low_vol, params={"budget_per_stock_krw": 1_000_000, "buy_score_threshold": 50})
 
     assert sig_hi is not None
     assert sig_lo is not None
     assert sig_hi.price_type == PriceType.LIMIT
     assert sig_hi.action == SignalAction.BUY
     assert sig_hi.score == sig_lo.score + 10.0
+    assert sig_hi.metadata["smc_pattern"]["score_grade"] in {"A", "B", "C"}
+    assert "equilibrium_price" in sig_hi.metadata["smc_pattern"]
 
 
 def test_smc_us_entry_and_metadata():
