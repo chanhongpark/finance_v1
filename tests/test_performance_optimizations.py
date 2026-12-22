@@ -232,6 +232,56 @@ def test_kis_client_token_lock_prevents_concurrent_issuance(tmp_path: Path) -> N
     assert post_count == 1
 
 
+def test_kis_quote_retries_once_on_500_and_includes_error_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+
+    monkeypatch.setattr("core.kis.client.time.sleep", lambda _s: None)
+    ctx = UserContext("u_q", UserCredentials(kis_app_key="K", kis_app_secret="S", is_mock=False), "s_q", base_data_dir=tmp_path / "data")
+    client = KISClient(ctx, calls_per_second=100.0)
+    monkeypatch.setattr(client, "get_access_token", lambda: "tok")
+
+    class _Resp:
+        def __init__(self, status_code: int, payload: Dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self) -> Dict[str, Any]:
+            return self._payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise requests.HTTPError(f"{self.status_code} Server Error", response=self)
+
+    # Case 1: transient 500 -> succeeds on retry
+    calls = 0
+
+    def _flaky_get(*_a: Any, **_kw: Any) -> _Resp:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _Resp(500, {"msg_cd": "EGW00201", "msg1": "초당 거래건수를 초과하였습니다."})
+        return _Resp(200, {"output": {"stck_prpr": "50000"}})
+
+    monkeypatch.setattr(client, "_http_get", _flaky_get)
+    quote = client.get_current_price("005930", market="KR")
+    assert quote is not None and quote["price"] == 50000.0
+    assert calls == 2
+
+    # Case 2: persistent 500 -> stops after 1 retry (2 calls) and includes KIS msg_cd/msg1
+    calls = 0
+
+    def _always_500(*_a: Any, **_kw: Any) -> _Resp:
+        nonlocal calls
+        calls += 1
+        return _Resp(500, {"msg_cd": "EGW00201", "msg1": "초당 거래건수를 초과하였습니다."})
+
+    monkeypatch.setattr(client, "_http_get", _always_500)
+    with pytest.raises(requests.HTTPError, match=r"EGW00201.*초당 거래건수를 초과하였습니다"):
+        client.get_current_price("214450", market="KR")
+    assert calls == 2
+
+
 def test_runner_stage2_parallel_quotes_emit_progress_on_main_thread(tmp_path: Path) -> None:
     ctx = UserContext("u_par", UserCredentials(), "s_par", base_data_dir=tmp_path / "data")
     sheet = UserSheetManager(ctx, backend=InMemorySheetBackend("s_par"))

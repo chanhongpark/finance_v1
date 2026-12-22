@@ -303,15 +303,58 @@ class KISClient:
             return 0.0
         return value
 
+    _TRANSIENT_QUOTE_STATUS = frozenset({500, 502, 503, 504})
+
+    @staticmethod
+    def _format_http_error_detail(resp: Any) -> str:
+        """Extract concise KIS error code/message (or truncated text) from a failed response."""
+        try:
+            data = resp.json()
+            if isinstance(data, dict):
+                code = str(data.get("msg_cd") or data.get("rt_cd") or "").strip()
+                msg = str(data.get("msg1") or data.get("error_description") or "").strip()
+                if code or msg:
+                    return f"[{code}] {msg}".strip()
+        except Exception:
+            pass
+        text = str(getattr(resp, "text", "") or "").strip().replace("\n", " ")
+        return text[:200] if text else ""
+
+    def _quote_get_with_retry(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        params: Dict[str, Any],
+        *,
+        max_retries: int = 1,
+        backoff_seconds: float = 0.4,
+    ) -> Any:
+        """GET a quote endpoint with bounded retry on transient 5xx responses and detailed error reporting."""
+        attempt = 0
+        while True:
+            self.rate_limiter.acquire()
+            resp = self._http_get(url, headers=headers, params=params, timeout=self.quote_timeout)
+            status = int(getattr(resp, "status_code", 200) or 200)
+            if status in self._TRANSIENT_QUOTE_STATUS and attempt < max_retries:
+                attempt += 1
+                time.sleep(backoff_seconds)
+                continue
+            try:
+                resp.raise_for_status()
+            except requests.HTTPError as exc:
+                detail = self._format_http_error_detail(resp)
+                if detail:
+                    raise requests.HTTPError(f"{exc} | KIS: {detail}", response=resp) from exc
+                raise
+            return resp
+
     def get_current_price(self, symbol: str, market: str = "KR", exchange: str = "NAS") -> Optional[Dict[str, Any]]:
         """Fetch real-time quote for a single symbol (Stage 2 only)."""
         if market.upper() == "KR":
-            self.rate_limiter.acquire()
             url = f"{self.base_url}/uapi/domestic-stock/v1/quotations/inquire-price"
             headers = self._headers("FHKST01010100")
             params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": symbol}
-            resp = self._http_get(url, headers=headers, params=params, timeout=self.quote_timeout)
-            resp.raise_for_status()
+            resp = self._quote_get_with_retry(url, headers=headers, params=params)
             out = resp.json().get("output", {})
             price = float(out.get("stck_prpr", 0) or 0)
             if price <= 0:
@@ -360,10 +403,8 @@ class KISClient:
                 candidates.append(excd)
 
         for excd in candidates:
-            self.rate_limiter.acquire()
             params = {"AUTH": "", "EXCD": excd, "SYMB": sym}
-            resp = self._http_get(url, headers=headers, params=params, timeout=self.quote_timeout)
-            resp.raise_for_status()
+            resp = self._quote_get_with_retry(url, headers=headers, params=params)
             out = resp.json().get("output", {})
             price = float(out.get("last", 0) or out.get("base", 0) or 0)
             if price > 0:
