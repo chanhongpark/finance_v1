@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from core.algorithms import default_registry
+from core.algorithms import Condition, Market, PriceType, Signal, SignalAction, default_registry
 from core.watchlist import (
     DailyRecommendationPoint,
     WATCHLIST_LOOKBACK_DAYS,
@@ -19,6 +19,7 @@ from core.watchlist import (
     summarize_change,
 )
 from ui.auth import AppServices
+from ui.components.order_dialog import render_order_confirmation_body, round_to_tick
 from ui.components.screening_report import (
     build_screening_daily_chart,
     build_screening_monthly_chart,
@@ -135,6 +136,62 @@ def _build_replay_chart(points: List[DailyRecommendationPoint], market: str, tit
     return fig
 
 
+def _build_watchlist_buy_signal(
+    item: Dict[str, Any],
+    points: List[DailyRecommendationPoint],
+    summary: Dict[str, Any],
+) -> Signal:
+    mkt = str(item["market"] or "KR").upper()
+    market_enum = Market.US if mkt == "US" else Market.KR
+    algo_id = str(item["algo_id"] or "")
+    algo = default_registry.get(algo_id)
+    algo_version = algo.version if algo is not None else "1.0.0"
+
+    latest = points[-1] if points else None
+    raw_price = 0.0
+    if latest is not None and latest.has_signal and latest.price > 0:
+        raw_price = float(latest.price)
+    elif summary.get("latest_close"):
+        raw_price = float(summary["latest_close"])
+    elif latest is not None and latest.close > 0:
+        raw_price = float(latest.close)
+    ref_price = round_to_tick(raw_price, mkt) if raw_price > 0 else 0.0
+
+    conditions: List[Condition] = []
+    if latest is not None and latest.has_signal and latest.conditions:
+        for c in latest.conditions:
+            if isinstance(c, dict) and c.get("name"):
+                conditions.append(
+                    Condition(
+                        name=str(c.get("name", "")),
+                        value=c.get("value"),
+                        threshold=c.get("threshold"),
+                        op=str(c.get("op", "")),
+                        passed=bool(c.get("passed", False)),
+                        desc=str(c.get("desc", "")),
+                    )
+                )
+
+    if latest is not None and latest.has_signal and latest.reason_text:
+        reason_text = latest.reason_text
+    else:
+        reason_text = f"관심종목 상세에서 직접 매수 ({summary.get('label', '-')})"
+
+    return Signal(
+        action=SignalAction.BUY,
+        algo_id=algo_id,
+        algo_version=algo_version,
+        symbol=str(item["symbol"]),
+        market=market_enum,
+        price_type=PriceType.LIMIT,
+        price=ref_price,
+        qty=1,
+        conditions=conditions,
+        score=float(summary.get("latest_score") or 0.0),
+        reason_text=reason_text,
+    )
+
+
 def _render_detail(
     item: Dict[str, Any],
     name: str,
@@ -143,21 +200,63 @@ def _render_detail(
     data_provider: Any = None,
     algo_params: Dict[str, Any] | None = None,
     sheet: Any = None,
+    services: AppServices | None = None,
 ) -> None:
     mkt = item["market"]
     sym = item["symbol"]
     algo_id = item["algo_id"]
+    wid = item["watch_id"]
     title = f"{name} ({sym})" if name and name != sym else sym
 
-    if sheet is not None:
-        h_col, del_col = st.columns([4, 1])
+    show_buy = services is not None and bool(points)
+    buy_open_key = f"wl_buy_open_{wid}"
+    if sheet is not None or show_buy:
+        if sheet is not None and show_buy:
+            h_col, buy_col, del_col = st.columns([3.2, 1, 1.2], vertical_alignment="center")
+        else:
+            h_col, action_col = st.columns([4, 1], vertical_alignment="center")
+            buy_col = action_col if show_buy else None
+            del_col = action_col if sheet is not None else None
         h_col.subheader(f"📈 {title} · `{algo_id}` 최근 {len(points)}거래일 변화")
-        if del_col.button("🗑️ 관심종목 해제", key=f"wl_del_{item['watch_id']}", width="stretch"):
-            sheet.remove_watchlist_item(item["watch_id"])
+        if buy_col is not None:
+            is_buy_open = bool(st.session_state.get(buy_open_key, False))
+            btn_label = "매수 닫기" if is_buy_open else "🟢 매수 진행"
+            if buy_col.button(
+                btn_label,
+                type="secondary" if is_buy_open else "primary",
+                key=f"wl_buy_{wid}",
+                width="stretch",
+            ):
+                st.session_state[buy_open_key] = not is_buy_open
+                st.rerun(scope="fragment")
+        if del_col is not None and del_col.button(
+            "🗑️ 관심종목 해제",
+            key=f"wl_del_{wid}",
+            width="stretch",
+        ):
+            st.session_state.pop(buy_open_key, None)
+            sheet.remove_watchlist_item(wid)
             st.toast("관심종목에서 해제했습니다.")
             st.rerun()
     else:
         st.subheader(f"📈 {title} · `{algo_id}` 최근 {len(points)}거래일 변화")
+
+    if show_buy and st.session_state.get(buy_open_key, False):
+        with st.container(border=True):
+            st.markdown("##### 🟢 바로 매수 주문")
+
+            def _close_inline_buy() -> None:
+                st.session_state.pop(buy_open_key, None)
+                st.rerun(scope="fragment")
+
+            render_order_confirmation_body(
+                services,
+                _build_watchlist_buy_signal(item, points, summary),
+                show_evidence_chart=False,
+                on_cancel=_close_inline_buy,
+                on_complete=lambda _o: st.session_state.pop(buy_open_key, None),
+                key_prefix=f"wl_{wid}_",
+            )
     if not points:
         st.info("일봉 데이터를 불러오지 못해 추이를 표시할 수 없습니다.")
         return
@@ -246,6 +345,7 @@ def _watchlist_detail_dialog(
     data_provider: Any = None,
     algo_params: Dict[str, Any] | None = None,
     sheet: Any = None,
+    services: AppServices | None = None,
 ) -> None:
     _render_detail(
         item,
@@ -255,6 +355,7 @@ def _watchlist_detail_dialog(
         data_provider=data_provider,
         algo_params=algo_params,
         sheet=sheet,
+        services=services,
     )
 
 
@@ -354,6 +455,7 @@ def render_watchlist(services: AppServices) -> None:
         if is_delete_cell:
             st.session_state[delete_key] = target_wid
         else:
+            st.session_state.pop(f"wl_buy_open_{target_wid}", None)
             st.session_state[open_key] = target_wid
         st.session_state[ver_key] = int(st.session_state.get(ver_key, 0)) + 1
 
@@ -396,4 +498,5 @@ def render_watchlist(services: AppServices) -> None:
             data_provider=services.data_provider,
             algo_params=algo_cfgs.get(sel_item["algo_id"], {}).get("params", {}),
             sheet=services.sheet,
+            services=services,
         )

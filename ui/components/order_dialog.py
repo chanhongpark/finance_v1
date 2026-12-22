@@ -12,7 +12,7 @@ import dataclasses
 import hashlib
 import math
 from datetime import date
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -902,19 +902,22 @@ def build_lot_order_signal(
     )
 
 
-@st.dialog("주문 실행 확인", width="large")
-def open_order_confirmation_dialog(
+def render_order_confirmation_body(
     services: AppServices,
     signal: Signal,
     *,
     allow_action_switch: bool = False,
     max_sell_qty: Optional[int] = None,
+    show_evidence_chart: bool = True,
+    on_cancel: Optional[Callable[[], None]] = None,
+    on_complete: Optional[Callable[[Any], None]] = None,
+    key_prefix: str = "",
 ) -> None:
     market = signal.market.value
     is_kr = market == "KR"
     orig_signal = signal
     orig_allow_switch = allow_action_switch
-    base_k = _signal_key(signal)
+    base_k = f"{key_prefix}{_signal_key(signal)}" if key_prefix else _signal_key(signal)
     k = base_k
     price_fmt = "{:,.0f}" if is_kr else "{:,.2f}"
 
@@ -1156,22 +1159,23 @@ def open_order_confirmation_dialog(
         render_recommendation_badge(selected_rec, action, price_type, float(sent_price), qty, projection)
 
     # --- Evidence chart ---
-    st.markdown("##### 📈 주문 근거 차트")
-    chart_signal = active_signal
-    if inf_ctx is not None:
-        rt = inf_ctx.rt
-        chart_meta = dict(active_signal.metadata or {})
-        if rt["reverse"]:
-            if rt.get("reverse_base_price") and not chart_meta.get("base_price"):
-                chart_meta["base_price"] = rt["reverse_base_price"]
-            if rt.get("recovery_price"):
-                chart_meta["recovery_price"] = rt["recovery_price"]
-        else:
-            for key_name in ("star_point", "target_price"):
-                if rt.get(key_name):
-                    chart_meta[key_name] = rt[key_name]
-        chart_signal = dataclasses.replace(active_signal, metadata=chart_meta)
-    _render_evidence_chart(services, chart_signal, sent_price if price_type.requires_price else None)
+    if show_evidence_chart:
+        st.markdown("##### 📈 주문 근거 차트")
+        chart_signal = active_signal
+        if inf_ctx is not None:
+            rt = inf_ctx.rt
+            chart_meta = dict(active_signal.metadata or {})
+            if rt["reverse"]:
+                if rt.get("reverse_base_price") and not chart_meta.get("base_price"):
+                    chart_meta["base_price"] = rt["reverse_base_price"]
+                if rt.get("recovery_price"):
+                    chart_meta["recovery_price"] = rt["recovery_price"]
+            else:
+                for key_name in ("star_point", "target_price"):
+                    if rt.get(key_name):
+                        chart_meta[key_name] = rt[key_name]
+            chart_signal = dataclasses.replace(active_signal, metadata=chart_meta)
+        _render_evidence_chart(services, chart_signal, sent_price if price_type.requires_price else None)
     if active_signal.conditions:
         with st.expander("판단 조건 상세 ⓘ", expanded=False):
             for c in active_signal.conditions:
@@ -1204,11 +1208,20 @@ def open_order_confirmation_dialog(
             st.session_state.pop(key, None)
 
     c_cancel, c_ok = st.columns(2)
-    if c_cancel.button("취소", width="stretch"):
+    if c_cancel.button("취소", key=f"cancel_{k}", width="stretch"):
         _clear_dialog_state()
-        st.rerun()
+        if on_cancel is not None:
+            on_cancel()
+        else:
+            st.rerun()
 
-    if c_ok.button("확인 후 주문 실행", type="primary", width="stretch", disabled=qty <= 0 or live_kis_without_sheet):
+    if c_ok.button(
+        "확인 후 주문 실행",
+        key=f"confirm_{k}",
+        type="primary",
+        width="stretch",
+        disabled=qty <= 0 or live_kis_without_sheet,
+    ):
         # Never execute on the exact rerun where a phase transition just happened
         if phase_switched:
             return
@@ -1245,4 +1258,22 @@ def open_order_confirmation_dialog(
         else:
             st.toast(f"⚠️ [{outcome.decision}] {outcome.message}")
         _clear_dialog_state()
+        if on_complete is not None:
+            on_complete(outcome)
         st.rerun()
+
+
+@st.dialog("주문 실행 확인", width="large")
+def open_order_confirmation_dialog(
+    services: AppServices,
+    signal: Signal,
+    *,
+    allow_action_switch: bool = False,
+    max_sell_qty: Optional[int] = None,
+) -> None:
+    render_order_confirmation_body(
+        services,
+        signal,
+        allow_action_switch=allow_action_switch,
+        max_sell_qty=max_sell_qty,
+    )

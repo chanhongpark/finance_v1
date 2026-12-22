@@ -190,6 +190,10 @@ class _FakeProvider:
     def get_symbol_name(self, symbol, market="KR"):
         return {"005930": "삼성전자", "NVDA": "NVIDIA"}.get(symbol, symbol)
 
+    def format_symbol_display(self, symbol, market="KR"):
+        name = self.get_symbol_name(symbol, market)
+        return f"{name} ({symbol})" if name != symbol else symbol
+
 
 def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
     import importlib
@@ -235,11 +239,28 @@ def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
     assert "상세" in cols and "삭제" in cols
     assert not any(s.label == "상세 조회 종목 선택" for s in at2.selectbox)
 
-    # Opening a row via session_state pops open the detail dialog with charts & remove button
+    # Opening a row via session_state pops open the detail dialog with charts, buy button & remove button
     at2.session_state["watchlist_detail_open"] = "US:NVDA:us_fujimoto_126"
     at2.run()
     assert not at2.exception
     assert any(b.label == "🗑️ 관심종목 해제" for b in at2.button)
+    buy_btns = [b for b in at2.button if b.label == "🟢 매수 진행"]
+    assert len(buy_btns) == 1
+
+    # Clicking "🟢 매수 진행" expands the inline buy form inside the same detail popup (no second dialog)
+    buy_btns[0].click().run()
+    assert not at2.exception
+    assert any("바로 매수 주문" in m.value for m in at2.markdown)
+    assert any(b.label == "확인 후 주문 실행" for b in at2.button)
+    assert any(b.label == "매수 닫기" for b in at2.button)
+
+    # Clicking "취소" hides the inline buy form while keeping the detail popup open
+    cancel_btns = [b for b in at2.button if b.label == "취소"]
+    assert len(cancel_btns) == 1
+    cancel_btns[0].click().run()
+    assert not at2.exception
+    assert not any("바로 매수 주문" in m.value for m in at2.markdown)
+    assert any(b.label == "🟢 매수 진행" for b in at2.button)
 
     # Triggering per-row delete removes the item from the sheet
     at2.session_state["watchlist_delete_wid"] = "KR:005930:kr_cup_and_handle"
@@ -309,3 +330,40 @@ def test_screening_detail_popup_toggles_watchlist(tmp_path: Path) -> None:
     assert len(items) == 1 and items[0]["watch_id"] == "US:AAPL:us_cup_and_handle"
     assert items[0]["added_price"] == pytest.approx(210.5)
     assert any(b.label == "★ 관심해제" for b in at.button)
+
+
+def test_build_watchlist_buy_signal_with_and_without_latest_signal() -> None:
+    import importlib
+
+    wl_mod = importlib.import_module("ui.pages.6_watchlist")
+    item_us = {"symbol": "NVDA", "market": "US", "algo_id": "us_fujimoto_126"}
+    pts_sig = [
+        DailyRecommendationPoint(
+            date="2026-12-21",
+            close=140.0,
+            has_signal=True,
+            action="BUY",
+            score=88.0,
+            price=139.5,
+            reason_text="골든크로스 매수",
+            conditions=[{"name": "RSI", "value": 45, "threshold": 50, "op": "<=", "passed": True, "desc": "RSI"}],
+        )
+    ]
+    sig = wl_mod._build_watchlist_buy_signal(item_us, pts_sig, {"latest_close": 140.0, "latest_score": 88.0, "label": "신규 매수"})
+    assert sig.action == SignalAction.BUY
+    assert sig.market == Market.US
+    assert sig.symbol == "NVDA"
+    assert sig.price == pytest.approx(139.5)
+    assert sig.qty == 1
+    assert sig.score == pytest.approx(88.0)
+    assert sig.reason_text == "골든크로스 매수"
+    assert len(sig.conditions) == 1 and sig.conditions[0].name == "RSI"
+
+    item_kr = {"symbol": "005930", "market": "KR", "algo_id": "kr_cup_and_handle"}
+    pts_wait = [DailyRecommendationPoint(date="2026-12-21", close=75234.0, has_signal=False)]
+    sig_kr = wl_mod._build_watchlist_buy_signal(item_kr, pts_wait, {"latest_close": 75234.0, "latest_score": None, "label": "대기 중"})
+    assert sig_kr.action == SignalAction.BUY
+    assert sig_kr.market == Market.KR
+    assert sig_kr.price == pytest.approx(75200.0)
+    assert sig_kr.qty == 1
+    assert "관심종목 상세에서 직접 매수" in sig_kr.reason_text
