@@ -177,6 +177,12 @@ def _build_watchlist_buy_signal(
     else:
         reason_text = f"관심종목 상세에서 직접 매수 ({summary.get('label', '-')})"
 
+    stable_ts = (
+        latest.date
+        if latest is not None and latest.date
+        else (str(item.get("added_at") or "").strip() or "watchlist")
+    )
+
     return Signal(
         action=SignalAction.BUY,
         algo_id=algo_id,
@@ -189,6 +195,7 @@ def _build_watchlist_buy_signal(
         conditions=conditions,
         score=float(summary.get("latest_score") or 0.0),
         reason_text=reason_text,
+        ts=stable_ts,
     )
 
 

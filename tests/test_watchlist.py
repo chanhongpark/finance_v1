@@ -262,6 +262,24 @@ def test_watchlist_page_renders_empty_and_populated(tmp_path: Path) -> None:
     assert not any("바로 매수 주문" in m.value for m in at2.markdown)
     assert any(b.label == "🟢 매수 진행" for b in at2.button)
 
+    # Re-open inline buy, change qty, and click "확인 후 주문 실행" -> actually executes the buy order
+    buy_btns2 = [b for b in at2.button if b.label == "🟢 매수 진행"]
+    buy_btns2[0].click().run()
+    assert not at2.exception
+    qty_inputs = [n for n in at2.number_input if n.label == "주문 수량 (주)"]
+    assert len(qty_inputs) == 1
+    qty_inputs[0].set_value(2).run()
+    assert not at2.exception
+    confirm_btns = [b for b in at2.button if b.label == "확인 후 주문 실행"]
+    assert len(confirm_btns) == 1
+    confirm_btns[0].click().run()
+    assert not at2.exception
+    placed = services.kis.placed_orders
+    assert len(placed) == 1
+    assert placed[0]["symbol"] == "NVDA"
+    assert int(placed[0]["qty"]) == 2
+    assert placed[0]["side"] == "BUY"
+
     # Triggering per-row delete removes the item from the sheet
     at2.session_state["watchlist_delete_wid"] = "KR:005930:kr_cup_and_handle"
     at2.run()
@@ -367,3 +385,6 @@ def test_build_watchlist_buy_signal_with_and_without_latest_signal() -> None:
     assert sig_kr.price == pytest.approx(75200.0)
     assert sig_kr.qty == 1
     assert "관심종목 상세에서 직접 매수" in sig_kr.reason_text
+    assert sig_kr.ts == "2026-12-21"
+    sig_kr_again = wl_mod._build_watchlist_buy_signal(item_kr, pts_wait, {"latest_close": 75234.0, "latest_score": None, "label": "대기 중"})
+    assert sig_kr.ts == sig_kr_again.ts
