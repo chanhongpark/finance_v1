@@ -286,24 +286,6 @@ def detect_cup_and_handle(
     n = len(df)
     curr_idx = n - 1
     curr_price = float(close[curr_idx])
-
-    # Optional liquidity filter: 20-day average trading value (close * volume)
-    if float(min_trading_value) > 0:
-        tv_window = slice(max(0, curr_idx - 19), curr_idx + 1)
-        avg_trading_value = float(np.mean(close[tv_window] * vol[tv_window]))
-        if avg_trading_value < float(min_trading_value):
-            if diag is not None:
-                diag["reason"] = f"거래대금 부족 (20일 평균 {avg_trading_value:,.0f} < 기준 {float(min_trading_value):,.0f})"
-            return None
-
-    # Optional higher-timeframe trend filter: close >= SMA(require_uptrend_ma)
-    ma_len = int(require_uptrend_ma)
-    if ma_len > 0 and n >= ma_len:
-        ma_val = float(np.mean(close[curr_idx - ma_len + 1:curr_idx + 1]))
-        if curr_price < ma_val:
-            if diag is not None:
-                diag["reason"] = f"상위 추세 하회 (종가 {curr_price:,.2f} < MA{ma_len} {ma_val:,.2f})"
-            return None
     curr_vol = float(vol[curr_idx]) / min(1.0, max(1e-3, float(curr_vol_fraction)))
     vol_ma20 = (
         float(df["vol_ma20"].values[curr_idx])
