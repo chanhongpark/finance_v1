@@ -193,10 +193,6 @@ def _render_algorithm_selector(services: AppServices, algos: list, scope: str) -
         for algo in algos
     }
 
-    st.caption(
-        "매수 추천 알고리즘 선택 (복수 선택 가능 · 1개 이상 선택 시 개인 Sheet에 자동 저장 · "
-        "설정 페이지의 '알고리즘 활성화'와 연동 · 보유 종목 매도 점검은 항상 유지)"
-    )
     cols = st.columns(len(algos))
     current_map: dict[str, bool] = {}
     for col, algo in zip(cols, algos):
@@ -235,12 +231,6 @@ def _render_algorithm_selector(services: AppServices, algos: list, scope: str) -
 
 @st.fragment
 def _render_kr_screening_tab(services: AppServices) -> None:
-    st.caption(
-        "1단계에서 FinanceDataReader + 로컬 증분 캐시로 고속 스크리닝(KIS API 0회) 후, "
-        "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
-        "선택한 알고리즘으로만 매수 추천을 수행하며, 여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시됩니다."
-    )
-
     # Multi-select KR screening algorithms with auto-generated tooltips (R3.2), persisted per user
     kr_algos = default_registry.list_all(market=Market.KR)
     kr_sel = _render_algorithm_selector(services, kr_algos, "kr")
@@ -352,12 +342,6 @@ def _render_kr_screening_tab(services: AppServices) -> None:
 
 @st.fragment
 def _render_us_screening_tab(services: AppServices) -> None:
-    st.caption(
-        "1단계에서 FinanceDataReader + 로컬 증분 캐시로 미국 주식/ETF를 고속 스크리닝(KIS API 0회) 후, "
-        "2단계에서 최종 후보 및 보유 종목만 KIS 실시간 현재가를 결합합니다. "
-        "선택한 알고리즘으로만 매수 추천을 수행하며, 여러 알고리즘이 같은 종목을 추천하면 각각 별도 행으로 표시됩니다."
-    )
-
     us_screen_algos = [
         a for a in default_registry.list_all(market=Market.US)
         if a.id != "us_infinite_buying"
