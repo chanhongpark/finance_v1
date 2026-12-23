@@ -328,6 +328,115 @@ def build_infinite_avg_price_series(
     return series, start_dt
 
 
+def _compute_fujimoto_dialog_context(
+    services: AppServices,
+    signal: Signal,
+) -> Optional[Dict[str, Any]]:
+    """
+    Compute Fujimoto 1:2:6 current stage, technical entry/exit suggestions, and unit-based
+    quantities for a Dashboard manual order dialog using cached OHLCV (0 extra KIS API calls).
+    """
+    if signal.algo_id not in FUJIMOTO_ALGO_IDS or not signal.lot_id:
+        return None
+    try:
+        lots = services.sheet.load_lots()
+    except Exception:
+        return None
+    lot = next((l for l in lots if l.lot_id == signal.lot_id), None)
+    if lot is None or lot.qty <= 0:
+        return None
+
+    algo = default_registry.get(signal.algo_id)
+    if algo is None:
+        return None
+    try:
+        algo_cfgs = services.sheet.load_algorithm_configs()
+        raw_params = dict(algo_cfgs.get(signal.algo_id, {}).get("params", {}) or {})
+    except Exception:
+        raw_params = {}
+    eff_params = algo.merge_params(raw_params)
+
+    state = lot.algo_state or {}
+    curr_entry = int(state.get("entry_stage", 0) or 0)
+    curr_exit = int(state.get("exit_stage", 0) or 0)
+
+    entry_sig: Optional[Signal] = None
+    exit_sig: Optional[Signal] = None
+    try:
+        df = services.data_provider.get_daily_ohlcv(
+            lot.symbol,
+            market=lot.market,
+            lookback_days=CHART_LOOKBACK_DAYS,
+            include_live_quote=False,
+        )
+    except Exception:
+        df = None
+
+    if df is not None and not df.empty:
+        work_df = df.copy()
+        ref_px = float(signal.price or 0.0)
+        if ref_px > 0 and "close" in work_df.columns:
+            try:
+                stitched = services.data_provider.stitch_live_quote_if_applicable(
+                    work_df,
+                    {"price": ref_px},
+                    market=lot.market,
+                )
+                work_df = stitched
+            except Exception:
+                pass
+        # Skip lazy 3증 web scraping inside dialog; reflect technical condition immediately.
+        tech_params = {**eff_params, "require_three_up": False}
+        try:
+            if curr_exit == 0 and curr_entry < 3:
+                entry_sig = algo.evaluate_entry(lot.symbol, work_df, params=tech_params, extra={"existing_lot": lot})
+        except Exception:
+            entry_sig = None
+        try:
+            exit_sig = algo.evaluate_exit(lot, work_df, params=eff_params)
+        except Exception:
+            exit_sig = None
+
+    budget_key = "total_budget_krw" if lot.market.upper() == "KR" else "total_budget_usd"
+    total_budget = float(eff_params.get(budget_key, 1_800_000.0 if lot.market.upper() == "KR" else 1_800.0))
+    unit_budget = total_budget / 9.0
+    units_map = {1: 1.0, 2: 2.0, 3: 6.0}
+    ref_px = float(signal.price or lot.avg_price or 0.0)
+    next_entry_qty: Optional[int] = None
+    if curr_exit == 0 and curr_entry < 3 and ref_px > 0:
+        units = units_map.get(curr_entry + 1, 1.0)
+        stage_budget = unit_budget * units
+        next_entry_qty = max(1, int(stage_budget // ref_px)) if stage_budget >= ref_px else 1
+
+    # Map held position to cumulative 1:2:6 slices (same convention as KRFujimoto126Algorithm.evaluate_exit)
+    held_qty = int(lot.qty)
+    sell_qty_map: Dict[int, int] = {3: held_qty}
+    for s in (1, 2):
+        if s <= curr_exit:
+            continue
+        if curr_entry <= 1:
+            ratio = 1.0
+        elif curr_entry == 2:
+            ratio = (1.0 / 3.0) if s == 1 else 1.0
+        elif s == 2:
+            ratio = (3.0 / 9.0) if curr_exit == 0 else (2.0 / 8.0)
+        else:
+            ratio = 1.0 / 9.0
+        q = int(round(held_qty * ratio))
+        sell_qty_map[s] = held_qty if (ratio >= 1.0 or q < 1) else min(held_qty, q)
+
+    return {
+        "lot": lot,
+        "curr_entry": curr_entry,
+        "curr_exit": curr_exit,
+        "entry_sig": entry_sig,
+        "exit_sig": exit_sig,
+        "next_entry_qty": next_entry_qty,
+        "units_map": units_map,
+        "sell_qty_map": sell_qty_map,
+    }
+
+
 def _build_price_chart(
     df: pd.DataFrame,
     signal: Signal,
@@ -1007,6 +1116,28 @@ def render_order_confirmation_body(
     st.caption(f"담당 알고리즘 `{signal.algo_id}` (v{signal.algo_version}) · 판단 사유: {signal.reason_text}")
 
     # --- Order type & price ---
+    # Fujimoto 1:2:6 dashboard context (stage display, condition check, qty suggestions; 0 extra KIS calls)
+    fuj_ctx = _compute_fujimoto_dialog_context(services, signal) if allow_action_switch else None
+    fuj_selected_entry_stage: Optional[int] = None
+    fuj_selected_exit_stage: Optional[int] = None
+    fuj_buy_stage_key = f"fuj_buy_stage_{k}"
+    fuj_sell_stage_key = f"fuj_sell_stage_{k}"
+    fuj_buy_prev_key = f"fuj_buy_prev_{k}"
+    fuj_sell_prev_key = f"fuj_sell_prev_{k}"
+    if fuj_ctx is not None:
+        ce = int(fuj_ctx["curr_entry"])
+        cx = int(fuj_ctx["curr_exit"])
+        esig = fuj_ctx["entry_sig"]
+        xsig = fuj_ctx["exit_sig"]
+        status_parts = [f"현재 단계: **매수 {ce}/3 · 청산 {cx}/3**"]
+        if esig is not None and is_buy:
+            status_parts.append(f"✅ **{ce + 1}단계 추가매수 기술 조건 충족**")
+        elif xsig is not None and not is_buy:
+            status_parts.append(f"🔴 **{xsig.reason_text}**")
+        else:
+            status_parts.append("ℹ️ 현재 조건 미충족 (수동 선택 가능)")
+        st.caption("🪜 " + " · ".join(status_parts))
+
     # Sync with live phase on every render (fixes stale phase after X/ESC close),
     # while blocking order submission on the exact rerun where a phase transition occurs
     # so a boundary crossing never silently submits a different order type.
@@ -1108,6 +1239,64 @@ def render_order_confirmation_body(
 
     # --- Quantity / amount ---
     ref_price = sent_price if sent_price > 0 else base_price
+    if fuj_ctx is not None and is_buy and fuj_ctx["curr_exit"] == 0 and fuj_ctx["curr_entry"] < 3:
+        ce = int(fuj_ctx["curr_entry"])
+        nxt_e = ce + 1
+        units_val = int(fuj_ctx["units_map"].get(nxt_e, 1))
+        sugg_buy_q = fuj_ctx["next_entry_qty"]
+        buy_opts: List[Optional[int]] = [None, nxt_e]
+        buy_default_idx = 1 if fuj_ctx["entry_sig"] is not None else 0
+        fuj_selected_entry_stage = st.selectbox(
+            "매수 단계 반영",
+            options=buy_opts,
+            index=buy_default_idx,
+            format_func=lambda v: (
+                f"현재 단계 유지 ({ce}단계 · 수량/평단만 합산)"
+                if v is None
+                else f"{v}단계로 반영 ({units_val}/9 유닛" + (f" · 제안 {sugg_buy_q:,}주)" if sugg_buy_q else ")")
+            ),
+            key=fuj_buy_stage_key,
+        )
+        prev_choice = st.session_state.get(fuj_buy_prev_key, "__init__")
+        if prev_choice != fuj_selected_entry_stage:
+            st.session_state[fuj_buy_prev_key] = fuj_selected_entry_stage
+            if fuj_selected_entry_stage is not None and sugg_buy_q is not None:
+                st.session_state[qty_key] = int(sugg_buy_q)
+                st.session_state[amt_key] = float(int(sugg_buy_q) * ref_price)
+
+    if fuj_ctx is not None and (not is_buy) and max_sell_qty is not None:
+        cx = int(fuj_ctx["curr_exit"])
+        max_q_avail = max(0, int(max_sell_qty))
+        sell_map: Dict[int, int] = fuj_ctx["sell_qty_map"]
+        sell_opts: List[Optional[int]] = [None] + [s for s in (1, 2, 3) if s > cx]
+        sugg_exit_stage = (
+            int(fuj_ctx["exit_sig"].metadata.get("next_exit_stage", 0) or 0)
+            if fuj_ctx["exit_sig"] is not None
+            else 0
+        )
+        sell_default_idx = sell_opts.index(sugg_exit_stage) if sugg_exit_stage in sell_opts else 0
+        fuj_selected_exit_stage = st.selectbox(
+            "청산 차수 반영",
+            options=sell_opts,
+            index=sell_default_idx,
+            format_func=lambda v: (
+                "청산 차수 유지 (단순 일부 매도)"
+                if v is None
+                else (
+                    f"3차 전량 청산 반영 (전량 {min(max_q_avail, sell_map.get(3, max_q_avail)):,}주)"
+                    if v == 3
+                    else f"{v}차 분할 청산 반영 ({1 if v == 1 else 2}/9 기준 · 제안 {min(max_q_avail, sell_map.get(v, max_q_avail)):,}주)"
+                )
+            ),
+            key=fuj_sell_stage_key,
+        )
+        prev_sell_choice = st.session_state.get(fuj_sell_prev_key, "__init__")
+        if prev_sell_choice != fuj_selected_exit_stage:
+            st.session_state[fuj_sell_prev_key] = fuj_selected_exit_stage
+            if fuj_selected_exit_stage is not None:
+                sugg_sq = min(max_q_avail, int(sell_map.get(fuj_selected_exit_stage, max_q_avail)))
+                st.session_state[qty_key] = sugg_sq
+
     if is_buy:
         if qty_key not in st.session_state or amt_key not in st.session_state:
             default_buy_qty = (
@@ -1215,6 +1404,10 @@ def render_order_confirmation_body(
             price_key,
             phase_key,
             pick_key,
+            fuj_buy_stage_key,
+            fuj_sell_stage_key,
+            fuj_buy_prev_key,
+            fuj_sell_prev_key,
             f"ptype_{k}_BUY",
             f"ptype_{k}_SELL",
         ):
@@ -1257,13 +1450,21 @@ def render_order_confirmation_body(
         reason = active_signal.reason_text
         if allow_action_switch:
             reason = "대시보드 보유종목 직접 매도" if action == SignalAction.SELL else "대시보드 보유종목 직접 추가매수"
+        final_meta = dict(inf_order_meta if inf_ctx is not None else active_signal.metadata)
+        if fuj_ctx is not None:
+            if is_buy and fuj_selected_entry_stage is not None:
+                final_meta["next_entry_stage"] = int(fuj_selected_entry_stage)
+                reason = f"대시보드 후지모토 {int(fuj_selected_entry_stage)}단계 추가매수"
+            elif (not is_buy) and fuj_selected_exit_stage is not None:
+                final_meta["next_exit_stage"] = int(fuj_selected_exit_stage)
+                reason = f"대시보드 후지모토 {int(fuj_selected_exit_stage)}차 분할매도"
         final_signal = dataclasses.replace(
             active_signal,
             qty=qty,
             price=float(sent_price),
             price_type=price_type,
             reason_text=reason,
-            metadata=inf_order_meta if inf_ctx is not None else active_signal.metadata,
+            metadata=final_meta,
         )
         svc = OrderService(services.ctx, services.sheet, services.kis, notifier=services.notifier)
         outcome = svc.execute_signal(final_signal, user_confirmed=True)
