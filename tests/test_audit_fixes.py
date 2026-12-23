@@ -564,6 +564,104 @@ def test_account_summary_failure_fails_closed(tmp_path: Path) -> None:
     assert kis.placed_orders == []
 
 
+def test_us_account_summary_5xx_falls_back_to_psamount_and_open_lots(tmp_path: Path) -> None:
+    import requests
+
+    def _http_500() -> requests.HTTPError:
+        resp = requests.Response()
+        resp.status_code = 500
+        resp.url = "https://openapi.koreainvestment.com:9443/uapi/overseas-stock/v1/trading/inquire-balance"
+        return requests.HTTPError(f"500 Server Error: Internal Server Error for url: {resp.url}", response=resp)
+
+    def _us_buy(symbol: str = "TQQQ", qty: int = 1, price: float = 50.0) -> Signal:
+        return Signal(
+            action=SignalAction.BUY,
+            algo_id="us_infinite_buying",
+            algo_version="4",
+            symbol=symbol,
+            market=Market.US,
+            price_type=PriceType.LIMIT,
+            price=price,
+            qty=qty,
+            qty_ratio=1.0,
+            conditions=[],
+            score=100.0,
+            reason_text="test",
+        )
+
+    # 1. US 500 on inquire_account_summary, inquire_us_buyable_cash succeeds -> order allowed & audit recorded
+    ctx1 = _ctx(tmp_path, user_id="us_fb1")
+    ctx1.settings.max_daily_buy_amount_usd = 10_000.0
+    ctx1.settings.max_algo_budget_usd = 10_000.0
+    sheet1 = _sheet(ctx1)
+
+    class US500WithPsamountKIS(MockKISClient):
+        def inquire_account_summary(self, market="KR", symbol="", price=0.0):
+            if market.upper() == "US":
+                raise _http_500()
+            return super().inquire_account_summary(market=market, symbol=symbol, price=price)
+
+        def inquire_us_buyable_cash(self, exchange="NASD", symbol="", price=0.0):
+            return 200.0
+
+    kis1 = US500WithPsamountKIS(ctx1)
+    svc1 = OrderService(ctx1, sheet1, kis1, notifier=TelegramNotifier(ctx1, dry_run=True))
+    out1 = svc1.execute_signal(_us_buy(qty=2, price=50.0), user_confirmed=True)
+    assert out1.executed is True
+    audits = sheet1.load_audits() if hasattr(sheet1, "load_audits") else sheet1.backend.read_rows("audit")
+    assert any("ORDER_RISK_FALLBACK" in str(a) for a in audits)
+
+    # 1b. Same fallback still blocks when order exceeds inquire-psamount buying power
+    out1b = svc1.execute_signal(_us_buy(qty=10, price=50.0), user_confirmed=True)
+    assert out1b.decision == "REJECTED_RISK" and "주문가능 현금 부족" in out1b.message
+
+    # 2. Both US inquire_account_summary (500) and inquire_us_buyable_cash fail -> cash check skipped, proceeds
+    ctx2 = _ctx(tmp_path, user_id="us_fb2")
+    ctx2.settings.max_daily_buy_amount_usd = 10_000.0
+    ctx2.settings.max_algo_budget_usd = 10_000.0
+    sheet2 = _sheet(ctx2)
+
+    class US500AllDownKIS(MockKISClient):
+        def inquire_account_summary(self, market="KR", symbol="", price=0.0):
+            raise _http_500()
+
+        def inquire_us_buyable_cash(self, exchange="NASD", symbol="", price=0.0):
+            raise _http_500()
+
+    kis2 = US500AllDownKIS(ctx2)
+    svc2 = OrderService(ctx2, sheet2, kis2, notifier=TelegramNotifier(ctx2, dry_run=True))
+    out2 = svc2.execute_signal(_us_buy(qty=1, price=50.0), user_confirmed=True)
+    assert out2.executed is True
+
+    # 3. US non-5xx error still fails closed
+    ctx3 = _ctx(tmp_path, user_id="us_fb3")
+    sheet3 = _sheet(ctx3)
+
+    class USNon5xxKIS(MockKISClient):
+        def inquire_account_summary(self, *a, **kw):
+            raise RuntimeError("EGW00201 rate limit")
+
+    kis3 = USNon5xxKIS(ctx3)
+    svc3 = OrderService(ctx3, sheet3, kis3, notifier=TelegramNotifier(ctx3, dry_run=True))
+    out3 = svc3.execute_signal(_us_buy(qty=1, price=50.0), user_confirmed=True)
+    assert out3.decision == "REJECTED_RISK"
+    assert kis3.placed_orders == []
+
+    # 4. KR 500 still fails closed
+    ctx4 = _ctx(tmp_path, user_id="kr_fb4")
+    sheet4 = _sheet(ctx4)
+
+    class KR500KIS(MockKISClient):
+        def inquire_account_summary(self, *a, **kw):
+            raise _http_500()
+
+    kis4 = KR500KIS(ctx4)
+    svc4 = OrderService(ctx4, sheet4, kis4, notifier=TelegramNotifier(ctx4, dry_run=True))
+    out4 = svc4.execute_signal(_buy(), user_confirmed=True)
+    assert out4.decision == "REJECTED_RISK"
+    assert kis4.placed_orders == []
+
+
 # ----------------------------------------------------------------------------------------------
 # H-5: KIS continuation paging
 # ----------------------------------------------------------------------------------------------

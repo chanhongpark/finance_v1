@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -42,6 +43,24 @@ from core.ledger.models import (
 from core.notifier.telegram import TelegramNotifier
 from core.risk.risk_manager import RiskManager
 from core.sheets.user_sheet_manager import UserSheetManager
+
+logger = logging.getLogger(__name__)
+
+
+def _is_server_5xx_error(exc: Exception) -> bool:
+    """True when an exception represents an HTTP 5xx broker error (e.g. KIS settlement window)."""
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if status is not None:
+        try:
+            return 500 <= int(status) < 600
+        except (TypeError, ValueError):
+            pass
+    msg = str(exc)
+    return any(
+        code in msg
+        for code in ("500 Server Error", "502 Server Error", "503 Server Error", "504 Server Error")
+    )
 
 PENDING_ORDER_EXPIRE_DAYS = 5
 # Placeholder order_no prefix for submissions whose broker outcome is unknown (timeout / 5xx / reset)
@@ -332,7 +351,11 @@ class OrderService:
         if signal.action == SignalAction.BUY:
             try:
                 risk_inputs = self._resolve_risk_inputs(
-                    signal, today_bought_amount, total_portfolio_value, daily_portfolio_pnl_pct
+                    signal,
+                    today_bought_amount,
+                    total_portfolio_value,
+                    daily_portfolio_pnl_pct,
+                    open_lots=open_lots,
                 )
             except Exception as exc:
                 reason = f"계좌 평가/주문가능 현금 조회 실패로 리스크 검증을 할 수 없어 매수를 차단했습니다: {exc}"
@@ -990,22 +1013,72 @@ class OrderService:
         today_bought_amount: Optional[float],
         total_portfolio_value: Optional[float],
         daily_portfolio_pnl_pct: Optional[float],
+        open_lots: Optional[Sequence[Lot]] = None,
     ) -> Dict[str, Any]:
-        """Fill in missing risk inputs. Raises when the broker account summary cannot be fetched (fail closed)."""
+        """Fill in missing risk inputs.
+
+        Raises when the broker account summary cannot be fetched (fail closed), except for
+        US HTTP 5xx errors (e.g. KIS 08:00-09:00 KST settlement window on inquire-balance),
+        where we fall back to inquire-psamount (or cash=None) and ledger open_lots.
+        """
         if today_bought_amount is None:
             today_bought_amount = self._today_bought_amount(signal.market)
         available_cash: Optional[float] = None
         if (total_portfolio_value is None or daily_portfolio_pnl_pct is None) and hasattr(self.kis, "inquire_account_summary"):
-            summary = self.kis.inquire_account_summary(
-                market=signal.market.value, symbol=signal.symbol, price=float(signal.price or 0.0)
-            )
-            if total_portfolio_value is None:
-                total_portfolio_value = float(summary.get("total_value") or 0.0)
-            if daily_portfolio_pnl_pct is None:
-                raw_daily = summary.get("daily_pnl_pct")
-                daily_portfolio_pnl_pct = float(raw_daily) if raw_daily is not None else None
-            if summary.get("cash") is not None:
-                available_cash = float(summary["cash"])
+            try:
+                summary = self.kis.inquire_account_summary(
+                    market=signal.market.value, symbol=signal.symbol, price=float(signal.price or 0.0)
+                )
+            except Exception as exc:
+                if signal.market != Market.US or not _is_server_5xx_error(exc):
+                    raise
+                logger.warning(
+                    "US inquire_account_summary failed with 5xx for %s; falling back to inquire-psamount + open_lots: %s",
+                    signal.symbol,
+                    exc,
+                )
+                cash_err: Optional[str] = None
+                if hasattr(self.kis, "inquire_us_buyable_cash"):
+                    try:
+                        available_cash = float(
+                            self.kis.inquire_us_buyable_cash(
+                                symbol=signal.symbol, price=float(signal.price or 0.0)
+                            )
+                        )
+                    except Exception as ps_exc:
+                        cash_err = str(ps_exc)
+                        available_cash = None
+                if total_portfolio_value is None:
+                    stock_value = sum(
+                        float(l.qty) * float(l.avg_price)
+                        for l in (open_lots or ())
+                        if l.status == LotStatus.OPEN
+                        and l.qty > 0
+                        and l.market.upper() == "US"
+                    )
+                    total_portfolio_value = stock_value + (available_cash or 0.0)
+                cash_note = (
+                    f"cash={available_cash:,.2f}"
+                    if available_cash is not None
+                    else f"cash=None(psamount failed: {cash_err or 'unavailable'})"
+                )
+                self.sheet.append_audit(
+                    AuditRecord(
+                        utc_now_iso(),
+                        self.ctx.user_id,
+                        "ORDER_RISK_FALLBACK",
+                        f"{signal.symbol}: US 계좌조회 5xx로 폴백 적용 "
+                        f"({cash_note}, est_total={float(total_portfolio_value):,.2f}, daily_pnl=None): {exc}",
+                    )
+                )
+            else:
+                if total_portfolio_value is None:
+                    total_portfolio_value = float(summary.get("total_value") or 0.0)
+                if daily_portfolio_pnl_pct is None:
+                    raw_daily = summary.get("daily_pnl_pct")
+                    daily_portfolio_pnl_pct = float(raw_daily) if raw_daily is not None else None
+                if summary.get("cash") is not None:
+                    available_cash = float(summary["cash"])
         return {
             "today_bought_amount": float(today_bought_amount),
             "total_portfolio_value": float(total_portfolio_value or 0.0),
