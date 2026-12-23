@@ -547,7 +547,9 @@ def detect_smc_setup(
     min_fvg_pct: float = 0.005,
     require_fvg: bool = True,
     max_gap_ratio: float = 0.02,
-    max_pullback_wait_bars: int = 20,
+    max_pullback_wait_bars: int = 12,
+    max_entry_gap_pct: float = 0.15,
+    max_ob_fvg_gap_pct: float = 0.10,
     entry_zone_mode: str = "ob_top",
     sl_buffer_pct: float = 0.005,
     min_rr_ratio: float = 2.0,
@@ -791,6 +793,16 @@ def detect_smc_setup(
         if ob_low <= 0:
             continue
 
+        # Reject disconnected OB/FVG where the FVG sits too far above OB (abnormal impulse gap)
+        if fvg_zone is not None and float(max_ob_fvg_gap_pct) > 0:
+            ob_fvg_gap = (float(fvg_zone["low"]) - ob_high) / max(ob_high, 1e-9)
+            if ob_fvg_gap > float(max_ob_fvg_gap_pct):
+                _record_reject(
+                    8,
+                    f"OB·FVG 괴리 과다 ({ob_fvg_gap * 100:.1f}% > 상한 {float(max_ob_fvg_gap_pct) * 100:.0f}%)",
+                )
+                continue
+
         stop_loss_price = ob_low * (1.0 - max(0.0, float(sl_buffer_pct)))
         if stop_loss_price <= 0:
             continue
@@ -834,6 +846,16 @@ def detect_smc_setup(
         # so qty, risk_pct, and R:R reflect the actual executable limit price.
         if status == "in_zone" and stop_loss_price < curr_price < entry_price:
             entry_price = curr_price
+
+        # Reject unrealistic waiting limit orders far below current market price
+        if float(max_entry_gap_pct) > 0 and curr_price > entry_price:
+            entry_gap = (curr_price - entry_price) / curr_price
+            if entry_gap > float(max_entry_gap_pct):
+                _record_reject(
+                    10,
+                    f"현재가·진입가 괴리 과다 (-{entry_gap * 100:.1f}% > 상한 -{float(max_entry_gap_pct) * 100:.0f}%)",
+                )
+                continue
 
         # Step 4c: First Mitigation filter — reject if price already tapped zone_top before today (Double Tap).
         # Start checking strictly AFTER both CHoCH and the 3rd candle that completes the FVG
