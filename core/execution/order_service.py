@@ -421,6 +421,11 @@ class OrderService:
                 msg = f"주문 접수됨(체결 조회 일시 오류로 후속 정산 대기, order_no={order_no}): {exc}"
                 self._record_signal(signal, "SUBMITTED")
                 self.sheet.append_audit(AuditRecord(now_iso, self.ctx.user_id, "ORDER_SUBMITTED_CCNL_ERROR", msg))
+                if signal.action == SignalAction.SELL:
+                    self.notifier.notify_signal(
+                        signal,
+                        status_label=f"매도주문 접수·정산대기 (주문번호 {order_no})",
+                    )
                 return ExecutionOutcome(False, "SUBMITTED", msg, order_no=order_no)
             matched = [
                 r for r in ccnl_rows
@@ -463,6 +468,11 @@ class OrderService:
                     f"order_no={order_no}, {signal.action.value} {signal.symbol} req_qty={qty} (체결 대기 등록)",
                 )
             )
+            if signal.action == SignalAction.SELL:
+                self.notifier.notify_signal(
+                    signal,
+                    status_label=f"매도주문 접수 (주문번호 {order_no})",
+                )
             return ExecutionOutcome(
                 False,
                 "SUBMITTED",
