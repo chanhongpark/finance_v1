@@ -25,6 +25,7 @@ from core.algorithms.base import (
 from core.algorithms.registry import register_algorithm
 from core.indicators import calculate_technical_indicators, detect_smc_setup
 from core.ledger.models import Lot
+from core.market_calendar import last_closed_session, regular_session_elapsed_minutes
 
 
 def _shared_smc_param_specs() -> List[ParamSpec]:
@@ -176,6 +177,26 @@ class KRSMCAlgorithm(Algorithm):
         if not pattern or not pattern.get("is_pattern"):
             detail = pattern_diag.get("reason") or "SMC 4단계 조건 불충족"
             self._diag(extra, note=f"SMC 셋업 미검출: {detail}")
+            if (
+                extra is not None
+                and extra.get("allow_stage2_candidate")
+                and pattern_diag.get("stage2_candidate")
+                and "date" in df.columns
+            ):
+                now_dt = extra.get("now")
+                expected_prev = last_closed_session(self.market.value, dt=now_dt).strftime("%Y-%m-%d")
+                last_bar_date = str(df["date"].iloc[-1])[:10]
+                if last_bar_date == expected_prev and regular_session_elapsed_minutes(self.market.value, dt=now_dt) is not None:
+                    gap = float(pattern_diag.get("stage2_gap", 1.0))
+                    extra["stage2_candidate"] = True
+                    extra["stage2_pivot_gap"] = round(gap, 6)
+                    self._diag(
+                        extra,
+                        note=(
+                            f"장중 CHoCH 돌파 대기 후보 (직전 고점 대비 -{gap * 100:.1f}%) "
+                            "→ Stage 2 실시간 시세 점검 대상 승격"
+                        ),
+                    )
             return None
 
         smc_payload = self._build_smc_payload(pattern)

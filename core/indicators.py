@@ -721,6 +721,14 @@ def detect_smc_setup(
                 break
         if choch_idx is None:
             _record_reject(5, f"CHoCH 돌파 대기 중 (직전 고점 {choch_level:,.2f} 미돌파)")
+            if diag is not None and choch_level > 0 and curr_price < choch_level:
+                choch_gap = (choch_level - curr_price) / choch_level
+                if 0.0 <= choch_gap <= 0.05 and (curr_idx - s_idx) <= int(choch_max_bars):
+                    prev_gap = diag.get("stage2_gap")
+                    if prev_gap is None or choch_gap < float(prev_gap):
+                        diag["stage2_candidate"] = True
+                        diag["stage2_gap"] = round(choch_gap, 6)
+                        diag["stage2_choch_level"] = round(choch_level, 4)
             continue
 
         bars_since_choch = curr_idx - choch_idx
