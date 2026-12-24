@@ -8,7 +8,7 @@ import pandas as pd
 
 from core.algorithms import default_registry
 from core.algorithms.base import Market, PriceType, SignalAction
-from core.indicators import detect_smc_setup
+from core.indicators import detect_htf_bos, detect_smc_setup
 from core.ledger.models import Lot
 from ui.components.screening_report import build_screening_daily_chart
 
@@ -297,7 +297,99 @@ def test_smc_chart_overlay_renders():
     df = _make_smc_df(pullback_to_fvg=False, currency_scale=100.0)
     pat = detect_smc_setup(df)
     assert pat is not None
+    pat["htf_bos"] = {
+        "state": "bearish",
+        "bos_date": "2026-02-20",
+        "bos_level": 9_800.0,
+        "bars_ago": 1,
+        "is_recent": True,
+        "weeks_count": 20,
+    }
     fig = build_screening_daily_chart(df, "KR", smc_pattern=pat)
     assert fig is not None
     # OB and FVG shapes added
     assert len(fig.layout.shapes) >= 2
+    assert any("주봉 하락 BOS" in str(a.text) for a in (fig.layout.annotations or []))
+
+
+def _make_weekly_bos_df(direction: str = "bearish") -> pd.DataFrame:
+    """Create 20 weeks (100 business days) ending in a clear weekly bearish or bullish BOS."""
+    if direction == "bearish":
+        # Rally -> swing low ~100 at week 6 -> bounce to 125 at week 10 -> breakdown below 100 in last 2 weeks
+        weekly_closes = [110, 115, 120, 112, 106, 102, 100, 105, 112, 120, 125, 118, 110, 104, 101, 95, 92]
+    else:
+        # Decline -> swing high ~120 at week 6 -> dip to 95 at week 10 -> breakout above 120 in last 2 weeks
+        weekly_closes = [110, 105, 100, 108, 114, 118, 120, 114, 107, 100, 95, 102, 110, 116, 119, 124, 128]
+    rows = []
+    for wc in weekly_closes:
+        for _ in range(5):
+            rows.append((wc - 0.5, wc + 1.5, wc - 1.5, wc, 100_000.0))
+    dates = pd.date_range("2026-01-05", periods=len(rows), freq="B")
+    return pd.DataFrame({
+        "date": dates.strftime("%Y-%m-%d"),
+        "open": [r[0] for r in rows],
+        "high": [r[1] for r in rows],
+        "low": [r[2] for r in rows],
+        "close": [r[3] for r in rows],
+        "volume": [r[4] for r in rows],
+    })
+
+
+def test_detect_htf_bos_bearish_bullish_and_insufficient():
+    short_df = _make_smc_df(pullback_to_fvg=False).head(20)
+    res_short = detect_htf_bos(short_df)
+    assert res_short["state"] == "insufficient"
+    assert res_short["is_recent"] is False
+
+    df_bear = _make_weekly_bos_df("bearish")
+    res_bear = detect_htf_bos(df_bear, swing_order=2)
+    assert res_bear["state"] == "bearish"
+    assert res_bear["is_recent"] is True
+    assert res_bear["bos_level"] is not None
+
+    df_bull = _make_weekly_bos_df("bullish")
+    res_bull = detect_htf_bos(df_bull, swing_order=2)
+    assert res_bull["state"] == "bullish"
+    assert res_bull["is_recent"] is True
+    assert res_bull["bos_level"] is not None
+
+
+def test_smc_htf_bos_penalty_and_warning():
+    # Prepend 60 business days (12 weeks) forming a higher swing low (~130) above the _make_smc_df levels (~100)
+    # so the weekly series shows a recent bearish BOS while the daily tail keeps the exact SMC setup.
+    tail = _make_smc_df(pullback_to_fvg=False, currency_scale=100.0)
+    pre_closes = [
+        160, 155, 150, 145, 140, 136, 134, 132, 131, 130,
+        132, 136, 142, 148, 154, 158, 162, 165, 160, 155,
+        150, 145, 140, 136, 133, 131, 130, 134, 140, 146,
+        150, 154, 152, 148, 144, 140, 136, 132, 128, 125,
+    ]
+    pre_rows = [(c * 100.0, (c + 1.0) * 100.0, (c - 1.0) * 100.0, c * 100.0, 100_000.0) for c in pre_closes]
+    tail_start = pd.to_datetime(tail["date"].iloc[0])
+    pre_dates = pd.bdate_range(end=tail_start - pd.offsets.BDay(1), periods=len(pre_rows))
+    pre_df = pd.DataFrame({
+        "date": pre_dates.strftime("%Y-%m-%d"),
+        "open": [r[0] for r in pre_rows],
+        "high": [r[1] for r in pre_rows],
+        "low": [r[2] for r in pre_rows],
+        "close": [r[3] for r in pre_rows],
+        "volume": [r[4] for r in pre_rows],
+    })
+    df = pd.concat([pre_df, tail], ignore_index=True)
+
+    htf = detect_htf_bos(df, swing_order=2)
+    assert htf["state"] == "bearish" and htf["is_recent"] is True
+
+    algo = default_registry.require("kr_smc")
+    sig_pen = algo.evaluate_entry(
+        "005930", df,
+        params={"budget_per_stock_krw": 1_000_000, "buy_score_threshold": 40, "htf_bos_penalty": 10},
+    )
+    sig_zero = algo.evaluate_entry(
+        "005930", df,
+        params={"budget_per_stock_krw": 1_000_000, "buy_score_threshold": 40, "htf_bos_penalty": 0},
+    )
+    assert sig_pen is not None and sig_zero is not None
+    assert sig_pen.score == sig_zero.score - 10.0
+    assert "주봉 하락 BOS" in sig_pen.reason_text
+    assert any(c.name == "주봉 BOS(상위 추세)" and "하락 BOS" in str(c.value) for c in sig_pen.conditions)

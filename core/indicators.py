@@ -174,6 +174,105 @@ def resample_to_monthly(daily_df: pd.DataFrame) -> pd.DataFrame:
     return monthly[["date", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
 
+def resample_to_weekly(daily_df: pd.DataFrame) -> pd.DataFrame:
+    """Resample daily OHLCV DataFrame into weekly bars (week ending Friday)."""
+    work = normalize_ohlcv(daily_df)
+    if work.empty or "date" not in work.columns:
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+
+    work["dt"] = pd.to_datetime(work["date"])
+    work = work.set_index("dt")
+    weekly = work.resample("W-FRI").agg(
+        {
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+            "volume": "sum",
+        }
+    ).dropna(subset=["close"])
+    weekly = weekly.reset_index()
+    weekly["date"] = weekly["dt"].dt.strftime("%Y-%m-%d")
+    return weekly[["date", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+
+
+def detect_htf_bos(
+    daily_df: pd.DataFrame,
+    swing_order: int = 2,
+    lookback_weeks: int = 52,
+    recent_bars: int = 4,
+) -> Dict[str, Any]:
+    """
+    Detect the most recent higher-timeframe (weekly) Break of Structure (BOS)
+    with strict no-look-ahead swing confirmation.
+
+    Returns a dict with:
+      - state: "bearish" | "bullish" | "neutral" | "insufficient"
+      - bos_date: YYYY-MM-DD of the break week (or None)
+      - bos_level: broken swing low/high price (or None)
+      - bars_ago: weeks since the break (or None)
+      - is_recent: True if bars_ago <= recent_bars
+      - weeks_count: total resampled weekly bars available
+    """
+    order = max(1, int(swing_order))
+    weekly = resample_to_weekly(daily_df)
+    n = len(weekly)
+    min_weeks = order * 2 + 5
+    if n < min_weeks:
+        return {
+            "state": "insufficient",
+            "bos_date": None,
+            "bos_level": None,
+            "bars_ago": None,
+            "is_recent": False,
+            "weeks_count": n,
+        }
+
+    high = weekly["high"].astype(float).values
+    low = weekly["low"].astype(float).values
+    close = weekly["close"].astype(float).values
+    dates = weekly["date"].astype(str).values
+
+    swing_highs = [i for i in range(order, n - order) if _is_local_peak(high, i, left=order, right=order)]
+    swing_lows = [i for i in range(order, n - order) if _is_local_trough(low, i, left=order, right=order)]
+
+    start_idx = max(order + 1, n - max(10, int(lookback_weeks)))
+    latest_state = "neutral"
+    latest_date: Optional[str] = None
+    latest_level: Optional[float] = None
+    latest_idx: Optional[int] = None
+
+    for i in range(start_idx, n):
+        # Strictly confirmed pivots only: pivot_idx + order <= i
+        c_highs = [k for k in swing_highs if (k + order) <= i]
+        c_lows = [k for k in swing_lows if (k + order) <= i]
+        prev_high = float(high[c_highs[-1]]) if c_highs else None
+        prev_low = float(low[c_lows[-1]]) if c_lows else None
+
+        c_price = float(close[i])
+        if prev_low is not None and c_price < prev_low:
+            latest_state = "bearish"
+            latest_date = str(dates[i])[:10]
+            latest_level = round(prev_low, 4)
+            latest_idx = i
+        elif prev_high is not None and c_price > prev_high:
+            latest_state = "bullish"
+            latest_date = str(dates[i])[:10]
+            latest_level = round(prev_high, 4)
+            latest_idx = i
+
+    bars_ago = int((n - 1) - latest_idx) if latest_idx is not None else None
+    is_recent = bool(bars_ago is not None and bars_ago <= max(1, int(recent_bars)))
+    return {
+        "state": latest_state,
+        "bos_date": latest_date,
+        "bos_level": latest_level,
+        "bars_ago": bars_ago,
+        "is_recent": is_recent,
+        "weeks_count": n,
+    }
+
+
 def _is_local_peak(values: np.ndarray, idx: int, left: int, right: int) -> bool:
     """Return True if `idx` is a genuine local maximum over `[idx - left, idx + right]` (not a flat or boundary slope)."""
     if left < 1 or right < 1 or idx < left or idx + right >= len(values):

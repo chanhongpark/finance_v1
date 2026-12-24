@@ -345,6 +345,9 @@ def _render_detail(
                                 f"CHoCH **{_fmt_price(smc_pat.get('choch_level'), mkt)}** ({smc_pat.get('choch_date')})",
                                 f"R:R **{smc_pat.get('rr_ratio')}**",
                             ]
+                            htf_label = smc_pat.get("htf_bos_label")
+                            if htf_label:
+                                smc_parts.append(f"주봉BOS **{htf_label}**")
                             st.caption("🧲 SMC 주요 값: " + " · ".join(smc_parts))
                         else:
                             st.caption("🧲 현재 일봉 기준으로 유효한 SMC 패턴이 검출되지 않았습니다.")

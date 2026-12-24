@@ -23,7 +23,7 @@ from core.algorithms.base import (
     SignalAction,
 )
 from core.algorithms.registry import register_algorithm
-from core.indicators import calculate_technical_indicators, detect_smc_setup
+from core.indicators import calculate_technical_indicators, detect_htf_bos, detect_smc_setup
 from core.ledger.models import Lot
 from core.market_calendar import last_closed_session, regular_session_elapsed_minutes
 
@@ -57,6 +57,9 @@ def _shared_smc_param_specs() -> List[ParamSpec]:
         ParamSpec("vol_confirm_mult", "거래량 가점 배수", "float", 1.3, "CHoCH 돌파 봉 거래량이 20일 평균의 이 배수 이상이면 점수 가점", 1.0, 4.0, 0.1),
         ParamSpec("min_trading_value", "최소 20일 평균 거래대금", "float", 0.0, "유동성 최소 필터 (0 = 비활성, 권장: 국내 100억 원 / 미국 1,000만 달러)", 0.0, 100_000_000_000.0, 1_000_000.0),
         ParamSpec("require_uptrend_ma", "상위 추세 이평선(봉)", "int", 0, "종가가 해당 이동평균 이상일 때만 추천 (0 = 미사용, 권장: 120 또는 200)", 0, 250, 10),
+        ParamSpec("htf_bos_swing_order", "주봉 BOS 스윙 봉수", "int", 2, "주봉(상위 추세) 스윙 고/저점 판정 좌우 주수", 1, 5, 1),
+        ParamSpec("htf_bos_penalty", "주봉 하락 BOS 감점", "int", 10, "최근 4주 내 주봉 하락 BOS 발생 시 종합점수 감점 (0 = 경고만 표시)", 0, 30, 5),
+        ParamSpec("htf_bos_bonus", "주봉 상승 BOS 가점", "int", 5, "최근 4주 내 주봉 상승 BOS 추세 정렬 시 종합점수 가점 (0 = 가점 없음)", 0, 20, 5),
         ParamSpec("hard_stop_buffer_pct", "장중 하드 스탑 버퍼", "float", 0.03, "장중 저가가 손절가 대비 이 비율만큼 추가 이탈 시 즉시 청산 (0 = 비활성, 기본 3%)", 0.0, 0.15, 0.01),
         ParamSpec("breakeven_trigger_ratio", "본전 스탑 발동 비율", "float", 0.60, "목표 수익폭의 이 비율 이상 도달 후 복귀 시 본전(평단가) 청산 (0 = 비활성, 기본 60%)", 0.0, 0.95, 0.05),
         ParamSpec("max_hold_bars", "시간 손절 보유 한도(봉)", "int", 30, "진입 후 목표가·손절가 미도달 횡보 시 강제 청산(Time Stop) 거래일수 (0 = 비활성)", 0, 120, 5),
@@ -224,6 +227,37 @@ class KRSMCAlgorithm(Algorithm):
             return None
 
         score = float(smc_payload["score"])
+        htf_bos = detect_htf_bos(df, swing_order=int(p["htf_bos_swing_order"]))
+        htf_state = str(htf_bos.get("state") or "insufficient")
+        htf_recent = bool(htf_bos.get("is_recent"))
+        htf_bars_ago = htf_bos.get("bars_ago")
+        htf_delta = 0
+        if htf_state == "bearish" and htf_recent:
+            htf_delta = -max(0, int(p["htf_bos_penalty"]))
+            htf_label = f"⚠️ 하락 BOS ({htf_bars_ago}주 전)"
+        elif htf_state == "bullish" and htf_recent:
+            htf_delta = max(0, int(p["htf_bos_bonus"]))
+            htf_label = f"🟢 상승 BOS ({htf_bars_ago}주 전)"
+        elif htf_state == "bearish":
+            htf_label = f"하락 BOS (이전, {htf_bars_ago}주 전)"
+        elif htf_state == "bullish":
+            htf_label = f"상승 BOS (이전, {htf_bars_ago}주 전)"
+        elif htf_state == "neutral":
+            htf_label = "중립 (구조 미돌파)"
+        else:
+            htf_label = "주봉 데이터 부족"
+
+        if htf_delta != 0:
+            score = max(0.0, min(100.0, score + htf_delta))
+        score_grade = "A" if score >= 80 else ("B" if score >= 65 else "C")
+        smc_payload["score"] = int(round(score))
+        smc_payload["score_grade"] = score_grade
+        smc_payload["htf_bos"] = dict(htf_bos)
+        smc_payload["htf_bos_delta"] = int(htf_delta)
+        smc_payload["htf_bos_label"] = htf_label
+        if isinstance((extra or {}).get("diagnostics"), dict):
+            extra["diagnostics"]["smc_pattern"] = dict(smc_payload)
+
         status = str(smc_payload["status"])
         status_label = "눌림목 구간 도달" if status == "in_zone" else "지정가 대기"
         vol_ratio = float(smc_payload["vol_ratio"])
@@ -237,7 +271,9 @@ class KRSMCAlgorithm(Algorithm):
                 f"손절 {self._fmt_price(stop_loss_price)} · 목표 {self._fmt_price(target_price)} · "
                 f"R:R {rr_ratio:.2f} · CHoCH 거래량 {vol_ratio:.1f}x"
                 f"{' (고거래량 가점)' if vol_ratio >= 1.5 else ''} · "
-                f"등급 {smc_payload.get('score_grade', '-')}"
+                f"주봉 BOS {htf_label}"
+                f"{f' ({htf_delta:+d}점)' if htf_delta != 0 else ''} · "
+                f"등급 {score_grade}"
             ),
         )
 
@@ -289,6 +325,14 @@ class KRSMCAlgorithm(Algorithm):
                 passed=True,
                 desc="필수 조건이 아닌 점수 가점 항목 (+10점)",
             ),
+            Condition(
+                name="주봉 BOS(상위 추세)",
+                value=htf_label,
+                threshold=f"점수 {htf_delta:+d}" if htf_delta != 0 else "점수 변동 없음",
+                op="참고",
+                passed=True,
+                desc="최근 4주 내 주봉 하락 BOS 시 역추세 경고 및 감점, 상승 BOS 시 가점",
+            ),
         ]
 
         threshold_score = float(p["buy_score_threshold"])
@@ -326,7 +370,8 @@ class KRSMCAlgorithm(Algorithm):
             score=score,
             reason_text=(
                 f"SMC {status_label} 지정가 {self._fmt_price(entry_price)} "
-                f"(CHoCH {self._fmt_price(choch_level)}, R:R {rr_ratio:.1f})"
+                f"(CHoCH {self._fmt_price(choch_level)}, R:R {rr_ratio:.1f}"
+                f"{', ⚠️주봉 하락 BOS' if (htf_state == 'bearish' and htf_recent) else ''})"
             ),
             metadata={
                 "target_price": target_price,

@@ -501,7 +501,7 @@ def _add_smc_chart_overlay(
     if draw_price_lines:
         for key, label, color, dash in (
             ("entry_price", "진입가", "#0ea5e9", "dashdot"),
-            ("target_price", "목표가(TP)", "#1a9e5c", "dash"),
+            ("target_price", "목표가(TP·BOS예상)", "#1a9e5c", "dash"),
             ("stop_loss_price", "손절가(SL)", "#d6334c", "dash"),
         ):
             y = smc_pattern.get(key)
@@ -514,6 +514,40 @@ def _add_smc_chart_overlay(
                     annotation_font_color=color,
                     row=1, col=1,
                 )
+
+    # 6) Weekly (HTF) BOS status badge in top-right corner
+    htf_bos = smc_pattern.get("htf_bos")
+    if isinstance(htf_bos, dict):
+        htf_state = str(htf_bos.get("state") or "")
+        htf_recent = bool(htf_bos.get("is_recent"))
+        htf_bars_ago = htf_bos.get("bars_ago")
+        htf_date = htf_bos.get("bos_date") or ""
+        if htf_state == "bearish" and htf_recent:
+            badge_text = f"⚠️ 주봉 하락 BOS ({htf_date}, {htf_bars_ago}주 전)"
+            badge_bg, badge_fg, badge_border = "rgba(220, 38, 38, 0.12)", "#b91c1c", "rgba(220, 38, 38, 0.45)"
+        elif htf_state == "bullish" and htf_recent:
+            badge_text = f"🟢 주봉 상승 BOS ({htf_date}, {htf_bars_ago}주 전)"
+            badge_bg, badge_fg, badge_border = "rgba(22, 163, 74, 0.12)", "#15803d", "rgba(22, 163, 74, 0.45)"
+        elif htf_state in ("bearish", "bullish"):
+            dir_ko = "하락" if htf_state == "bearish" else "상승"
+            badge_text = f"주봉 {dir_ko} BOS (비최근, {htf_bars_ago}주 전)"
+            badge_bg, badge_fg, badge_border = "rgba(100, 116, 139, 0.10)", "#475569", "rgba(100, 116, 139, 0.35)"
+        else:
+            badge_text = ""
+        if badge_text:
+            fig.add_annotation(
+                xref="x domain", yref="y domain",
+                x=0.99, y=0.98,
+                xanchor="right", yanchor="top",
+                text=badge_text,
+                showarrow=False,
+                font=dict(color=badge_fg, size=10),
+                bgcolor=badge_bg,
+                bordercolor=badge_border,
+                borderwidth=1,
+                borderpad=4,
+                row=1, col=1,
+            )
 
 
 def _fmt_chart_price(price: float, market: str) -> str:
