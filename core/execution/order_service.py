@@ -673,12 +673,21 @@ class OrderService:
                             po.lot_id = outcome.lot_ids[0]
                         po.metadata["state_applied"] = True
 
+                    cancelled_intraday = False
                     if po.recorded_filled_qty >= po.req_qty:
                         po.status = PendingOrderStatus.FILLED
                     elif is_session_closed:
                         po.status = PendingOrderStatus.FILLED if po.recorded_filled_qty > 0 else PendingOrderStatus.EXPIRED
                     elif unfilled_qty == 0 and po.recorded_filled_qty > 0:
                         po.status = PendingOrderStatus.FILLED
+                    elif (
+                        unfilled_qty == 0
+                        and po.recorded_filled_qty == 0
+                        and row.get("unfilled_qty") is not None
+                    ):
+                        po.status = PendingOrderStatus.EXPIRED
+                        po.metadata["cancel_detected"] = True
+                        cancelled_intraday = True
                     elif po.recorded_filled_qty > 0:
                         po.status = PendingOrderStatus.PARTIAL
                     # Write only on a real change (new fill or status transition): the dashboard polls this
@@ -687,6 +696,15 @@ class OrderService:
                         po.updated_at = now_iso
                         # Persist this order's status immediately (queued behind Fills if Fill write was queued)
                         self.sheet.upsert_pending_orders([po], queue_only=not fills_written)
+                        if cancelled_intraday and po.status != prev_status:
+                            self.sheet.append_audit(
+                                AuditRecord(
+                                    now_iso,
+                                    self.ctx.user_id,
+                                    "PENDING_ORDER_CANCELLED",
+                                    f"order_key={po.order_key}, {po.side} {po.symbol} filled=0/{po.req_qty}, unfilled=0",
+                                )
+                            )
                 elif is_expired_window:
                     po.status = PendingOrderStatus.FILLED if po.recorded_filled_qty > 0 else PendingOrderStatus.EXPIRED
                     po.updated_at = now_iso

@@ -1137,3 +1137,45 @@ def test_sync_pending_orders_skips_noop_write_and_writes_on_fill_or_status_chang
     assert len(upsert_calls) == 2
     assert upsert_calls[-1][0].status == PendingOrderStatus.FILLED
 
+
+def test_sync_pending_orders_marks_intraday_full_cancel_as_expired(tmp_path: Path) -> None:
+    """When a user cancels an unfilled order in the brokerage app intraday (filled=0, unfilled=0),
+    sync_pending_orders transitions it immediately to EXPIRED instead of keeping it SUBMITTED."""
+    ctx = _make_ctx(tmp_path)
+    sheet = UserSheetManager(ctx, backend=InMemorySheetBackend(ctx.sheet_id))
+    sheet.save_user_settings(ctx.settings)
+    kis = MockKISClient(ctx)
+    svc = OrderService(ctx, sheet, kis, notifier=TelegramNotifier(ctx, dry_run=True))
+    today_kst = market_now("KR").strftime("%Y-%m-%d")
+
+    po = PendingOrder(
+        order_no="ORD_CANCEL_1",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_smc",
+        algo_version="1.0.0",
+        side="BUY",
+        req_qty=3,
+        recorded_filled_qty=0,
+        limit_price=70_000.0,
+        status=PendingOrderStatus.SUBMITTED,
+        order_date=today_kst,
+    )
+    sheet.upsert_pending_orders([po])
+
+    kis.confirmed_fills["ORD_CANCEL_1"] = {
+        "order_no": "ORD_CANCEL_1",
+        "ord_dt": today_kst,
+        "symbol": "005930",
+        "side": "BUY",
+        "ord_qty": 3,
+        "filled_qty": 0,
+        "unfilled_qty": 0,
+        "avg_price": 0.0,
+    }
+
+    assert svc.sync_pending_orders(markets=("KR",)) == []
+    refreshed = sheet.load_pending_orders(use_cache=False)[0]
+    assert refreshed.status == PendingOrderStatus.EXPIRED
+    assert refreshed.metadata.get("cancel_detected") is True
+
