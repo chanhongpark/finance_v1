@@ -1149,3 +1149,64 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     dropped_diag = next(d for d in res_cap["diagnostics"] if d["symbol"] == "000660")
     assert any("승격 상한(1종목) 초과" in n for n in dropped_diag["algos"][0]["notes"])
 
+
+def test_fujimoto_held_lot_stages_promote_to_stage2_intraday() -> None:
+    """Held Fujimoto lots at entry_stage 1 or 2 are promoted to Stage 2 live re-evaluation during regular hours."""
+    from datetime import datetime
+
+    from core.market_calendar import KST
+
+    algo = default_registry.require("us_fujimoto_126")
+    # Flat/downtrend series ending on previous closed session (2026-12-14 for Tuesday 2026-12-15 ET)
+    closes = [100.0 - i * 0.2 for i in range(90)]
+    yesterday_df = _cup_raw_df(closes, last_vol=1000.0, end_date=date(2026, 12, 14))
+    stale_df = _cup_raw_df(closes, last_vol=1000.0, end_date=date(2026, 12, 11))
+
+    # 2026-12-15 11:00 ET == 2026-12-16 01:00 KST (during US regular session, after grace)
+    in_session_dt = datetime(2026, 12, 16, 1, 0, tzinfo=KST)
+    off_session_dt = datetime(2026, 12, 15, 22, 0, tzinfo=KST)
+
+    for stage in (1, 2):
+        lot = Lot(
+            lot_id=f"L-FUJI-S{stage}",
+            symbol="MSFT",
+            market="US",
+            algo_id="us_fujimoto_126",
+            algo_version="1.0.0",
+            buy_date="2026-12-10",
+            qty=1,
+            avg_price=82.0,
+            algo_state={"entry_stage": stage, "exit_stage": 0},
+        )
+        extra_ok = {
+            "existing_lot": lot,
+            "allow_stage2_candidate": True,
+            "now": in_session_dt,
+            "diagnostics": {"conditions": [], "notes": []},
+        }
+        assert algo.evaluate_entry("MSFT", yesterday_df, extra=extra_ok) is None
+        assert extra_ok.get("stage2_candidate") is True
+        assert extra_ok.get("stage2_pivot_gap") == 0.0
+        assert any(f"{stage + 1}단계 추가매수 대기 후보" in n for n in extra_ok["diagnostics"]["notes"])
+
+        # Off-hours -> NOT promoted
+        extra_off = {
+            "existing_lot": lot,
+            "allow_stage2_candidate": True,
+            "now": off_session_dt,
+            "diagnostics": {"conditions": [], "notes": []},
+        }
+        assert algo.evaluate_entry("MSFT", yesterday_df, extra=extra_off) is None
+        assert not extra_off.get("stage2_candidate", False)
+
+        # Stale bar -> NOT promoted
+        extra_stale = {
+            "existing_lot": lot,
+            "allow_stage2_candidate": True,
+            "now": in_session_dt,
+            "diagnostics": {"conditions": [], "notes": []},
+        }
+        assert algo.evaluate_entry("MSFT", stale_df, extra=extra_stale) is None
+        assert not extra_stale.get("stage2_candidate", False)
+
+

@@ -252,26 +252,34 @@ class KRFujimoto126Algorithm(Algorithm):
         if not all(c.passed for c in tech):
             if _as_bool(p.get("require_three_up", False)):
                 self._diag(extra, note="기술적 조건 미충족 → 3증(재무) 조회 생략")
-            if (
-                curr_entry_stage == 0
-                and extra.get("allow_stage2_candidate")
-                and curr_rsi <= rsi_th + 5.0
-                and "date" in df.columns
-            ):
+            if extra.get("allow_stage2_candidate") and "date" in df.columns:
                 now_dt = extra.get("now")
                 expected_prev = last_closed_session(self.market.value, dt=now_dt).strftime("%Y-%m-%d")
                 last_bar_date = str(df["date"].iloc[-1])[:10]
                 if last_bar_date == expected_prev and regular_session_elapsed_minutes(self.market.value, dt=now_dt) is not None:
-                    gap = max(0.0, (curr_rsi - rsi_th) / 100.0)
-                    extra["stage2_candidate"] = True
-                    extra["stage2_pivot_gap"] = round(gap, 6)
-                    self._diag(
-                        extra,
-                        note=(
-                            f"장중 RSI 과매도 반등 대기 후보 (RSI {curr_rsi:.1f} / 기준 {rsi_th:.0f}) "
-                            "→ Stage 2 실시간 시세 점검 대상 승격"
-                        ),
-                    )
+                    if curr_entry_stage == 0 and curr_rsi <= rsi_th + 5.0:
+                        gap = max(0.0, (curr_rsi - rsi_th) / 100.0)
+                        extra["stage2_candidate"] = True
+                        extra["stage2_pivot_gap"] = round(gap, 6)
+                        self._diag(
+                            extra,
+                            note=(
+                                f"장중 RSI 과매도 반등 대기 후보 (RSI {curr_rsi:.1f} / 기준 {rsi_th:.0f}) "
+                                "→ Stage 2 실시간 시세 점검 대상 승격"
+                            ),
+                        )
+                    elif curr_entry_stage in (1, 2):
+                        # Held lots already fetch live quotes in Stage 2 (0 extra API calls); promote so
+                        # intraday Stage 2/3 add-on breakouts match the dashboard's live evaluation.
+                        extra["stage2_candidate"] = True
+                        extra["stage2_pivot_gap"] = 0.0
+                        self._diag(
+                            extra,
+                            note=(
+                                f"보유 lot {curr_entry_stage + 1}단계 추가매수 대기 후보 "
+                                "→ Stage 2 실시간 시세 점검 대상 승격"
+                            ),
+                        )
             return None
 
         # Fundamental 3증 gate (fetched lazily only after the technical conditions pass)
