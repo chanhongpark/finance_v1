@@ -456,6 +456,9 @@ def _build_price_chart(
         monthly = resample_to_monthly(df)
         monthly["date"] = pd.to_datetime(monthly["date"].astype(str).str[:10], errors="coerce")
         monthly = monthly.dropna(subset=["date"]).sort_values("date")
+        # Anchor month-end bars (e.g. 2026-12-31) to month-start (2026-12-01) so Plotly
+        # doesn't place the next month's tick label (e.g. Jan 2027) right under the current month bar.
+        monthly["date"] = monthly["date"].dt.to_period("M").dt.to_timestamp()
         monthly["monthly_sma"] = monthly["close"].rolling(window=sma_period).mean()
         data = monthly.tail(MONTHLY_CHART_BARS)
     else:
@@ -725,6 +728,8 @@ def _build_price_chart(
     if not is_monthly:
         # Hide weekends on daily charts (month-ends can fall on Sat/Sun so skip for monthly charts)
         fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    else:
+        fig.update_xaxes(tickformat="%b %Y", hoverformat="%Y-%m")
     return fig
 
 

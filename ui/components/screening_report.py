@@ -797,6 +797,9 @@ def build_screening_monthly_chart(df: pd.DataFrame, sma_period: int = _DEFAULT_M
     monthly = monthly.copy()
     monthly["date"] = pd.to_datetime(monthly["date"].astype(str).str[:10], errors="coerce")
     monthly = monthly.dropna(subset=["date"]).sort_values("date")
+    # Anchor month-end bars (e.g. 2026-12-31) to month-start (2026-12-01) so Plotly
+    # doesn't place the next month's tick label (e.g. Jan 2027) right under the current month bar.
+    monthly["date"] = monthly["date"].dt.to_period("M").dt.to_timestamp()
     monthly["monthly_sma"] = monthly["close"].rolling(window=sma_period).mean()
     data = monthly.tail(_MONTHLY_CHART_BARS)
     if data.empty:
@@ -825,6 +828,7 @@ def build_screening_monthly_chart(df: pd.DataFrame, sma_period: int = _DEFAULT_M
         row=2, col=1,
     )
     fig.update_yaxes(title_text="거래량", row=2, col=1)
+    fig.update_xaxes(tickformat="%b %Y", hoverformat="%Y-%m")
     fig.update_layout(
         height=420,
         margin=dict(l=8, r=8, t=28, b=8),
