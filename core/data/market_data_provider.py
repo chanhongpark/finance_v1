@@ -275,6 +275,28 @@ class HybridMarketDataProvider:
             logger.debug("Naver stock name lookup failed for %s: %s", norm_sym, exc)
         return ""
 
+    def _fetch_us_name_from_yahoo(self, norm_sym: str) -> str:
+        """Fallback lookup for US ticker display names via Yahoo Finance chart metadata."""
+        try:
+            import requests
+
+            yahoo_sym = str(norm_sym or "").strip().upper().replace(".", "-")
+            resp = requests.get(
+                f"https://query2.finance.yahoo.com/v8/finance/chart/{yahoo_sym}?range=1d&interval=1d",
+                timeout=3.0,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            if resp.status_code == 200:
+                results = (resp.json().get("chart") or {}).get("result") or []
+                if results:
+                    meta = results[0].get("meta") or {}
+                    name = str(meta.get("longName") or meta.get("shortName") or "").strip()
+                    if name:
+                        return name
+        except Exception as exc:
+            logger.debug("Yahoo stock name lookup failed for %s: %s", norm_sym, exc)
+        return ""
+
     def register_symbol_names(self, market: str, names: Dict[str, str]) -> None:
         """Seed or update in-memory symbol -> name mappings (e.g. from KIS holdings)."""
         mkt = market.upper()
@@ -297,7 +319,7 @@ class HybridMarketDataProvider:
             self._symbol_names.setdefault(("KR", code), str(rec["name"]).strip())
 
     def get_symbol_name(self, symbol: str, market: str = "KR") -> str:
-        """Resolve display name for a KR/US symbol using cached listings + Naver fallback."""
+        """Resolve display name for a KR/US symbol using cached listings + Naver/Yahoo fallback."""
         mkt = market.upper()
         sym = self._normalize_symbol(symbol, mkt)
         if not sym:
@@ -307,12 +329,19 @@ class HybridMarketDataProvider:
         cached = self._symbol_names.get((mkt, sym))
         if cached:
             return cached
-        if mkt == "KR" and (mkt, sym) not in self._missing_names and self._fdr_listing_fn is _default_fdr_listing:
-            naver_name = self._fetch_kr_name_from_naver(sym)
-            if naver_name:
-                self._symbol_names[(mkt, sym)] = naver_name
-                return naver_name
-            self._missing_names.add((mkt, sym))
+        if (mkt, sym) not in self._missing_names and self._fdr_listing_fn is _default_fdr_listing:
+            if mkt == "KR":
+                naver_name = self._fetch_kr_name_from_naver(sym)
+                if naver_name:
+                    self._symbol_names[(mkt, sym)] = naver_name
+                    return naver_name
+                self._missing_names.add((mkt, sym))
+            elif mkt == "US":
+                yahoo_name = self._fetch_us_name_from_yahoo(sym)
+                if yahoo_name:
+                    self._symbol_names[(mkt, sym)] = yahoo_name
+                    return yahoo_name
+                self._missing_names.add((mkt, sym))
         return ""
 
     def format_symbol_display(self, symbol: str, market: str = "KR") -> str:
