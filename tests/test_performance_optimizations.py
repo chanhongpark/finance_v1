@@ -14,7 +14,7 @@ from core.data.cache_store import SharedMarketCache
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.execution.runner import run_kr_screening
 from core.kis.client import KISClient
-from core.sheets.schema import SHEET_SCHEMAS
+from core.sheets.schema import SCHEMA_VERSION, SHEET_SCHEMAS
 from core.sheets.user_sheet_manager import GSpreadBackend, InMemorySheetBackend, UserSheetManager
 
 
@@ -117,7 +117,7 @@ def test_gspread_read_records_batch_preserves_leading_zeros_and_skips_blank_rows
 
 def test_user_sheet_manager_prefetch_warms_cache_in_one_batch_call(tmp_path: Path) -> None:
     tabs = {name: [list(headers)] for name, headers in SHEET_SCHEMAS.items()}
-    tabs["Settings"].append(["schema_version", "1.1.0", "2026-01-01T00:00:00Z"])
+    tabs["Settings"].append(["schema_version", SCHEMA_VERSION, "2026-01-01T00:00:00Z"])
     backend, fake_ss = _make_fake_gspread_backend(tabs)
     ctx = UserContext("u1", UserCredentials(), "sheet_1", base_data_dir=tmp_path / "data")
 
