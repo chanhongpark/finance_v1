@@ -887,6 +887,7 @@ def test_cup_and_handle_bare_breakout_score_stays_below_threshold() -> None:
     assert default_registry.require("kr_cup_and_handle").evaluate_entry(
         "005930",
         _cup_raw_df(_CUP_PRE + wide_body + wide_handle + [95.0], last_vol=1400.0),
+        params={"preset": "manual", "require_cup_volume_pattern": False},
         extra={"diagnostics": sink},
     ) is None
     score_cond = next(c for c in sink["conditions"] if c.name == "종합점수")
@@ -895,10 +896,14 @@ def test_cup_and_handle_bare_breakout_score_stays_below_threshold() -> None:
 
 def test_cup_and_handle_entry_blocks_chase_and_downtrend() -> None:
     algo = default_registry.require("kr_cup_and_handle")
+    flat_vol_params = {"preset": "manual", "require_cup_volume_pattern": False}
 
     ok_sink = {"conditions": [], "notes": []}
     ok = algo.evaluate_entry(
-        "005930", _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]), extra={"diagnostics": ok_sink}
+        "005930",
+        _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]),
+        params=flat_vol_params,
+        extra={"diagnostics": ok_sink},
     )
     assert ok is not None and ok.metadata["target_price"] > ok.price
     # Screening chart (diagnostics) and order-dialog overlay (signal metadata) share one payload
@@ -908,7 +913,7 @@ def test_cup_and_handle_entry_blocks_chase_and_downtrend() -> None:
     # +25% gap above the pivot: chase cap and target-below-price guards fail
     sink = {"conditions": [], "notes": []}
     gap_df = _cup_raw_df(_CUP_PRE + _CUP_BODY + _CUP_HANDLE + [125.0])
-    assert algo.evaluate_entry("005930", gap_df, extra={"diagnostics": sink}) is None
+    assert algo.evaluate_entry("005930", gap_df, params=flat_vol_params, extra={"diagnostics": sink}) is None
     failed = {c.name for c in sink["conditions"] if not c.passed}
     assert {"돌파 추격 상한(%)", "목표가 여유"} <= failed
 
@@ -916,7 +921,7 @@ def test_cup_and_handle_entry_blocks_chase_and_downtrend() -> None:
     down = [200.0 - 130.0 * (i / 39.0) for i in range(40)] + [70.0] * 50
     sink = {"conditions": [], "notes": []}
     down_df = _cup_raw_df(down + _CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0])
-    assert algo.evaluate_entry("005930", down_df, extra={"diagnostics": sink}) is None
+    assert algo.evaluate_entry("005930", down_df, params=flat_vol_params, extra={"diagnostics": sink}) is None
     assert any(c.name == "52주 고점 대비 하락률(%)" and not c.passed for c in sink["conditions"])
 
 
@@ -943,9 +948,13 @@ def test_cup_and_handle_intraday_volume_projection() -> None:
     live_df = _cup_raw_df(closes, last_vol=500.0, end_date=today)
 
     # 10:00 KST: 500 / ~26.5% expected share ≈ 1.9x projected -> breakout volume confirmed
+    flat_vol_params = {"preset": "manual", "require_cup_volume_pattern": False}
     sink = {"conditions": [], "notes": []}
     sig = algo.evaluate_entry(
-        "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST)}
+        "005930",
+        live_df,
+        params=flat_vol_params,
+        extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST)},
     )
     assert sig is not None
     assert any("장중 거래량 보정" in n for n in sink["notes"])
@@ -955,7 +964,10 @@ def test_cup_and_handle_intraday_volume_projection() -> None:
     # Same 500 shares as a completed daily candle (after close) -> 0.5x, not confirmed
     sink = {"conditions": [], "notes": []}
     assert algo.evaluate_entry(
-        "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 17, 0, tzinfo=KST)}
+        "005930",
+        live_df,
+        params=flat_vol_params,
+        extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 17, 0, tzinfo=KST)},
     ) is None
     assert not any("장중 거래량 보정" in n for n in sink["notes"])
 
@@ -963,7 +975,10 @@ def test_cup_and_handle_intraday_volume_projection() -> None:
     for minute in (0, 10):
         sink = {"conditions": [], "notes": []}
         assert algo.evaluate_entry(
-            "005930", live_df, extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 9, minute, tzinfo=KST)}
+            "005930",
+            live_df,
+            params=flat_vol_params,
+            extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 9, minute, tzinfo=KST)},
         ) is None
         assert any("장 초반 유예" in n for n in sink["notes"])
         vol_cond = next(c for c in sink["conditions"] if c.name == "거래량 배수")
@@ -972,7 +987,9 @@ def test_cup_and_handle_intraday_volume_projection() -> None:
     # Last bar is yesterday's completed candle during today's session -> no projection applied
     sink = {"conditions": [], "notes": []}
     algo.evaluate_entry(
-        "005930", _cup_raw_df(closes, last_vol=500.0, end_date=date(2026, 12, 14)),
+        "005930",
+        _cup_raw_df(closes, last_vol=500.0, end_date=date(2026, 12, 14)),
+        params=flat_vol_params,
         extra={"diagnostics": sink, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST)},
     )
     assert not any("장중 거래량 보정" in n for n in sink["notes"])
@@ -994,20 +1011,21 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     flat_df = _cup_raw_df([100.0] * len(yesterday_closes), last_vol=1000.0, end_date=date(2026, 12, 14))
 
     # Direct unit check: promoted at 10:00 KST, NOT promoted during 09:10 grace or 17:00 after-hours
+    flat_vol_params = {"preset": "manual", "require_cup_volume_pattern": False}
     for hour, minute, expect_promote in [(10, 0, True), (9, 10, False), (17, 0, False)]:
         extra = {"allow_stage2_candidate": True, "now": datetime(2026, 12, 15, hour, minute, tzinfo=KST), "diagnostics": {"conditions": [], "notes": []}}
-        assert algo.evaluate_entry("005930", yesterday_df, extra=extra) is None
+        assert algo.evaluate_entry("005930", yesterday_df, params=flat_vol_params, extra=extra) is None
         assert bool(extra.get("stage2_candidate", False)) is expect_promote
 
     # Stale 2-day-old bar or far-below-pivot (-8%) handle -> NOT promoted
     stale_df = _cup_raw_df(yesterday_closes, last_vol=1000.0, end_date=date(2026, 12, 11))
     extra_stale = {"allow_stage2_candidate": True, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST), "diagnostics": {"conditions": [], "notes": []}}
-    assert algo.evaluate_entry("005930", stale_df, extra=extra_stale) is None
+    assert algo.evaluate_entry("005930", stale_df, params=flat_vol_params, extra=extra_stale) is None
     assert not extra_stale.get("stage2_candidate", False)
 
     deep_handle_df = _cup_raw_df(_CUP_PRE + _CUP_BODY + [98.0, 96.0, 94.0, 93.0, 92.5, 92.0], last_vol=1000.0, end_date=date(2026, 12, 14))
     extra_far = {"allow_stage2_candidate": True, "now": datetime(2026, 12, 15, 10, 0, tzinfo=KST), "diagnostics": {"conditions": [], "notes": []}}
-    assert algo.evaluate_entry("005930", deep_handle_df, extra=extra_far) is None
+    assert algo.evaluate_entry("005930", deep_handle_df, params=flat_vol_params, extra=extra_far) is None
     assert not extra_far.get("stage2_candidate", False)
     assert any("미추천 사유:" in n for n in extra_far["diagnostics"]["notes"])
 
@@ -1051,6 +1069,11 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     )
     sheet = UserSheetManager(ctx, InMemorySheetBackend("sheet_stage2"))
     sheet.ensure_schema()
+    sheet.save_algorithm_config(
+        "kr_cup_and_handle",
+        True,
+        {"preset": "manual", "require_cup_volume_pattern": False},
+    )
     res = run_kr_screening(
         ctx=ctx,
         sheet_manager=sheet,
@@ -1118,7 +1141,7 @@ def test_cup_and_handle_stage1_pre_candidate_promotes_to_stage2_intraday(monkeyp
     dd_handle = [98.0, 96.0, 94.0, 95.0, 96.0, 97.0]  # -3% below pivot 100
     dd_df = _cup_raw_df(dd_pre + _CUP_BODY + dd_handle, last_vol=1000.0, end_date=date(2026, 12, 14))
     extra_dd = {"allow_stage2_candidate": True, "now": session_dt, "diagnostics": {"conditions": [], "notes": []}}
-    assert algo.evaluate_entry("005930", dd_df, extra=extra_dd) is None
+    assert algo.evaluate_entry("005930", dd_df, params=flat_vol_params, extra=extra_dd) is None
     assert extra_dd.get("stage2_candidate") is True
 
     # High-only update on existing bar counts as live_stitched
@@ -1208,5 +1231,104 @@ def test_fujimoto_held_lot_stages_promote_to_stage2_intraday() -> None:
         }
         assert algo.evaluate_entry("MSFT", stale_df, extra=extra_stale) is None
         assert not extra_stale.get("stage2_candidate", False)
+
+
+def test_cup_and_handle_volume_bottom_bars_and_golden_cross() -> None:
+    """Verify the 3 added Cup & Handle guards: internal volume pattern, min_bottom_bars, and MA50>MA200 filter."""
+    from core.algorithms.kr_cup_and_handle import CUP_PRESETS
+    from core.indicators import calculate_technical_indicators, detect_cup_and_handle
+
+    # 1. Preset defaults match the 3 enhancements
+    assert CUP_PRESETS["strict"]["require_cup_volume_pattern"] is True
+    assert CUP_PRESETS["strict"]["min_bottom_bars"] == 8
+    assert CUP_PRESETS["strict"]["require_golden_cross"] is True
+    assert CUP_PRESETS["balanced"]["require_cup_volume_pattern"] is False
+    assert CUP_PRESETS["balanced"]["min_bottom_bars"] == 6
+    assert CUP_PRESETS["balanced"]["require_golden_cross"] is False
+    assert CUP_PRESETS["aggressive"]["require_cup_volume_pattern"] is False
+    assert CUP_PRESETS["aggressive"]["min_bottom_bars"] == 4
+    assert CUP_PRESETS["aggressive"]["require_golden_cross"] is False
+
+    # 2. Internal cup volume pattern: decline high -> bottom dry -> right recovery high
+    closes = _CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]
+    base_df = _cup_raw_df(closes, last_vol=2500.0)
+    cup_start = len(_CUP_PRE)  # index 20
+    cup_end = cup_start + len(_CUP_BODY) - 1  # p2 index 47
+    vols = [1000.0] * len(closes)
+    for idx in range(cup_start, cup_end):
+        price = closes[idx]
+        if price <= 86.67:
+            vols[idx] = 500.0  # bottom dry-up (<= 0.90x decline)
+        elif idx < cup_start + 10:
+            vols[idx] = 1000.0  # left decline
+        else:
+            vols[idx] = 1200.0  # right recovery (>= 1.10x bottom)
+    vols[-1] = 2500.0
+    vol_df = base_df.copy()
+    vol_df["volume"] = vols
+    vol_ind = calculate_technical_indicators(vol_df, min_bars=35)
+    pat_ok = detect_cup_and_handle(vol_ind, min_bottom_bars=8, require_cup_volume_pattern=True)
+    assert pat_ok is not None
+    assert pat_ok["cup_vol_dryup"] is True
+    assert pat_ok["cup_vol_recovery"] is True
+    assert pat_ok["bottom_bars"] >= 8
+    # Base 45 + tight rims 10 + breakout vol 15 + dry-up 5 + recovery 5 = 80
+    assert pat_ok["score"] == 80
+
+    # Flat volume rejected when require_cup_volume_pattern=True
+    flat_ind = calculate_technical_indicators(base_df, min_bars=35)
+    diag: dict = {}
+    assert detect_cup_and_handle(flat_ind, min_bottom_bars=8, require_cup_volume_pattern=True, diag=diag) is None
+    assert "컵 내부 거래량 패턴 미충족" in diag.get("reason", "")
+
+    # High-volume bottom (no dry-up) rejected when require_cup_volume_pattern=True
+    wet_df = vol_df.copy()
+    wet_vols = list(vols)
+    for idx in range(cup_start, cup_end):
+        if closes[idx] <= 86.67:
+            wet_vols[idx] = 1500.0
+    wet_df["volume"] = wet_vols
+    wet_ind = calculate_technical_indicators(wet_df, min_bars=35)
+    assert detect_cup_and_handle(wet_ind, min_bottom_bars=8, require_cup_volume_pattern=True) is None
+
+    # 3. min_bottom_bars: shorter 20-bar cup with only 5-6 bars in the lower third fails at 8, passes at 4
+    short_cup = [
+        98.0, 95.0, 92.0, 89.0, 85.0, 82.0, 80.0, 80.0, 81.0, 84.0,
+        88.0, 91.0, 94.0, 96.0, 97.5, 98.5, 99.0, 99.5, 99.8, 100.0,
+    ]
+    short_ind = calculate_technical_indicators(_cup_raw_df(_CUP_PRE + short_cup + _CUP_HANDLE + [102.0]), min_bars=35)
+    assert detect_cup_and_handle(short_ind, min_bottom_ratio=0.25, min_bottom_bars=4) is not None
+    diag_b: dict = {}
+    assert detect_cup_and_handle(short_ind, min_bottom_ratio=0.25, min_bottom_bars=8, diag=diag_b) is None
+    assert "V자 바닥 탈락" in diag_b.get("reason", "")
+
+    # 4. MA50 > MA200 golden-cross & rising MA200 filter (200+ bars)
+    algo = default_registry.require("kr_cup_and_handle")
+    cup_part = _CUP_PRE + _CUP_BODY + _CUP_HANDLE + [102.0]
+    cup_vols = vols
+
+    # Rising long-term history -> MA50 > MA200 and MA200 rising -> passes
+    bull_prefix = [50.0 + 20.0 * (i / 179.0) for i in range(180)]
+    bull_df = _cup_raw_df(bull_prefix + cup_part)
+    bull_df["volume"] = [1000.0] * len(bull_prefix) + cup_vols
+    bull_sig = algo.evaluate_entry("005930", bull_df)
+    assert bull_sig is not None
+    assert any(c.name == "정배열 (MA50 > MA200)" and c.passed for c in bull_sig.conditions)
+
+    # Bearish long-term history (highs long ago -> MA50 < MA200) -> blocked in strict, allowed when toggled off
+    bear_prefix = [110.0 - 40.0 * (i / 179.0) for i in range(180)]
+    bear_df = _cup_raw_df(bear_prefix + cup_part)
+    bear_df["volume"] = [1000.0] * len(bear_prefix) + cup_vols
+    sink = {"conditions": [], "notes": []}
+    assert algo.evaluate_entry("005930", bear_df, extra={"diagnostics": sink}) is None
+    assert any(c.name == "정배열 (MA50 > MA200)" and not c.passed for c in sink["conditions"])
+    assert (
+        algo.evaluate_entry(
+            "005930",
+            bear_df,
+            params={"preset": "manual", "require_golden_cross": False, "max_drawdown_from_52w_high": 0.40},
+        )
+        is not None
+    )
 
 

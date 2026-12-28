@@ -99,7 +99,9 @@ def calculate_technical_indicators(
 
     work["ma5"] = work["close"].rolling(window=5, min_periods=1).mean()
     work["ma20"] = work["close"].rolling(window=20, min_periods=1).mean()
+    work["ma50"] = work["close"].rolling(window=min(50, len(work)), min_periods=1).mean()
     work["ma60"] = work["close"].rolling(window=min(60, len(work)), min_periods=1).mean()
+    work["ma200"] = work["close"].rolling(window=min(200, len(work)), min_periods=1).mean()
     work["vol_ma20"] = work["volume"].shift(1).rolling(window=20, min_periods=1).mean().fillna(work["volume"])
 
     # RSI(14) — Wilder's smoothing (SMA seed of the first 14 changes, then RMA), matching HTS/TA-Lib
@@ -332,6 +334,8 @@ def detect_cup_and_handle(
     min_prior_gain: float = 0.15,
     min_handle_depth: float = 0.02,
     min_bottom_ratio: float = 0.40,
+    min_bottom_bars: int = 4,
+    require_cup_volume_pattern: bool = False,
     pre_high_tol: float = 1.02,
     wide_pre_high_tol: float = 1.05,
     curr_vol_fraction: float = 1.0,
@@ -537,12 +541,56 @@ def detect_cup_and_handle(
 
             # U-shaped bottom (mandatory): enough bars must base in the lower third of the cup.
             lower_third = cup_low + (p1_price - cup_low) / 3.0
-            bottom_bars = int(np.sum(cup_inner_lows <= lower_third))
+            bottom_mask = cup_inner_lows <= lower_third
+            bottom_bars = int(np.sum(bottom_mask))
             bottom_ratio = bottom_bars / max(1, len(cup_inner_lows))
-            if bottom_bars < 4 or bottom_ratio < float(min_bottom_ratio):
+            req_bottom_bars = max(1, int(min_bottom_bars))
+            if bottom_bars < req_bottom_bars or bottom_ratio < float(min_bottom_ratio):
                 _record_reject(
                     14,
-                    f"V자 바닥 탈락 (하단 1/3 체류 {bottom_ratio * 100:.0f}%/{bottom_bars}봉 < 기준 {min_bottom_ratio * 100:.0f}%·4봉)",
+                    f"V자 바닥 탈락 (하단 1/3 체류 {bottom_ratio * 100:.0f}%/{bottom_bars}봉 < 기준 {min_bottom_ratio * 100:.0f}%·{req_bottom_bars}봉)",
+                )
+                continue
+
+            # Cup internal volume pattern:
+            # 1) Left decline -> bottom: volume should dry up near the bottom (<= 90% of left-decline avg)
+            # 2) Bottom -> right rim: volume should expand on recovery (>= 110% of bottom avg)
+            cup_inner_vols = vol[p1_idx + 1:actual_p2_idx]
+            bottom_vols = cup_inner_vols[bottom_mask]
+            cup_bottom_vol_mean = float(np.mean(bottom_vols)) if len(bottom_vols) > 0 else 0.0
+
+            left_mask = (np.arange(len(cup_inner_lows)) < cup_low_rel) & (~bottom_mask)
+            left_vols = cup_inner_vols[left_mask]
+            if len(left_vols) == 0:
+                left_vols = vol[p1_idx + 1:cup_low_idx]
+            cup_decline_vol_mean = float(np.mean(left_vols)) if len(left_vols) > 0 else 0.0
+
+            right_mask = (np.arange(len(cup_inner_lows)) > cup_low_rel) & (~bottom_mask)
+            right_vols = cup_inner_vols[right_mask]
+            if len(right_vols) == 0:
+                right_vols = vol[cup_low_idx + 1:actual_p2_idx]
+            cup_recovery_vol_mean = float(np.mean(right_vols)) if len(right_vols) > 0 else 0.0
+
+            bottom_vol_ratio = (
+                cup_bottom_vol_mean / cup_decline_vol_mean
+                if (cup_decline_vol_mean > 0 and cup_bottom_vol_mean > 0)
+                else 1.0
+            )
+            recovery_vol_ratio = (
+                cup_recovery_vol_mean / cup_bottom_vol_mean
+                if (cup_bottom_vol_mean > 0 and cup_recovery_vol_mean > 0)
+                else 1.0
+            )
+            cup_vol_dryup = bool(cup_decline_vol_mean > 0 and cup_bottom_vol_mean > 0 and bottom_vol_ratio <= 0.90)
+            cup_vol_recovery = bool(cup_bottom_vol_mean > 0 and cup_recovery_vol_mean > 0 and recovery_vol_ratio >= 1.10)
+            if require_cup_volume_pattern and not (cup_vol_dryup and cup_vol_recovery):
+                _record_reject(
+                    15,
+                    (
+                        f"컵 내부 거래량 패턴 미충족 "
+                        f"(바닥/하락 {bottom_vol_ratio:.2f}x [기준 ≤0.90x], "
+                        f"회복/바닥 {recovery_vol_ratio:.2f}x [기준 ≥1.10x])"
+                    ),
                 )
                 continue
 
@@ -572,6 +620,10 @@ def detect_cup_and_handle(
 
             if bottom_ratio >= 0.55:
                 score += 5
+            if cup_vol_dryup:
+                score += 5
+            if cup_vol_recovery:
+                score += 5
 
             if score > best_score:
                 best_score = score
@@ -595,6 +647,11 @@ def detect_cup_and_handle(
                     "vol_ratio": round(vol_ratio, 2),
                     "vol_confirmed": bool(vol_confirmed),
                     "bottom_ratio_pct": round(bottom_ratio * 100.0, 1),
+                    "bottom_bars": int(bottom_bars),
+                    "cup_vol_dryup": cup_vol_dryup,
+                    "cup_vol_recovery": cup_vol_recovery,
+                    "bottom_vol_ratio": round(bottom_vol_ratio, 2),
+                    "recovery_vol_ratio": round(recovery_vol_ratio, 2),
                     "score": min(100, score),
                     "p1_date": str(dates_arr[p1_idx])[:10] if dates_arr is not None else None,
                     "cup_low_date": str(dates_arr[cup_low_idx])[:10] if dates_arr is not None else None,

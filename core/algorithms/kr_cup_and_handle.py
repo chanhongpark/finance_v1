@@ -45,6 +45,9 @@ CUP_PRESETS: Dict[str, Dict[str, Any]] = {
         "max_cup_bars": 80,
         "min_handle_depth": 0.02,
         "min_bottom_ratio": 0.40,
+        "min_bottom_bars": 8,
+        "require_cup_volume_pattern": True,
+        "require_golden_cross": True,
         "min_prior_gain": 0.15,
         "vol_breakout_mult": 1.3,
         "max_chase_pct": 0.05,
@@ -61,6 +64,9 @@ CUP_PRESETS: Dict[str, Dict[str, Any]] = {
         "max_cup_bars": 100,
         "min_handle_depth": 0.01,
         "min_bottom_ratio": 0.25,
+        "min_bottom_bars": 6,
+        "require_cup_volume_pattern": False,
+        "require_golden_cross": False,
         "min_prior_gain": 0.08,
         "vol_breakout_mult": 1.1,
         "max_chase_pct": 0.07,
@@ -77,6 +83,9 @@ CUP_PRESETS: Dict[str, Dict[str, Any]] = {
         "max_cup_bars": 120,
         "min_handle_depth": 0.005,
         "min_bottom_ratio": 0.20,
+        "min_bottom_bars": 4,
+        "require_cup_volume_pattern": False,
+        "require_golden_cross": False,
         "min_prior_gain": 0.05,
         "vol_breakout_mult": 1.0,
         "max_chase_pct": 0.10,
@@ -104,6 +113,8 @@ def _shared_param_specs() -> List[ParamSpec]:
         ParamSpec("max_cup_depth", "컵 최대 깊이", "float", 0.38, "좌측 고점 대비 최대 하락률", 0.15, 0.60, 0.01),
         ParamSpec("min_handle_depth", "핸들 최소 조정폭", "float", 0.02, "우측 고점 대비 핸들 최소 하락률 (평평한 횡보 제외)", 0.0, 0.10, 0.005),
         ParamSpec("min_bottom_ratio", "U자 바닥 비율", "float", 0.40, "컵 하단 1/3 구간에 머문 봉 비율 하한 (직선 V자 ≈ 0.33)", 0.20, 0.70, 0.05),
+        ParamSpec("min_bottom_bars", "U자 바닥 최소 체류 봉수", "int", 8, "컵 하단 1/3 구간에 머물러야 하는 최소 거래일수 (약 2주=10봉)", 3, 25, 1),
+        ParamSpec("require_cup_volume_pattern", "컵 내부 거래량 패턴 필수", "bool", True, "하락 구간 대비 바닥 거래량 건조(≤90%) 및 바닥 대비 우측 회복 거래량 증가(≥110%) 필수"),
         ParamSpec("min_prior_gain", "선행 상승률", "float", 0.15, "좌측 고점 이전 60봉(약 3개월) 내 최소 상승률", 0.05, 0.60, 0.01),
         ParamSpec("max_rim_diff", "좌우 림 높이 차이 상한", "float", 0.08, "좌측 고점(p1)과 우측 고점(p2)의 최대 허용 높이 차이 비율", 0.02, 0.25, 0.01),
         ParamSpec("peak_order", "스윙 고점 판정 봉수", "int", 3, "좌우 몇 개 봉보다 높아야 스윙 고점으로 인정할지 기준", 1, 5, 1),
@@ -113,6 +124,7 @@ def _shared_param_specs() -> List[ParamSpec]:
         ParamSpec("intraday_grace_minutes", "장 초반 거래량 판정 유예(분)", "int", 30, "정규장 시작 후 이 시간 전에는 장중 예상 거래량이 불안정하므로 돌파 판정 보류", 0, 120, 5),
         ParamSpec("max_chase_pct", "돌파 추격 상한", "float", 0.05, "피봇 대비 현재가 최대 상승률 (초과 시 추격 매수 제외)", 0.01, 0.15, 0.005),
         ParamSpec("require_trend_filter", "추세 필터 (종가 > MA60)", "bool", True, "현재가가 60일 이동평균 위일 때만 매수"),
+        ParamSpec("require_golden_cross", "정배열 필터 (MA50 > MA200 우상향)", "bool", True, "50일선이 200일선 위에 있고 200일선이 우상향(20봉 전 이상)일 때만 매수 (200봉 미만은 판정 제외)"),
         ParamSpec("max_drawdown_from_52w_high", "52주 고점 대비 최대 하락률", "float", 0.25, "현재가가 52주 고점 대비 이 비율 이상 낮으면 하락 추세 반등으로 보고 제외", 0.05, 0.60, 0.01),
         ParamSpec("allow_near_pivot", "피봇 근접 선제 진입", "bool", False, "피봇선 -2% 이내 근접 시 조기 진입 허용"),
         ParamSpec("target_profit_rate", "기본 목표 익절률", "float", 0.10, "기본 목표 익절 수익률", 0.03, 0.50, 0.01),
@@ -241,6 +253,8 @@ class KRCupAndHandleAlgorithm(Algorithm):
             min_prior_gain=float(p["min_prior_gain"]),
             min_handle_depth=float(p["min_handle_depth"]),
             min_bottom_ratio=float(p["min_bottom_ratio"]),
+            min_bottom_bars=int(p["min_bottom_bars"]),
+            require_cup_volume_pattern=bool(p["require_cup_volume_pattern"]),
             max_rim_diff=float(p["max_rim_diff"]),
             peak_order=int(p["peak_order"]),
             pre_high_tol=float(p["pre_high_tol"]),
@@ -271,6 +285,11 @@ class KRCupAndHandleAlgorithm(Algorithm):
             "cup_depth_pct": pattern.get("cup_depth_pct"),
             "handle_depth_pct": pattern.get("handle_depth_pct"),
             "bottom_ratio_pct": bottom_pct,
+            "bottom_bars": pattern.get("bottom_bars"),
+            "cup_vol_dryup": pattern.get("cup_vol_dryup"),
+            "cup_vol_recovery": pattern.get("cup_vol_recovery"),
+            "bottom_vol_ratio": pattern.get("bottom_vol_ratio"),
+            "recovery_vol_ratio": pattern.get("recovery_vol_ratio"),
             "status": pattern.get("status"),
         }
         if isinstance((extra or {}).get("diagnostics"), dict):
@@ -345,6 +364,25 @@ class KRCupAndHandleAlgorithm(Algorithm):
                     ">",
                     ma60_now > 0 and curr_price > ma60_now,
                     "60일 이동평균 위에서 형성된 상승 추세 내 컵만 매수",
+                )
+            )
+        if bool(p["require_golden_cross"]) and len(df) >= 200 and "ma50" in df.columns and "ma200" in df.columns:
+            ma50_now = float(df["ma50"].iloc[-1])
+            ma200_now = float(df["ma200"].iloc[-1])
+            ma200_prev = float(df["ma200"].iloc[-21]) if len(df) >= 220 else float(df["ma200"].iloc[0])
+            ma200_rising = ma200_now >= ma200_prev
+            gc_passed = ma200_now > 0 and ma50_now > ma200_now and ma200_rising
+            gc_desc = "50일선이 200일선 위에 있고 200일선이 우상향(20봉 전 이상)일 때만 매수"
+            if ma50_now > ma200_now and not ma200_rising:
+                gc_desc = f"200일선 하향 추세 ({self._round_price(ma200_now)} < 20봉 전 {self._round_price(ma200_prev)})"
+            conditions.append(
+                Condition(
+                    "정배열 (MA50 > MA200)",
+                    self._round_price(ma50_now),
+                    self._round_price(ma200_now),
+                    ">",
+                    gc_passed,
+                    gc_desc,
                 )
             )
         high_52w = float(df["high"].iloc[-_HIGH_52W_BARS:].max())
