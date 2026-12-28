@@ -8,22 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
-
-logger = logging.getLogger(__name__)
-
-
-def _mask_id(val: str) -> str:
-    s = str(val or "").strip()
-    if not s:
-        return "(empty)"
-    if len(s) <= 8:
-        return f"*** (len={len(s)})"
-    return f"{s[:4]}...{s[-4:]} (len={len(s)})"
 
 import streamlit as st
 
@@ -265,30 +253,9 @@ def get_app_services() -> AppServices:
         # Rebuild stale sessions still holding an older/missing fundamentals provider
         and isinstance(getattr(cached.data_provider, "fundamental_provider", None), NaverFundamentalProvider)
     ):
-        logger.info(
-            "[pension] reusing cached AppServices user=%s enable_pension=%s has_pension_sheet_id=%s has_access=%s pension_sheet_init=%s",
-            cached.ctx.user_id,
-            cached.ctx.enable_pension,
-            bool(cached.ctx.pension_sheet_id),
-            cached.ctx.has_pension_access,
-            cached.pension_sheet is not None,
-        )
         return cached
 
-    pension_keys_found = sorted(k for k in effective_secrets.keys() if "pension" in str(k).lower())
     ctx = load_user_context_from_mapping(effective_secrets)
-    logger.info(
-        "[pension] init check user=%s multi_user=%s pension_keys=%s enable_pension=%s pension_sheet_id=%s main_sheet_id=%s has_access=%s has_pension_kis=%s shared_key=%s",
-        ctx.user_id,
-        bool(users),
-        pension_keys_found,
-        ctx.enable_pension,
-        _mask_id(ctx.pension_sheet_id),
-        _mask_id(ctx.sheet_id),
-        ctx.has_pension_access,
-        ctx.credentials.has_pension_kis_credentials,
-        ctx.credentials.pension_uses_shared_kis_key,
-    )
 
     offline_demo = False
     if ctx.sheet_id and not ctx.credentials.gcp_service_account:
@@ -317,18 +284,15 @@ def get_app_services() -> AppServices:
     pension_kis: Optional[Any] = None
     if ctx.enable_pension and ctx.pension_sheet_id:
         if ctx.pension_sheet_id == ctx.sheet_id:
-            logger.error("[pension] PENSION_SHEET_ID matches main SHEET_ID for user=%s", ctx.user_id)
             st.error(
                 "🚨 연금저축 설정 오류: `PENSION_SHEET_ID`는 기존 `SHEET_ID`와 다른 별도 스프레드시트여야 합니다."
             )
             st.stop()
         if not ctx.credentials.gcp_service_account:
-            logger.error("[pension] GCP service account missing for pension sheet user=%s", ctx.user_id)
             st.error(
                 "🚨 연금저축 설정 오류: `PENSION_SHEET_ID`는 설정되어 있으나 GCP 서비스 계정 키가 없습니다."
             )
             st.stop()
-        logger.info("[pension] initializing PensionSheetManager user=%s sheet=%s", ctx.user_id, _mask_id(ctx.pension_sheet_id))
         pension_sheet = PensionSheetManager(ctx)
         pension_sheet.flush_pending_writes()
 
@@ -339,24 +303,9 @@ def get_app_services() -> AppServices:
                 if ctx.credentials.pension_uses_shared_kis_key
                 else "pension_kis_token.json"
             )
-            logger.info(
-                "[pension] initializing KISClient user=%s is_mock=%s acct_tail=%s token_file=%s",
-                ctx.user_id,
-                pension_ctx.is_mock,
-                pension_ctx.credentials.account_prefix[-4:] if pension_ctx.credentials.account_prefix else "(empty)",
-                token_file,
-            )
             pension_kis = KISClient(pension_ctx, token_filename=token_file)
         else:
-            logger.info("[pension] no pension KIS account configured for user=%s; using MockKISClient", ctx.user_id)
             pension_kis = MockKISClient(pension_ctx)
-    else:
-        logger.warning(
-            "[pension] skipped init for user=%s (enable_pension=%s, has_pension_sheet_id=%s)",
-            ctx.user_id,
-            ctx.enable_pension,
-            bool(ctx.pension_sheet_id),
-        )
 
     fundamental_provider, fundamental_status = _build_fundamental_provider()
     data_provider = HybridMarketDataProvider(kis_client=kis, fundamental_provider=fundamental_provider)
