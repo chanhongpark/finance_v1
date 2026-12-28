@@ -1,0 +1,660 @@
+"""Page 7: Pension Savings (연금저축) — HAA (50%) + LAA (50%) with dedicated Sheet & KIS account."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+import streamlit as st
+
+from core.ledger.models import utc_now_iso
+from core.pension.defaults import (
+    collect_mapped_kr_symbols,
+    collect_required_us_tickers,
+    default_asset_map_rows,
+)
+from core.pension.macro_data import (
+    extract_close_series,
+    fetch_unrate_series,
+    fetch_us_signal_histories,
+)
+from core.pension.strategies import (
+    build_rebalance_plan,
+    combine_allocations,
+    evaluate_haa,
+    evaluate_laa,
+)
+from ui.auth import AppServices
+
+
+_ETF_LISTING_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "shared" / "listing_KRX_ETF.json"
+
+
+@st.cache_data(ttl=3600)
+def _load_krx_etf_name_map() -> Dict[str, str]:
+    if not _ETF_LISTING_PATH.exists():
+        return {}
+    try:
+        items = json.loads(_ETF_LISTING_PATH.read_text(encoding="utf-8"))
+        return {
+            str(it["symbol"]).strip(): str(it["name"]).strip()
+            for it in items
+            if isinstance(it, dict) and it.get("symbol")
+        }
+    except Exception:
+        return {}
+
+
+def _fmt_pct(val: Optional[float], signed: bool = False) -> str:
+    if val is None:
+        return "-"
+    return f"{val * 100:+.2f}%" if signed else f"{val * 100:.1f}%"
+
+
+def _parse_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _sync_pension_kis_holdings(
+    services: AppServices,
+    kr_names: Dict[str, str],
+) -> tuple[List[Dict[str, Any]], float, str]:
+    """Fetch holdings and buyable cash from dedicated pension KIS client and persist to pension Sheet."""
+    pension_kis = services.pension_kis
+    pension_sheet = services.pension_sheet
+    if pension_kis is None or pension_sheet is None:
+        return [], 0.0, "연금저축 KIS/시트 서비스가 초기화되지 않았습니다."
+
+    etf_names = _load_krx_etf_name_map()
+    raw_holdings = pension_kis.inquire_balance(market="KR")
+    cash_info = pension_kis.inquire_kr_buyable_cash()
+    cash_krw = float(
+        cash_info.get("orderable_cash")
+        or cash_info.get("cash")
+        or cash_info.get("nrcvb_buy_amt")
+        or 0.0
+    )
+
+    now_iso = utc_now_iso()
+    synced: List[Dict[str, Any]] = []
+    for h in raw_holdings:
+        sym = str(h.get("symbol", "")).strip()
+        qty = int(float(h.get("qty", 0) or 0))
+        if not sym or qty <= 0:
+            continue
+        is_mapped = sym in kr_names
+        name = kr_names.get(sym) or etf_names.get(sym) or str(h.get("name", "")).strip() or sym
+        synced.append({
+            "symbol": sym,
+            "name": name,
+            "qty": qty,
+            "avg_price": float(h.get("avg_price", 0) or 0),
+            "current_price": float(h.get("current_price", 0) or h.get("avg_price", 0) or 0),
+            "classification": "STRATEGY" if is_mapped else "EXISTING",
+            "updated_at": now_iso,
+            "note": "KIS 잔고 동기화",
+        })
+
+    pension_sheet.replace_holdings(synced)
+    pension_sheet.save_settings({"manual_cash_krw": str(round(cash_krw, 0))})
+    pension_sheet.append_audit(
+        actor=f"user:{services.ctx.user_id}",
+        action="SYNC_KIS_BALANCE",
+        detail=f"holdings={len(synced)}, cash={cash_krw:,.0f}",
+    )
+    return synced, cash_krw, f"KIS 잔고 동기화 완료: {len(synced)}종목 (예수금 {cash_krw:,.0f}원)"
+
+
+def _compute_signal_bundle(
+    services: AppServices,
+    asset_map: List[Dict[str, Any]],
+    settings: Dict[str, str],
+) -> Dict[str, Any]:
+    tickers = collect_required_us_tickers(asset_map)
+    histories, errors = fetch_us_signal_histories(services.data_provider, tickers)
+    daily_closes = {t: extract_close_series(df) for t, df in histories.items()}
+    unrate_series = fetch_unrate_series()
+
+    haa_method = str(settings.get("haa_momentum_method", "avg_13612"))
+    laa_trend = str(settings.get("laa_trend_method", "sma200"))
+    haa_w = float(settings.get("haa_weight", "0.5") or 0.5)
+    laa_w = float(settings.get("laa_weight", "0.5") or 0.5)
+    manual_unrate = _parse_float(settings.get("manual_unrate_value"))
+    manual_unrate_ma12 = _parse_float(settings.get("manual_unrate_ma12"))
+
+    haa_res = evaluate_haa(daily_closes, asset_map, method=haa_method)
+    laa_res = evaluate_laa(
+        daily_closes,
+        unrate_series,
+        asset_map,
+        trend_method=laa_trend,
+        manual_unrate_value=manual_unrate,
+        manual_unrate_ma12=manual_unrate_ma12,
+    )
+    combined, haa_contrib, laa_contrib = combine_allocations(
+        haa_res, laa_res, haa_weight=haa_w, laa_weight=laa_w
+    )
+
+    return {
+        "computed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "haa": haa_res,
+        "laa": laa_res,
+        "combined": combined,
+        "haa_contrib": haa_contrib,
+        "laa_contrib": laa_contrib,
+        "unrate_series": unrate_series,
+        "fetch_errors": errors,
+    }
+
+
+def _fetch_kr_live_prices(
+    services: AppServices,
+    symbols: List[str],
+    holdings: List[Dict[str, Any]],
+) -> Dict[str, float]:
+    prices: Dict[str, float] = {}
+    for h in holdings:
+        sym = str(h.get("symbol", "")).strip()
+        px = float(h.get("current_price") or h.get("avg_price") or 0)
+        if sym and px > 0:
+            prices[sym] = px
+
+    pension_kis = services.pension_kis
+    if pension_kis is None:
+        return prices
+
+    for sym in sorted(set(s for s in symbols if s)):
+        try:
+            q = pension_kis.get_current_price(sym, market="KR")
+            if q and float(q.get("price", 0) or 0) > 0:
+                prices[sym] = float(q["price"])
+        except Exception:
+            continue
+    return prices
+
+
+def render_pension(services: AppServices) -> None:
+    st.title("연금저축", icon=":material/savings:")
+
+    if not services.ctx.has_pension_access or services.pension_sheet is None:
+        st.error(
+            "연금저축 메뉴가 활성화되어 있지 않습니다. "
+            "Secrets/`.env`에 `ENABLE_PENSION=true`와 별도 `PENSION_SHEET_ID`를 설정해 주세요."
+        )
+        return
+
+    pension_sheet = services.pension_sheet
+    pension_ctx = services.ctx.build_pension_kis_context()
+    kis_mode = "실전투자(REAL)" if not pension_ctx.is_mock else "모의/Mock"
+    acct_tail = pension_ctx.credentials.account_prefix[-4:] if pension_ctx.credentials.account_prefix else "미설정"
+    kis_conn_label = (
+        f"연금 KIS 연결됨 ({kis_mode}, 계좌 끝자리 `{acct_tail}`)"
+        if services.ctx.credentials.has_pension_kis_credentials
+        else "연금 KIS 키 미설정 (Mock 클라이언트 사용 중)"
+    )
+    st.caption(
+        f"HAA(50%) + LAA(50%) 통합 자산배분 · 전용 시트 `{pension_sheet.sheet_id}` · {kis_conn_label}"
+    )
+
+    settings = pension_sheet.load_settings()
+    asset_map = pension_sheet.load_asset_map() or default_asset_map_rows()
+    kr_names = collect_mapped_kr_symbols(asset_map)
+    holdings = pension_sheet.load_holdings()
+    cash_krw = float(settings.get("manual_cash_krw", "0") or 0)
+
+    tab_overview, tab_signals, tab_history, tab_settings = st.tabs([
+        "현황 · 리밸런싱",
+        "전략 상세 (HAA / LAA)",
+        "거래 이력 · 보유 관리",
+        "연금저축 설정",
+    ])
+
+    # ------------------------------------------------------------------
+    # Tab 1: Overview & Rebalance
+    # ------------------------------------------------------------------
+    with tab_overview:
+        c_btn1, c_btn2, c_btn3 = st.columns([1.2, 1.2, 2.6])
+        if c_btn1.button("KIS 잔고 동기화", icon=":material/sync:", width="stretch", type="primary"):
+            with st.spinner("연금저축 KIS 계좌 잔고와 예수금을 불러오는 중..."):
+                try:
+                    holdings, cash_krw, msg = _sync_pension_kis_holdings(services, kr_names)
+                    st.session_state["pension_last_sync_msg"] = msg
+                    st.success(msg)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"KIS 잔고 동기화 실패: {type(exc).__name__}: {exc}")
+
+        if c_btn2.button("시그널 계산 / 새로고침", icon=":material/analytics:", width="stretch"):
+            with st.spinner("미국 원본 ETF 및 실업률(UNRATE) 데이터를 조회하는 중..."):
+                bundle = _compute_signal_bundle(services, asset_map, settings)
+                needed_kr_syms = list(bundle["combined"].keys()) + [str(h.get("symbol", "")) for h in holdings]
+                st.session_state["pension_live_prices"] = _fetch_kr_live_prices(services, needed_kr_syms, holdings)
+                st.session_state["pension_signal_bundle"] = bundle
+                st.rerun()
+
+        bundle = st.session_state.get("pension_signal_bundle")
+        if bundle:
+            c_btn3.caption(f"최근 시그널 계산 시각: `{bundle['computed_at']}`")
+        else:
+            c_btn3.info("먼저 **시그널 계산 / 새로고침** 버튼을 눌러 HAA/LAA 목표 비중을 계산하세요.")
+
+        if bundle:
+            haa_res = bundle["haa"]
+            laa_res = bundle["laa"]
+            combined = bundle["combined"]
+            haa_contrib = bundle["haa_contrib"]
+            laa_contrib = bundle["laa_contrib"]
+            live_prices = st.session_state.get("pension_live_prices", {})
+
+            for w in haa_res.warnings + laa_res.warnings:
+                st.warning(w)
+            if bundle.get("fetch_errors"):
+                err_txt = ", ".join(f"{k}({v})" for k, v in bundle["fetch_errors"].items())
+                st.warning(f"일부 미국 시그널 티커 조회 실패: {err_txt}")
+
+            include_existing = str(settings.get("include_existing_in_equity", "false")).lower() == "true"
+            min_trade_krw = float(settings.get("min_trade_krw", "100000") or 100_000)
+
+            rows, summary = build_rebalance_plan(
+                combined_weights=combined,
+                haa_contrib=haa_contrib,
+                laa_contrib=laa_contrib,
+                kr_names=kr_names,
+                holdings=holdings,
+                cash_krw=cash_krw,
+                live_prices=live_prices,
+                include_existing_in_equity=include_existing,
+                min_trade_krw=min_trade_krw,
+            )
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("총 계좌 평가금액", f"{summary['total_account_value']:,.0f}원")
+            m2.metric("전략 편입 평가", f"{summary['strategy_stock_value']:,.0f}원")
+            m3.metric("기존 보유(미편입)", f"{summary['existing_stock_value']:,.0f}원")
+            m4.metric("주문가능 예수금", f"{summary['cash_krw']:,.0f}원")
+
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("HAA 모드", haa_res.mode_label)
+            s2.metric(f"카나리아 ({haa_res.canary_ticker})", _fmt_pct(haa_res.canary_score, signed=True))
+            s3.metric("LAA 국면", laa_res.regime_label)
+            unrate_txt = (
+                f"{laa_res.unrate_value:.1f}% / {laa_res.unrate_ma12:.2f}%"
+                if laa_res.unrate_value is not None and laa_res.unrate_ma12 is not None
+                else "-"
+            )
+            s4.metric("UNRATE / 12MA", unrate_txt)
+
+            st.subheader("통합 목표 비중 및 현재 보유 현황")
+            st.caption(
+                "기존에 매수한 알고리즘 미편입 종목은 **기존보유(유지)**로 함께 표시되며 자동 매도 대상에서 제외됩니다."
+            )
+            table_data = []
+            for r in rows:
+                table_data.append({
+                    "구분": "전략" if r.classification == "STRATEGY" else "기존보유",
+                    "종목코드": r.symbol,
+                    "종목명": r.name,
+                    "HAA 비중": f"{r.haa_target_weight * 100:.1f}%" if r.classification == "STRATEGY" else "-",
+                    "LAA 비중": f"{r.laa_target_weight * 100:.1f}%" if r.classification == "STRATEGY" else "-",
+                    "목표 비중": f"{r.target_weight * 100:.1f}%" if r.classification == "STRATEGY" else "-",
+                    "현재 비중": f"{r.current_weight * 100:.1f}%",
+                    "보유수량": r.qty,
+                    "현재가": f"{r.price:,.0f}",
+                    "평가금액": f"{r.current_value_krw:,.0f}",
+                    "괴리금액": f"{r.diff_value_krw:+,.0f}" if r.classification == "STRATEGY" else "-",
+                    "제안": f"{r.order_side} {r.order_qty}주" if r.order_side != "HOLD" else "유지",
+                })
+            if table_data:
+                st.dataframe(pd.DataFrame(table_data), hide_index=True, width="stretch")
+
+            # Actionable order proposals via dedicated pension KIS client
+            proposals = [r for r in rows if r.order_side in {"BUY", "SELL"} and r.order_qty > 0]
+            st.subheader("리밸런싱 주문 실행 (연금저축 KIS)")
+            if not proposals:
+                st.info("최소 주문 금액 이상의 리밸런싱 주문 제안이 없습니다.")
+            else:
+                prop_df = pd.DataFrame([
+                    {
+                        "선택": True,
+                        "매매": r.order_side,
+                        "종목코드": r.symbol,
+                        "종목명": r.name,
+                        "주문수량": r.order_qty,
+                        "기준가격": int(round(r.price)),
+                        "예상금액(원)": round(r.order_amount_krw),
+                    }
+                    for r in proposals
+                ])
+                # Execute SELLs before BUYs by default for cash availability
+                prop_df = prop_df.sort_values(by=["매매"], ascending=[False]).reset_index(drop=True)
+                edited_props = st.data_editor(
+                    prop_df,
+                    hide_index=True,
+                    width="stretch",
+                    key="pension_order_editor",
+                    column_config={
+                        "선택": st.column_config.CheckboxColumn("선택"),
+                        "매매": st.column_config.TextColumn("매매", disabled=True),
+                        "종목코드": st.column_config.TextColumn("종목코드", disabled=True),
+                        "종목명": st.column_config.TextColumn("종목명", disabled=True),
+                        "주문수량": st.column_config.NumberColumn("주문수량", min_value=1, step=1),
+                        "기준가격": st.column_config.NumberColumn("기준가격", min_value=1, step=1),
+                        "예상금액(원)": st.column_config.NumberColumn("예상금액(원)", disabled=True),
+                    },
+                )
+                order_type = st.radio(
+                    "주문 유형",
+                    options=["지정가", "시장가"],
+                    horizontal=True,
+                    key="pension_order_type",
+                )
+                confirm_exec = st.checkbox(
+                    "선택한 종목을 연금저축 계좌(KIS)로 주문 전송하고 전용 Google Sheet에 기록함을 확인합니다.",
+                    key="pension_confirm_exec",
+                )
+                col_exec, col_snap = st.columns([1.2, 1.2])
+                if col_exec.button("선택 주문 KIS 전송", type="primary", disabled=not confirm_exec, width="stretch"):
+                    selected_rows = edited_props[edited_props["선택"] == True]  # noqa: E712
+                    if selected_rows.empty:
+                        st.warning("선택된 주문이 없습니다.")
+                    else:
+                        results_msg = []
+                        recorded_trades = []
+                        for _, row in selected_rows.iterrows():
+                            sym = str(row["종목코드"]).strip()
+                            name = str(row["종목명"]).strip()
+                            side = str(row["매매"]).strip().upper()
+                            qty = int(row["주문수량"])
+                            price = float(row["기준가격"])
+                            try:
+                                res = services.pension_kis.place_order(
+                                    symbol=sym,
+                                    side=side,
+                                    qty=qty,
+                                    price=price,
+                                    market="KR",
+                                    price_type=order_type,
+                                )
+                                ok = bool(res.get("success"))
+                                ord_no = str(res.get("order_no", ""))
+                                msg = str(res.get("message", ""))
+                                results_msg.append(f"{'✅' if ok else '❌'} {side} {name}({sym}) {qty}주 — {ord_no or msg}")
+                                if ok:
+                                    recorded_trades.append({
+                                        "trade_date": utc_now_iso()[:10],
+                                        "symbol": sym,
+                                        "name": name,
+                                        "side": side,
+                                        "qty": qty,
+                                        "price": price,
+                                        "amount": qty * price,
+                                        "order_no": ord_no,
+                                        "strategy_source": "HAA+LAA",
+                                        "note": f"KIS {order_type} 주문 ({msg})",
+                                    })
+                            except Exception as exc:
+                                results_msg.append(f"❌ {side} {name}({sym}) {qty}주 — 오류: {type(exc).__name__}: {exc}")
+
+                        if recorded_trades:
+                            pension_sheet.append_trades(recorded_trades)
+                            pension_sheet.append_rebalance({
+                                "canary_score": f"{haa_res.canary_score:.6f}" if haa_res.canary_score is not None else "",
+                                "haa_mode": haa_res.mode_label,
+                                "laa_regime": laa_res.regime_label,
+                                "unrate_value": laa_res.unrate_value if laa_res.unrate_value is not None else "",
+                                "unrate_ma12": laa_res.unrate_ma12 if laa_res.unrate_ma12 is not None else "",
+                                "haa_weights_json": haa_contrib,
+                                "laa_weights_json": laa_contrib,
+                                "combined_weights_json": combined,
+                                "total_equity_krw": summary["total_account_value"],
+                                "status": "ORDERED",
+                                "note": f"{len(recorded_trades)}건 주문 전송",
+                            })
+                        for line in results_msg:
+                            st.write(line)
+                if col_snap.button("시그널 스냅샷만 저장", width="stretch"):
+                    pension_sheet.append_rebalance({
+                        "canary_score": f"{haa_res.canary_score:.6f}" if haa_res.canary_score is not None else "",
+                        "haa_mode": haa_res.mode_label,
+                        "laa_regime": laa_res.regime_label,
+                        "unrate_value": laa_res.unrate_value if laa_res.unrate_value is not None else "",
+                        "unrate_ma12": laa_res.unrate_ma12 if laa_res.unrate_ma12 is not None else "",
+                        "haa_weights_json": haa_contrib,
+                        "laa_weights_json": laa_contrib,
+                        "combined_weights_json": combined,
+                        "total_equity_krw": summary["total_account_value"],
+                        "status": "SNAPSHOT",
+                        "note": "수동 스냅샷",
+                    })
+                    st.success("리밸런싱 시그널 스냅샷을 저장했습니다.")
+        else:
+            # Even before running US signal calculations, show all current KIS/Sheet holdings
+            st.subheader("현재 연금저축 보유 종목 (기존 보유 포함)")
+            if not holdings:
+                st.info("보유 종목이 없습니다. **KIS 잔고 동기화**를 눌러 계좌 잔고를 불러오세요.")
+            else:
+                h_rows = []
+                for h in holdings:
+                    sym = str(h.get("symbol", ""))
+                    qty = int(float(h.get("qty", 0) or 0))
+                    avg_p = float(h.get("avg_price", 0) or 0)
+                    cur_p = float(h.get("current_price", 0) or avg_p)
+                    h_rows.append({
+                        "구분": "전략" if sym in kr_names else "기존보유",
+                        "종목코드": sym,
+                        "종목명": h.get("name") or kr_names.get(sym, sym),
+                        "수량": qty,
+                        "평단가": f"{avg_p:,.0f}",
+                        "현재가": f"{cur_p:,.0f}",
+                        "평가금액": f"{qty * cur_p:,.0f}",
+                    })
+                st.dataframe(pd.DataFrame(h_rows), hide_index=True, width="stretch")
+
+    # ------------------------------------------------------------------
+    # Tab 2: Strategy Details (HAA / LAA)
+    # ------------------------------------------------------------------
+    with tab_signals:
+        bundle = st.session_state.get("pension_signal_bundle")
+        if not bundle:
+            st.info("먼저 **현황 · 리밸런싱** 탭에서 **시그널 계산 / 새로고침**을 실행해 주세요.")
+        else:
+            haa_res = bundle["haa"]
+            laa_res = bundle["laa"]
+            st.subheader(f"HAA 상세 — {haa_res.mode_label} (카나리아 `{haa_res.canary_ticker}`: {_fmt_pct(haa_res.canary_score, signed=True)})")
+            def _to_mom_df(details: list) -> pd.DataFrame:
+                return pd.DataFrame([
+                    {
+                        "US 티커": d.us_ticker,
+                        "국내 ETF": f"{d.kr_symbol} {d.kr_name}".strip(),
+                        "1M": _fmt_pct(d.r1m, signed=True),
+                        "3M": _fmt_pct(d.r3m, signed=True),
+                        "6M": _fmt_pct(d.r6m, signed=True),
+                        "12M": _fmt_pct(d.r12m, signed=True),
+                        "점수": _fmt_pct(d.score, signed=True),
+                        "선정": "✅" if d.selected else "",
+                        "HAA 비중": f"{d.allocated_weight * 100:.1f}%",
+                        "비고": d.note,
+                    }
+                    for d in details
+                ])
+            st.markdown("**공격 자산 (상위 4개 균등 배분, 모멘텀 ≤ 0은 방어 대체)**")
+            st.dataframe(_to_mom_df(haa_res.offensive_details), hide_index=True, width="stretch")
+            st.markdown("**방어 자산 (상위 1개 배분)**")
+            st.dataframe(_to_mom_df(haa_res.defensive_details), hide_index=True, width="stretch")
+
+            st.divider()
+            st.subheader(f"LAA 상세 — {laa_res.regime_label}")
+            c1, c2, c3 = st.columns(3)
+            c1.metric(
+                "SPY 추세 필터",
+                f"{laa_res.sp500_price:.2f}" if laa_res.sp500_price is not None else "-",
+                delta=f"MA {laa_res.sp500_ma:.2f} ({'상회' if laa_res.sp500_above_ma else '하회'})" if laa_res.sp500_ma else None,
+            )
+            c2.metric(
+                "미국 실업률 (UNRATE)",
+                f"{laa_res.unrate_value:.1f}%" if laa_res.unrate_value is not None else "-",
+                delta=f"12MA {laa_res.unrate_ma12:.2f}% ({'하회' if laa_res.unrate_below_ma12 else '상회'})" if laa_res.unrate_ma12 else None,
+            )
+            c3.metric("타이밍 자산 (25%)", laa_res.timing_ticker or "-")
+
+            unrate_s = bundle.get("unrate_series")
+            if isinstance(unrate_s, pd.Series) and len(unrate_s) >= 12:
+                recent_u = unrate_s.tail(36).to_frame(name="UNRATE(%)")
+                recent_u["12M MA"] = unrate_s.rolling(12).mean().tail(36)
+                st.line_chart(recent_u)
+
+    # ------------------------------------------------------------------
+    # Tab 3: History & Holdings Management
+    # ------------------------------------------------------------------
+    with tab_history:
+        st.subheader("거래 이력 (`Trades` 시트)")
+        trades = pension_sheet.load_trades()
+        if trades:
+            st.dataframe(pd.DataFrame(trades), hide_index=True, width="stretch")
+        else:
+            st.info("기록된 연금저축 거래 이력이 없습니다.")
+
+        with st.expander("수동 거래 기록 추가"):
+            with st.form("pension_manual_trade_form"):
+                tc1, tc2, tc3, tc4 = st.columns(4)
+                t_date = tc1.date_input("거래일")
+                t_sym = tc2.text_input("종목코드", placeholder="예: 360750")
+                t_side = tc3.selectbox("매매", ["BUY", "SELL"])
+                t_qty = int(tc4.number_input("수량", min_value=1, value=1, step=1))
+                tc5, tc6, tc7 = st.columns(3)
+                t_name = tc5.text_input("종목명 (선택)")
+                t_price = float(tc6.number_input("단가(원)", min_value=0.0, value=0.0, step=100.0))
+                t_note = tc7.text_input("메모")
+                if st.form_submit_button("거래 기록 저장"):
+                    sym_clean = t_sym.strip()
+                    if not sym_clean:
+                        st.error("종목코드를 입력해 주세요.")
+                    else:
+                        pension_sheet.append_trades([{
+                            "trade_date": t_date.isoformat(),
+                            "symbol": sym_clean,
+                            "name": t_name.strip() or kr_names.get(sym_clean, sym_clean),
+                            "side": t_side,
+                            "qty": t_qty,
+                            "price": t_price,
+                            "amount": t_qty * t_price,
+                            "strategy_source": "MANUAL",
+                            "note": t_note.strip(),
+                        }])
+                        st.success("거래 기록을 저장했습니다.")
+                        st.rerun()
+
+        st.divider()
+        st.subheader("리밸런싱 스냅샷 이력 (`Rebalances` 시트)")
+        rebalances = pension_sheet.load_rebalances()
+        if rebalances:
+            st.dataframe(pd.DataFrame(rebalances), hide_index=True, width="stretch")
+        else:
+            st.info("저장된 리밸런싱 스냅샷이 없습니다.")
+
+    # ------------------------------------------------------------------
+    # Tab 4: Settings & AssetMap Editor
+    # ------------------------------------------------------------------
+    with tab_settings:
+        st.subheader("전략 파라미터 설정")
+        with st.form("pension_settings_form"):
+            sc1, sc2 = st.columns(2)
+            haa_w = sc1.number_input("HAA 비중", min_value=0.0, max_value=1.0, value=float(settings.get("haa_weight", "0.5")), step=0.05)
+            laa_w = sc2.number_input("LAA 비중", min_value=0.0, max_value=1.0, value=float(settings.get("laa_weight", "0.5")), step=0.05)
+
+            sc3, sc4 = st.columns(2)
+            mom_opts = ["avg_13612", "weighted_13612w"]
+            mom_curr = settings.get("haa_momentum_method", "avg_13612")
+            mom_method = sc3.selectbox(
+                "HAA 모멘텀 산식",
+                options=mom_opts,
+                index=mom_opts.index(mom_curr) if mom_curr in mom_opts else 0,
+                format_func=lambda x: "단순 평균 1/3/6/12M (원본 HAA)" if x == "avg_13612" else "13612W 가중 모멘텀",
+            )
+            trend_opts = ["sma200", "monthly_sma10"]
+            trend_curr = settings.get("laa_trend_method", "sma200")
+            trend_method = sc4.selectbox(
+                "LAA S&P500 추세 기준",
+                options=trend_opts,
+                index=trend_opts.index(trend_curr) if trend_curr in trend_opts else 0,
+                format_func=lambda x: "200일 이동평균" if x == "sma200" else "10개월 이동평균",
+            )
+
+            sc5, sc6 = st.columns(2)
+            min_trade = sc5.number_input(
+                "최소 리밸런싱 주문 금액(원)",
+                min_value=0.0,
+                value=float(settings.get("min_trade_krw", "100000")),
+                step=10000.0,
+            )
+            include_existing = sc6.checkbox(
+                "기존(미편입) 보유 평가액을 리밸런싱 기준 총액에 포함",
+                value=str(settings.get("include_existing_in_equity", "false")).lower() == "true",
+                help="체크 해제 시 (전략 대상 평가액 + 예수금)만 기준으로 목표 금액을 계산하여 기존 종목을 건드리지 않습니다.",
+            )
+
+            sc7, sc8 = st.columns(2)
+            manual_u = sc7.text_input("UNRATE 수동 입력 (선택, FRED 실패 시)", value=settings.get("manual_unrate_value", ""))
+            manual_u_ma = sc8.text_input("UNRATE 12MA 수동 입력 (선택)", value=settings.get("manual_unrate_ma12", ""))
+
+            if st.form_submit_button("연금저축 설정 저장", type="primary"):
+                pension_sheet.save_settings({
+                    "haa_weight": str(haa_w),
+                    "laa_weight": str(laa_w),
+                    "haa_momentum_method": mom_method,
+                    "laa_trend_method": trend_method,
+                    "min_trade_krw": str(min_trade),
+                    "include_existing_in_equity": str(include_existing).lower(),
+                    "manual_unrate_value": manual_u.strip(),
+                    "manual_unrate_ma12": manual_u_ma.strip(),
+                })
+                st.session_state.pop("pension_signal_bundle", None)
+                st.success("연금저축 설정을 저장했습니다.")
+                st.rerun()
+
+        st.divider()
+        st.subheader("국내 연금저축 ETF 매핑 (`AssetMap` 시트)")
+        st.caption("미국 원본 시그널 티커와 실제 매매할 국내 상장 연금저축 ETF를 매핑합니다.")
+        etf_names = _load_krx_etf_name_map()
+        edited_map = st.data_editor(
+            pd.DataFrame(asset_map),
+            hide_index=True,
+            width="stretch",
+            key="pension_asset_map_editor",
+        )
+        mc1, mc2 = st.columns([1.2, 1.2])
+        if mc1.button("ETF 매핑 저장", type="primary", width="stretch"):
+            rows_to_save = edited_map.to_dict(orient="records")
+            unknown_syms = []
+            for r in rows_to_save:
+                sym = str(r.get("kr_symbol", "")).strip()
+                if sym and sym.isdigit() and len(sym) < 6:
+                    sym = sym.zfill(6)
+                    r["kr_symbol"] = sym
+                if sym and etf_names and sym not in etf_names:
+                    unknown_syms.append(sym)
+                elif sym and sym in etf_names and not str(r.get("kr_name", "")).strip():
+                    r["kr_name"] = etf_names[sym]
+            pension_sheet.save_asset_map(rows_to_save)
+            st.session_state.pop("pension_signal_bundle", None)
+            if unknown_syms:
+                st.warning(f"저장 완료 (단, KRX ETF 목록에서 확인되지 않은 코드: {', '.join(unknown_syms)})")
+            else:
+                st.success("ETF 매핑을 저장했습니다.")
+            st.rerun()
+
+        if mc2.button("기본 ETF 매핑으로 복원", width="stretch"):
+            pension_sheet.save_asset_map(default_asset_map_rows())
+            st.session_state.pop("pension_signal_bundle", None)
+            st.success("기본 매핑으로 복원했습니다.")
+            st.rerun()

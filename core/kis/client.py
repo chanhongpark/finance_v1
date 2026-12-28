@@ -90,6 +90,7 @@ class KISClient:
         timeout: float = 10.0,
         quote_timeout: float = 5.0,
         session: Optional[requests.Session] = None,
+        token_filename: str = "kis_token.json",
     ) -> None:
         """
         Initialize KISClient with a shared, cookie-disabled `requests.Session` backed by
@@ -107,7 +108,7 @@ class KISClient:
             self.rate_limiter = get_shared_rate_limiter(
                 ctx.credentials.kis_app_key, ctx.is_mock, calls_per_second=default_cps
             )
-        self._token_path: Path = ctx.resolve_user_path("kis_token.json")
+        self._token_path: Path = ctx.resolve_user_path(token_filename)
         self._token_lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._token_expires_at: Optional[datetime] = None

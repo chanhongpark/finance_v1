@@ -20,6 +20,7 @@ from core.data.fundamentals import NaverFundamentalProvider
 from core.data.market_data_provider import HybridMarketDataProvider
 from core.kis.client import KISClient, MockKISClient
 from core.notifier.telegram import TelegramNotifier
+from core.sheets.pension_sheet_manager import PensionSheetManager
 from core.sheets.user_sheet_manager import InMemorySheetBackend, UserSheetManager
 
 
@@ -32,6 +33,8 @@ class AppServices:
     notifier: TelegramNotifier
     is_offline_demo: bool = False
     is_multi_user: bool = False
+    pension_sheet: Optional[PensionSheetManager] = None
+    pension_kis: Optional[Any] = None
 
 
 def _to_plain_obj(obj: Any) -> Any:
@@ -80,12 +83,15 @@ def _extract_users_map(raw_secrets: Dict[str, Any]) -> Dict[str, Dict[str, Any]]
 
 
 def find_duplicate_sheet_ids(users: Dict[str, Dict[str, Any]]) -> Dict[str, list[str]]:
-    """Return mapping of sheet_id -> list of user keys when multiple users share the same SHEET_ID."""
+    """Return mapping of sheet_id -> list of labels when SHEET_ID / PENSION_SHEET_ID collide."""
     by_sheet: Dict[str, list[str]] = {}
     for user_key, cfg in users.items():
         sid = str(cfg.get("SHEET_ID", "")).strip()
         if sid:
             by_sheet.setdefault(sid, []).append(user_key)
+        psid = str(cfg.get("PENSION_SHEET_ID", "")).strip()
+        if psid:
+            by_sheet.setdefault(psid, []).append(f"{user_key}(pension)")
     return {sid: uids for sid, uids in by_sheet.items() if len(uids) > 1}
 
 
@@ -191,7 +197,11 @@ def _clear_user_session_state() -> None:
     """Clear per-user cached UI state when switching accounts or logging out."""
     for key in _USER_SCOPED_SESSION_KEYS:
         st.session_state.pop(key, None)
-    for key in [k for k in list(st.session_state.keys()) if str(k).startswith("rec_algo_")]:
+    for key in [
+        k
+        for k in list(st.session_state.keys())
+        if str(k).startswith("rec_algo_") or str(k).startswith("pension_")
+    ]:
         st.session_state.pop(key, None)
 
 
@@ -238,6 +248,8 @@ def get_app_services() -> AppServices:
         and type(cached.data_provider) is HybridMarketDataProvider
         and hasattr(cached.data_provider, "get_symbol_name")
         and hasattr(cached.data_provider, "format_symbol_display")
+        and hasattr(cached, "pension_sheet")
+        and hasattr(cached, "pension_kis")
         # Rebuild stale sessions still holding an older/missing fundamentals provider
         and isinstance(getattr(cached.data_provider, "fundamental_provider", None), NaverFundamentalProvider)
     ):
@@ -267,6 +279,34 @@ def get_app_services() -> AppServices:
         kis = MockKISClient(ctx)
         offline_demo = True
 
+    # Optional dedicated pension savings (연금저축) sheet & KIS account
+    pension_sheet: Optional[PensionSheetManager] = None
+    pension_kis: Optional[Any] = None
+    if ctx.enable_pension and ctx.pension_sheet_id:
+        if ctx.pension_sheet_id == ctx.sheet_id:
+            st.error(
+                "🚨 연금저축 설정 오류: `PENSION_SHEET_ID`는 기존 `SHEET_ID`와 다른 별도 스프레드시트여야 합니다."
+            )
+            st.stop()
+        if not ctx.credentials.gcp_service_account:
+            st.error(
+                "🚨 연금저축 설정 오류: `PENSION_SHEET_ID`는 설정되어 있으나 GCP 서비스 계정 키가 없습니다."
+            )
+            st.stop()
+        pension_sheet = PensionSheetManager(ctx)
+        pension_sheet.flush_pending_writes()
+
+        pension_ctx = ctx.build_pension_kis_context()
+        if ctx.credentials.has_pension_kis_credentials:
+            token_file = (
+                "kis_token.json"
+                if ctx.credentials.pension_uses_shared_kis_key
+                else "pension_kis_token.json"
+            )
+            pension_kis = KISClient(pension_ctx, token_filename=token_file)
+        else:
+            pension_kis = MockKISClient(pension_ctx)
+
     fundamental_provider, fundamental_status = _build_fundamental_provider()
     data_provider = HybridMarketDataProvider(kis_client=kis, fundamental_provider=fundamental_provider)
     data_provider.fundamental_status = fundamental_status
@@ -280,6 +320,8 @@ def get_app_services() -> AppServices:
         notifier=notifier,
         is_offline_demo=offline_demo,
         is_multi_user=bool(users),
+        pension_sheet=pension_sheet,
+        pension_kis=pension_kis,
     )
     st.session_state["app_services"] = services
     return services

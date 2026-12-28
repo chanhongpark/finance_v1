@@ -56,6 +56,11 @@ class UserCredentials:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     gcp_service_account: Optional[Dict[str, Any]] = None
+    # Optional dedicated credentials for pension savings account (연금저축)
+    pension_kis_app_key: str = ""
+    pension_kis_app_secret: str = ""
+    pension_kis_account_no: str = ""
+    pension_is_mock: bool = True
 
     @property
     def account_prefix(self) -> str:
@@ -68,6 +73,20 @@ class UserCredentials:
         """2-digit KIS ACNT_PRDT_CD."""
         cleaned = self.kis_account_no.replace("-", "").strip()
         return cleaned[8:10] if len(cleaned) >= 10 else "01"
+
+    @property
+    def has_pension_kis_credentials(self) -> bool:
+        effective_key = self.pension_kis_app_key or self.kis_app_key
+        effective_secret = self.pension_kis_app_secret or self.kis_app_secret
+        return bool(effective_key and effective_secret and self.pension_kis_account_no)
+
+    @property
+    def pension_uses_shared_kis_key(self) -> bool:
+        return (
+            (not self.pension_kis_app_key or self.pension_kis_app_key == self.kis_app_key)
+            and (not self.pension_kis_app_secret or self.pension_kis_app_secret == self.kis_app_secret)
+            and self.pension_is_mock == self.is_mock
+        )
 
 
 @dataclass
@@ -180,6 +199,8 @@ class UserContext:
     sheet_id: str
     settings: UserSettings = field(default_factory=UserSettings)
     base_data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
+    enable_pension: bool = False
+    pension_sheet_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.user_id or not self.user_id.strip():
@@ -229,6 +250,53 @@ class UserContext:
                 f"User '{self.user_id}' is not authorized to access sheet '{target_sheet_id}'"
             )
 
+    @property
+    def has_pension_access(self) -> bool:
+        """Pension menu is visible only when explicitly enabled AND a separate sheet is configured."""
+        return bool(
+            self.enable_pension
+            and self.pension_sheet_id
+            and self.pension_sheet_id != self.sheet_id
+        )
+
+    def assert_pension_sheet_access(self, target_sheet_id: str) -> None:
+        """Enforce that this UserContext can only access its own dedicated pension_sheet_id."""
+        if not self.enable_pension or not self.pension_sheet_id:
+            raise UserIsolationError(
+                f"User '{self.user_id}' does not have pension savings access enabled"
+            )
+        if not target_sheet_id or target_sheet_id != self.pension_sheet_id:
+            raise UserIsolationError(
+                f"User '{self.user_id}' is not authorized to access pension sheet '{target_sheet_id}'"
+            )
+        if target_sheet_id == self.sheet_id:
+            raise UserIsolationError(
+                f"User '{self.user_id}' pension_sheet_id must differ from main sheet_id"
+            )
+
+    def build_pension_kis_context(self) -> "UserContext":
+        """Build a dedicated UserContext carrying pension-account KIS credentials.
+        Reuses main KIS_APP_KEY / KIS_APP_SECRET when pension-specific keys are omitted.
+        """
+        pension_creds = UserCredentials(
+            kis_app_key=self.credentials.pension_kis_app_key or self.credentials.kis_app_key,
+            kis_app_secret=self.credentials.pension_kis_app_secret or self.credentials.kis_app_secret,
+            kis_account_no=self.credentials.pension_kis_account_no,
+            is_mock=self.credentials.pension_is_mock,
+            telegram_bot_token=self.credentials.telegram_bot_token,
+            telegram_chat_id=self.credentials.telegram_chat_id,
+            gcp_service_account=self.credentials.gcp_service_account,
+        )
+        return UserContext(
+            user_id=self.user_id,
+            credentials=pension_creds,
+            sheet_id=self.pension_sheet_id or self.sheet_id,
+            settings=self.settings,
+            base_data_dir=self.base_data_dir,
+            enable_pension=self.enable_pension,
+            pension_sheet_id=self.pension_sheet_id,
+        )
+
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "y", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "n", "off"})
@@ -274,19 +342,26 @@ def load_user_context_from_mapping(
     """
     user_id = str(source.get("USER_ID", "default_user")).strip() or "default_user"
     sheet_id = str(source.get("SHEET_ID", "")).strip()
+    enable_pension = _parse_bool(source.get("ENABLE_PENSION"), default=False)
+    pension_sheet_id = str(source.get("PENSION_SHEET_ID", "")).strip()
 
     gcp_sa = _parse_gcp_sa(
         source.get("gcp_service_account") or source.get("GCP_SERVICE_ACCOUNT_JSON")
     )
 
+    is_mock = _parse_bool(source.get("IS_MOCK"), default=True)
     creds = UserCredentials(
         kis_app_key=str(source.get("KIS_APP_KEY", "")).strip(),
         kis_app_secret=str(source.get("KIS_APP_SECRET", "")).strip(),
         kis_account_no=str(source.get("KIS_ACCOUNT_NO", "")).strip(),
-        is_mock=_parse_bool(source.get("IS_MOCK"), default=True),
+        is_mock=is_mock,
         telegram_bot_token=str(source.get("TELEGRAM_BOT_TOKEN", "")).strip(),
         telegram_chat_id=str(source.get("TELEGRAM_CHAT_ID", "")).strip(),
         gcp_service_account=gcp_sa,
+        pension_kis_app_key=str(source.get("PENSION_KIS_APP_KEY", "")).strip(),
+        pension_kis_app_secret=str(source.get("PENSION_KIS_APP_SECRET", "")).strip(),
+        pension_kis_account_no=str(source.get("PENSION_KIS_ACCOUNT_NO", "")).strip(),
+        pension_is_mock=_parse_bool(source.get("PENSION_IS_MOCK"), default=is_mock),
     )
 
     settings = UserSettings(
@@ -299,6 +374,8 @@ def load_user_context_from_mapping(
         sheet_id=sheet_id,
         settings=settings,
         base_data_dir=Path(base_data_dir),
+        enable_pension=enable_pension,
+        pension_sheet_id=pension_sheet_id,
     )
 
 
