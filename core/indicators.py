@@ -651,6 +651,8 @@ def detect_smc_setup(
     max_ob_fvg_gap_pct: float = 0.10,
     entry_zone_mode: str = "ob_top",
     sl_buffer_pct: float = 0.005,
+    atr_period: int = 14,
+    sl_atr_mult: float = 0.0,
     min_rr_ratio: float = 2.0,
     tp_lookback: int = 120,
     vol_confirm_mult: float = 1.3,
@@ -722,6 +724,21 @@ def detect_smc_setup(
         vol_ma_arr = df["vol_ma20"].astype(float).values
     else:
         vol_ma_arr = pd.Series(vol).shift(1).rolling(window=20, min_periods=1).mean().fillna(pd.Series(vol)).values
+
+    eff_atr_period = max(1, int(atr_period))
+    if "atr" in df.columns and eff_atr_period == 14:
+        atr_arr = df["atr"].astype(float).fillna(0.0).values
+    else:
+        prev_c = pd.Series(close).shift(1).fillna(pd.Series(op))
+        tr = pd.concat(
+            [
+                pd.Series(high) - pd.Series(low),
+                (pd.Series(high) - prev_c).abs(),
+                (pd.Series(low) - prev_c).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        atr_arr = tr.rolling(window=eff_atr_period, min_periods=1).mean().fillna(0.0).values
 
     swing_lows = [i for i in range(order, n - order) if _is_local_trough(low, i, left=order, right=order)]
     swing_highs = [i for i in range(order, n - order) if _is_local_peak(high, i, left=order, right=order)]
@@ -910,7 +927,13 @@ def detect_smc_setup(
                 )
                 continue
 
-        stop_loss_price = ob_low * (1.0 - max(0.0, float(sl_buffer_pct)))
+        ob_atr = float(atr_arr[ob_idx]) if ob_idx < len(atr_arr) else 0.0
+        if float(sl_atr_mult) > 0 and ob_atr > 0:
+            stop_loss_price = ob_low - float(sl_atr_mult) * ob_atr
+            sl_buffer_mode = f"atr_{float(sl_atr_mult):.2f}x"
+        else:
+            stop_loss_price = ob_low * (1.0 - max(0.0, float(sl_buffer_pct)))
+            sl_buffer_mode = "pct"
         if stop_loss_price <= 0:
             continue
 
@@ -1098,6 +1121,8 @@ def detect_smc_setup(
                 "in_discount": bool(in_discount),
                 "bars_since_choch": int(bars_since_choch),
                 "risk_pct": round(risk_pct * 100.0, 2),
+                "ob_atr": round(ob_atr, 4),
+                "sl_buffer_mode": sl_buffer_mode,
                 "stop_loss_price": round(stop_loss_price, 4),
                 "target_price": round(target_price, 4),
                 "tp_is_swing_high": tp_is_swing,

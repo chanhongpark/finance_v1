@@ -393,3 +393,96 @@ def test_smc_htf_bos_penalty_and_warning():
     assert sig_pen.score == sig_zero.score - 10.0
     assert "주봉 하락 BOS" in sig_pen.reason_text
     assert any(c.name == "주봉 BOS(상위 추세)" and "하락 BOS" in str(c.value) for c in sig_pen.conditions)
+
+
+def test_detect_smc_atr_stop_loss_buffer():
+    df = _make_smc_df(pullback_to_fvg=False)
+    pat_pct = detect_smc_setup(df, sl_atr_mult=0.0, sl_buffer_pct=0.005)
+    pat_atr = detect_smc_setup(df, sl_atr_mult=0.5, atr_period=14)
+    assert pat_pct is not None and pat_atr is not None
+    assert pat_pct["sl_buffer_mode"] == "pct"
+    assert pat_atr["sl_buffer_mode"] == "atr_0.50x"
+    assert pat_atr["ob_atr"] > 0
+    assert pat_atr["stop_loss_price"] < pat_atr["ob_low"]
+    # ATR buffer is wider than 0.5% on this synthetic series (ob_low=97, range~2-5)
+    assert pat_atr["stop_loss_price"] < pat_pct["stop_loss_price"]
+
+
+def test_smc_partial_tp_and_atr_trailing_stop():
+    algo = default_registry.require("kr_smc")
+    lot = Lot(
+        lot_id="smc-trail-1",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_smc",
+        algo_version="1.0.0",
+        qty=10,
+        avg_price=10_000.0,
+        buy_date="2026-02-10",
+        algo_state={"stop_loss_price": 9_500.0, "target_price": 12_000.0},
+    )
+    dates = pd.date_range("2026-02-01", periods=20, freq="B").strftime("%Y-%m-%d")
+    df_tp = pd.DataFrame({
+        "date": dates,
+        "open": [10_200.0] * 19 + [12_000.0],
+        "high": [10_500.0] * 19 + [12_200.0],
+        "low": [10_000.0] * 19 + [11_900.0],
+        "close": [10_300.0] * 19 + [12_100.0],
+        "volume": [10_000.0] * 20,
+    })
+
+    # 1st target hit with default partial_tp_ratio=0.5 -> sells 5 of 10 and sets next_exit_stage=1
+    sig_partial = algo.evaluate_exit(lot, df_tp)
+    assert sig_partial is not None
+    assert sig_partial.action == SignalAction.SELL
+    assert sig_partial.qty == 5
+    assert sig_partial.qty_ratio == 0.5
+    assert sig_partial.metadata.get("next_exit_stage") == 1
+    assert "1차 분할 익절" in sig_partial.reason_text
+
+    # Single-share lot or partial_tp_ratio=1.0 -> full exit without next_exit_stage
+    lot_one = Lot(
+        lot_id="smc-trail-one",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_smc",
+        algo_version="1.0.0",
+        qty=1,
+        avg_price=10_000.0,
+        buy_date="2026-02-10",
+        algo_state={"stop_loss_price": 9_500.0, "target_price": 12_000.0},
+    )
+    sig_full = algo.evaluate_exit(lot_one, df_tp)
+    assert sig_full is not None and sig_full.qty == 1 and sig_full.qty_ratio == 1.0
+    assert "next_exit_stage" not in sig_full.metadata
+
+    # After 1st partial TP (exit_stage=1), simulate rally to 15,000 then pullback triggering ATR trailing stop
+    lot_stage1 = Lot(
+        lot_id="smc-trail-1",
+        symbol="005930",
+        market="KR",
+        algo_id="kr_smc",
+        algo_version="1.0.0",
+        qty=5,
+        avg_price=10_000.0,
+        buy_date="2026-02-10",
+        algo_state={"stop_loss_price": 9_500.0, "target_price": 12_000.0, "exit_stage": 1},
+    )
+    df_trail = pd.DataFrame({
+        "date": dates,
+        "open": [10_200.0] * 17 + [14_000.0, 14_800.0, 13_500.0],
+        "high": [10_500.0] * 17 + [14_300.0, 15_000.0, 13_600.0],
+        "low": [10_000.0] * 17 + [13_800.0, 14_500.0, 13_000.0],
+        "close": [10_300.0] * 17 + [14_100.0, 14_700.0, 13_100.0],
+        "volume": [10_000.0] * 20,
+    })
+    sig_trail = algo.evaluate_exit(lot_stage1, df_trail, params={"trailing_atr_mult": 2.0})
+    assert sig_trail is not None
+    assert sig_trail.qty == 5 and sig_trail.qty_ratio == 1.0
+    assert sig_trail.price_type == PriceType.MARKET
+    assert "ATR 트레일링 스탑" in sig_trail.reason_text
+
+    # When price stays well above trail stop, keep holding (even past max_hold_bars since exit_stage >= 1)
+    df_hold_high = df_trail.copy()
+    df_hold_high.loc[df_hold_high.index[-1], ["open", "high", "low", "close"]] = [14_700.0, 14_950.0, 14_600.0, 14_800.0]
+    assert algo.evaluate_exit(lot_stage1, df_hold_high, params={"trailing_atr_mult": 2.0, "max_hold_bars": 5}) is None

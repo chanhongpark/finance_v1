@@ -51,7 +51,9 @@ def _shared_smc_param_specs() -> List[ParamSpec]:
             "지정가 매수 가격 산출 방식 (ob_top: OB 상단, overlap: max(OB상단, FVG중간), fvg_mid/fvg_top)",
             options=["ob_top", "overlap", "fvg_mid", "fvg_top"],
         ),
-        ParamSpec("sl_buffer_pct", "손절 버퍼 비율", "float", 0.005, "오더블록(OB) 최저점 아래 추가 손절 여유 비율", 0.0, 0.05, 0.005),
+        ParamSpec("sl_buffer_pct", "손절 버퍼 비율(폴백)", "float", 0.005, "ATR 배수가 0일 때 오더블록(OB) 최저점 아래 추가 손절 여유 비율", 0.0, 0.05, 0.005),
+        ParamSpec("atr_period", "ATR 기간(봉)", "int", 14, "손절 버퍼 및 트레일링 스탑에 사용할 ATR 기간", 5, 50, 1),
+        ParamSpec("sl_atr_mult", "손절 ATR 버퍼 배수", "float", 0.5, "0 초과 시 OB 저점에서 ATR × 배수만큼 차감해 손절가 산출 (0 = 고정 비율 sl_buffer_pct 사용)", 0.0, 4.0, 0.1),
         ParamSpec("min_rr_ratio", "최소 손익비 (R:R)", "float", 2.0, "목표 수익폭 ÷ 손절폭 최소 기준", 1.0, 6.0, 0.2),
         ParamSpec("tp_lookback", "목표가 탐색 기간(봉)", "int", 120, "직전 주요 고점(TP)을 탐색할 과거 봉 수", 30, 250, 10),
         ParamSpec("vol_confirm_mult", "거래량 가점 배수", "float", 1.3, "CHoCH 돌파 봉 거래량이 20일 평균의 이 배수 이상이면 점수 가점", 1.0, 4.0, 0.1),
@@ -62,6 +64,8 @@ def _shared_smc_param_specs() -> List[ParamSpec]:
         ParamSpec("htf_bos_bonus", "주봉 상승 BOS 가점", "int", 5, "최근 4주 내 주봉 상승 BOS 추세 정렬 시 종합점수 가점 (0 = 가점 없음)", 0, 20, 5),
         ParamSpec("hard_stop_buffer_pct", "장중 하드 스탑 버퍼", "float", 0.03, "장중 저가가 손절가 대비 이 비율만큼 추가 이탈 시 즉시 청산 (0 = 비활성, 기본 3%)", 0.0, 0.15, 0.01),
         ParamSpec("breakeven_trigger_ratio", "본전 스탑 발동 비율", "float", 0.60, "목표 수익폭의 이 비율 이상 도달 후 복귀 시 본전(평단가) 청산 (0 = 비활성, 기본 60%)", 0.0, 0.95, 0.05),
+        ParamSpec("partial_tp_ratio", "1차 목표가 분할 익절 비율", "float", 0.5, "1차 목표가 도달 시 청산할 수량 비율 (1.0 = 전량 고정 익절, 0.5 = 50% 익절 후 잔여 ATR 트레일링)", 0.1, 1.0, 0.1),
+        ParamSpec("trailing_atr_mult", "ATR 트레일링 스탑 배수", "float", 2.0, "1차 분할 익절 이후 보유 중 최고가 대비 ATR × 배수 하락 시 청산 (0 = 비활성)", 0.0, 6.0, 0.25),
         ParamSpec("max_hold_bars", "시간 손절 보유 한도(봉)", "int", 30, "진입 후 목표가·손절가 미도달 횡보 시 강제 청산(Time Stop) 거래일수 (0 = 비활성)", 0, 120, 5),
         ParamSpec("target_profit_rate", "기본 목표 익절률(폴백)", "float", 0.10, "저장된 목표가가 없는 수동 Lot의 기본 익절률", 0.03, 0.50, 0.01),
         ParamSpec("stop_loss_rate", "기본 손절률(폴백)", "float", -0.05, "저장된 손절가가 없는 수동 Lot의 기본 손절률", -0.20, -0.01, 0.005),
@@ -147,7 +151,7 @@ class KRSMCAlgorithm(Algorithm):
             self._diag(extra, note="이미 보유 중 → 중복 매수 제외")
             return None
 
-        df = calculate_technical_indicators(data, min_bars=25)
+        df = calculate_technical_indicators(data, atr_period=int(p["atr_period"]), min_bars=25)
         if df is None or len(df) < 25:
             self._diag(extra, note=f"일봉 데이터 부족 ({0 if df is None else len(df)}봉 < 25봉)")
             return None
@@ -170,6 +174,8 @@ class KRSMCAlgorithm(Algorithm):
             max_ob_fvg_gap_pct=float(p["max_ob_fvg_gap_pct"]),
             entry_zone_mode=str(p["entry_zone_mode"]),
             sl_buffer_pct=float(p["sl_buffer_pct"]),
+            atr_period=int(p["atr_period"]),
+            sl_atr_mult=float(p["sl_atr_mult"]),
             min_rr_ratio=float(p["min_rr_ratio"]),
             tp_lookback=int(p["tp_lookback"]),
             vol_confirm_mult=float(p["vol_confirm_mult"]),
@@ -390,37 +396,66 @@ class KRSMCAlgorithm(Algorithm):
         if lot.qty <= 0 or lot.avg_price <= 0:
             return None
         p = self.merge_params(params)
-        df = calculate_technical_indicators(data, min_bars=5)
+        atr_period = int(p["atr_period"])
+        df = calculate_technical_indicators(data, atr_period=atr_period, min_bars=5)
         if df is None or df.empty:
             return None
 
         curr_price = float(df["close"].iloc[-1])
         curr_low = float(df["low"].iloc[-1]) if "low" in df.columns else curr_price
+        curr_atr = float(df["atr"].iloc[-1]) if "atr" in df.columns else 0.0
         pnl_rate = (curr_price - lot.avg_price) / lot.avg_price
         fallback_tp = float(p["target_profit_rate"])
         fallback_sl = float(p["stop_loss_rate"])
         hard_stop_buf = max(0.0, float(p["hard_stop_buffer_pct"]))
         be_ratio = max(0.0, float(p["breakeven_trigger_ratio"]))
+        partial_tp_ratio = min(1.0, max(0.1, float(p["partial_tp_ratio"])))
+        trailing_atr_mult = max(0.0, float(p["trailing_atr_mult"]))
 
         state = lot.algo_state or {}
         custom_stop = float(state.get("stop_loss_price", 0.0) or 0.0)
         custom_target = float(state.get("target_price", 0.0) or 0.0)
+        exit_stage = int(state.get("exit_stage", 0) or 0)
 
-        # Break-even Stop: if price reached `be_ratio` of the way to target since buy_date, raise stop to avg_price
-        be_active = False
-        eff_stop = custom_stop
-        if be_ratio > 0 and custom_target > lot.avg_price and lot.buy_date and "date" in df.columns and "high" in df.columns:
+        held_df = df.iloc[0:0]
+        if lot.buy_date and "date" in df.columns:
             buy_date_str = str(lot.buy_date)[:10]
             held_df = df[df["date"].astype(str).str[:10] >= buy_date_str]
+        highest_high = (
+            float(held_df["high"].astype(float).max())
+            if (not held_df.empty and "high" in held_df.columns)
+            else (float(df["high"].iloc[-1]) if "high" in df.columns else curr_price)
+        )
+
+        # Break-even Stop: if price reached `be_ratio` of the way to target since buy_date (or 1st partial TP done),
+        # raise stop floor to avg_price.
+        be_active = False
+        eff_stop = custom_stop
+        if exit_stage >= 1 and (eff_stop <= 0 or lot.avg_price > eff_stop):
+            eff_stop = lot.avg_price
+            be_active = True
+        elif be_ratio > 0 and custom_target > lot.avg_price and not held_df.empty and "high" in held_df.columns:
             be_trigger_px = lot.avg_price + (custom_target - lot.avg_price) * be_ratio
-            if not held_df.empty and float(held_df["high"].astype(float).max()) >= be_trigger_px:
+            if highest_high >= be_trigger_px:
                 if eff_stop <= 0 or lot.avg_price > eff_stop:
                     eff_stop = lot.avg_price
                     be_active = True
 
+        # ATR Trailing Stop (active after 1st partial TP, i.e., exit_stage >= 1)
+        trail_stop_px = 0.0
+        trail_active = False
+        if exit_stage >= 1 and trailing_atr_mult > 0 and curr_atr > 0 and highest_high > 0:
+            trail_stop_px = highest_high - trailing_atr_mult * curr_atr
+            if trail_stop_px > eff_stop:
+                eff_stop = trail_stop_px
+                trail_active = True
+
         conditions: List[Condition] = []
         reason = ""
         is_urgent_exit = False
+        sell_qty = int(lot.qty)
+        qty_ratio = 1.0
+        next_exit_stage: Optional[int] = None
 
         max_hold_bars = int(p["max_hold_bars"])
         bars_held = 0
@@ -436,7 +471,23 @@ class KRSMCAlgorithm(Algorithm):
             reason = f"SMC 하드 스탑 도달 (저가 {self._fmt_price(curr_low)} ≤ {self._fmt_price(hard_stop_px)}, {pnl_rate * 100:+.1f}%)"
             is_urgent_exit = True
         elif (eff_stop > 0 and curr_price <= eff_stop) or (eff_stop <= 0 and pnl_rate <= fallback_sl):
-            if be_active and eff_stop == lot.avg_price:
+            if trail_active and eff_stop == trail_stop_px:
+                conditions.append(
+                    Condition(
+                        "ATR 트레일링 스탑",
+                        self._round_price(curr_price),
+                        self._round_price(trail_stop_px),
+                        "<=",
+                        True,
+                        f"고점 대비 {trailing_atr_mult:.2f}×ATR 하락 추적 손절",
+                    )
+                )
+                reason = (
+                    f"SMC ATR 트레일링 스탑 도달 "
+                    f"(고점 {self._fmt_price(highest_high)} - {trailing_atr_mult:.2f}×ATR = {self._fmt_price(trail_stop_px)}, "
+                    f"{pnl_rate * 100:+.1f}%)"
+                )
+            elif be_active and eff_stop == lot.avg_price:
                 conditions.append(
                     Condition("본전 스탑", self._round_price(curr_price), self._round_price(eff_stop), "<=", True, "수익권 도달 후 본전 복귀 청산")
                 )
@@ -449,14 +500,31 @@ class KRSMCAlgorithm(Algorithm):
                 )
                 reason = f"SMC 손절 도달 ({pnl_rate * 100:+.1f}%)"
             is_urgent_exit = True
-        elif (custom_target > 0 and curr_price >= custom_target) or (custom_target <= 0 and pnl_rate >= fallback_tp):
+        elif exit_stage == 0 and (
+            (custom_target > 0 and curr_price >= custom_target) or (custom_target <= 0 and pnl_rate >= fallback_tp)
+        ):
             ref = self._round_price(custom_target) if custom_target > 0 else round(fallback_tp * 100, 2)
             val = self._round_price(curr_price) if custom_target > 0 else round(pnl_rate * 100, 2)
-            conditions.append(
-                Condition("주요고점 익절가" if custom_target > 0 else "수익률(%)", val, ref, ">=", True, "목표 익절 도달")
-            )
-            reason = f"SMC 목표 익절 도달 ({pnl_rate * 100:+.1f}%)"
-        elif max_hold_bars > 0 and bars_held >= max_hold_bars:
+            use_partial = partial_tp_ratio < 1.0 and trailing_atr_mult > 0 and int(lot.qty) >= 2
+            if use_partial:
+                sell_qty = max(1, int(lot.qty * partial_tp_ratio))
+                if sell_qty >= int(lot.qty):
+                    sell_qty = int(lot.qty) - 1
+                qty_ratio = round(sell_qty / float(lot.qty), 4)
+                next_exit_stage = 1
+                conditions.append(
+                    Condition("1차 목표가 익절", val, ref, ">=", True, "분할 익절 후 잔여 수량 ATR 트레일링 전환")
+                )
+                reason = (
+                    f"SMC 1차 분할 익절 ({int(round(qty_ratio * 100))}%, "
+                    f"잔여 ATR 트레일링 전환, {pnl_rate * 100:+.1f}%)"
+                )
+            else:
+                conditions.append(
+                    Condition("주요고점 익절가" if custom_target > 0 else "수익률(%)", val, ref, ">=", True, "목표 익절 도달")
+                )
+                reason = f"SMC 목표 익절 도달 ({pnl_rate * 100:+.1f}%)"
+        elif exit_stage == 0 and max_hold_bars > 0 and bars_held >= max_hold_bars:
             conditions.append(
                 Condition("보유 거래일수", bars_held, max_hold_bars, ">=", True, "횡보 기간 초과 시간 손절 (Time Stop)")
             )
@@ -486,6 +554,8 @@ class KRSMCAlgorithm(Algorithm):
             exit_meta["stop_loss_price"] = custom_stop
         if isinstance(state.get("smc_pattern"), dict):
             exit_meta["smc_pattern"] = dict(state["smc_pattern"])
+        if next_exit_stage is not None:
+            exit_meta["next_exit_stage"] = next_exit_stage
 
         return Signal(
             action=SignalAction.SELL,
@@ -495,8 +565,8 @@ class KRSMCAlgorithm(Algorithm):
             market=self.market,
             price_type=exit_price_type,
             price=exit_price,
-            qty=lot.qty,
-            qty_ratio=1.0,
+            qty=sell_qty,
+            qty_ratio=qty_ratio,
             conditions=conditions,
             score=100.0,
             reason_text=reason,
