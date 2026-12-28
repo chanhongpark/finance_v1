@@ -342,13 +342,16 @@ def test_screening_detail_chart_overlays_cup_and_handle_key_values(tmp_path: Pat
     ]
     handle = [98000.0, 96000.0, 94000.0, 95000.0, 97000.0, 99000.0]  # near_pivot (NO_SIGNAL)
     closes = pre + cup + handle
+    # U-shaped cup volume: decline (1200) -> bottom dry-up (700) -> recovery expansion (1400)
+    cup_vols = [1200] * 7 + [700] * 7 + [1400] * 14
+    vols = [1000] * len(pre) + cup_vols + [800] * len(handle)
     # Business days only, like real daily data: the chart hides weekends via rangebreaks,
     # so a weekend-dated pattern point would be invisible while the test still passed.
     bdays = pd.bdate_range(start=date(2026, 9, 1), periods=len(closes))
     cup_df = pd.DataFrame(
         [
-            {"date": d.strftime("%Y-%m-%d"), "open": c, "high": c, "low": c, "close": c, "volume": 1000}
-            for d, c in zip(bdays, closes)
+            {"date": d.strftime("%Y-%m-%d"), "open": c, "high": c, "low": c, "close": c, "volume": v}
+            for d, c, v in zip(bdays, closes, vols)
         ]
     )
 
