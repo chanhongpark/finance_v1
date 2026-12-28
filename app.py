@@ -106,13 +106,35 @@ pages = [
 ]
 
 show_pension = bool(services.ctx.has_pension_access and services.pension_sheet is not None)
-logger.info(
-    "[pension] nav gate user=%s show_pension=%s has_pension_access=%s pension_sheet_ready=%s",
+logger.warning(
+    "[pension] nav gate user=%s multi_user=%s show_pension=%s has_pension_access=%s "
+    "enable_pension=%s has_pension_sheet_id=%s diff_from_main=%s has_pension_kis=%s pension_sheet_ready=%s",
     services.ctx.user_id,
+    services.is_multi_user,
     show_pension,
     services.ctx.has_pension_access,
+    services.ctx.enable_pension,
+    bool(services.ctx.pension_sheet_id),
+    bool(services.ctx.pension_sheet_id) and (services.ctx.pension_sheet_id != services.ctx.sheet_id),
+    services.ctx.credentials.has_pension_kis_credentials,
     services.pension_sheet is not None,
 )
+if not show_pension:
+    try:
+        top_keys = sorted(k for k in st.secrets.keys() if "pension" in str(k).lower())
+        user_keys = []
+        if "users" in st.secrets and services.ctx.user_id in st.secrets["users"]:
+            user_keys = sorted(
+                k for k in st.secrets["users"][services.ctx.user_id].keys() if "pension" in str(k).lower()
+            )
+        logger.warning(
+            "[pension] secrets key scan user=%s top_pension_keys=%s user_pension_keys=%s",
+            services.ctx.user_id,
+            top_keys,
+            user_keys,
+        )
+    except Exception as exc:
+        logger.warning("[pension] secrets key scan failed: %s", exc)
 if show_pension:
     pages.append(
         st.Page(
