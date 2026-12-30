@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from core.ledger.models import utc_now_iso
@@ -54,6 +55,78 @@ def _fmt_pct(val: Optional[float], signed: bool = False) -> str:
     if val is None:
         return "-"
     return f"{val * 100:+.2f}%" if signed else f"{val * 100:.1f}%"
+
+
+def _build_fitted_line_chart(
+    df: pd.DataFrame,
+    *,
+    y_title: str = "",
+    y_suffix: str = "",
+    dashed_cols: Optional[set[str]] = None,
+    x_tickformat: str = "%Y-%m",
+    height: int = 290,
+) -> go.Figure:
+    """Build a Plotly line chart with tight X/Y axis ranges fitted to the actual data."""
+    dashed = dashed_cols or set()
+    fig = go.Figure()
+    palette = ["#2563EB", "#F59E0B", "#10B981", "#EF4444"]
+    for idx, col in enumerate(df.columns):
+        s = df[col].dropna()
+        if s.empty:
+            continue
+        is_dashed = col in dashed
+        line_color = "#64748B" if col == "기준선(0%)" else palette[idx % len(palette)]
+        fig.add_trace(
+            go.Scatter(
+                x=s.index,
+                y=s.values,
+                mode="lines",
+                name=str(col),
+                line=dict(
+                    color=line_color,
+                    width=1.5 if is_dashed else 2.2,
+                    dash="dash" if is_dashed else "solid",
+                ),
+                hovertemplate=f"%{{x|%Y-%m-%d}} · {col}: %{{y:,.2f}}{y_suffix}<extra></extra>",
+            )
+        )
+
+    valid_vals = pd.to_numeric(df.to_numpy().ravel(), errors="coerce")
+    valid_vals = valid_vals[~pd.isna(valid_vals)]
+    y_range = None
+    if len(valid_vals) > 0:
+        y_min = float(valid_vals.min())
+        y_max = float(valid_vals.max())
+        span = y_max - y_min
+        pad = (span * 0.12) if span > 0 else max(abs(y_max) * 0.05, 0.5)
+        low = y_min - pad
+        if y_min >= 0 and low < 0:
+            low = 0.0
+        y_range = [low, y_max + pad]
+
+    x_index = df.dropna(how="all").index
+    x_range = [x_index.min(), x_index.max()] if len(x_index) > 0 else None
+
+    fig.update_layout(
+        height=height,
+        margin=dict(l=12, r=12, t=28, b=16),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        xaxis=dict(
+            range=x_range,
+            tickformat=x_tickformat,
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.2)",
+        ),
+        yaxis=dict(
+            title=y_title,
+            range=y_range,
+            ticksuffix=y_suffix,
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.2)",
+        ),
+    )
+    return fig
 
 
 def _parse_float(val: Any) -> Optional[float]:
@@ -682,7 +755,11 @@ def render_pension(services: AppServices) -> None:
                 c_left, c_right = st.columns(2)
                 with c_left:
                     st.markdown(f"**카나리아 ({haa_res.canary_ticker}) 가격 추이 (월말 종가)**")
-                    st.line_chart(m_canary.tail(24).to_frame(name=haa_res.canary_ticker))
+                    canary_price_df = m_canary.tail(24).to_frame(name=haa_res.canary_ticker)
+                    st.plotly_chart(
+                        _build_fitted_line_chart(canary_price_df, y_title="종가($)", x_tickformat="%Y-%m"),
+                        width="stretch",
+                    )
                     st.caption(f"최근 최대 24개월 `{haa_res.canary_ticker}` 월말 종가 흐름입니다.")
                 with c_right:
                     if len(m_canary) >= 13:
@@ -693,12 +770,21 @@ def render_pension(services: AppServices) -> None:
                                 score_points[m_canary.index[idx]] = sc * 100.0
                         if score_points:
                             score_df = pd.DataFrame({
-                                "모멘텀 점수(%)": pd.Series(score_points).tail(24),
+                                "모멘텀 점수": pd.Series(score_points).tail(24),
                             })
                             score_df["기준선(0%)"] = 0.0
                             method_label = "1/3/6/12M 평균" if haa_res.method == "avg_13612" else "13612W 가중"
                             st.markdown(f"**카나리아 ({haa_res.canary_ticker}) 모멘텀 점수 추이 ({method_label})**")
-                            st.line_chart(score_df)
+                            st.plotly_chart(
+                                _build_fitted_line_chart(
+                                    score_df,
+                                    y_title="점수",
+                                    y_suffix="%",
+                                    dashed_cols={"기준선(0%)"},
+                                    x_tickformat="%Y-%m",
+                                ),
+                                width="stretch",
+                            )
                             st.caption("점수가 `0%` 위면 **공격 모드(ON)**, `0%` 이하이면 **방어 모드(OFF)**입니다.")
                     else:
                         st.info("모멘텀 점수 추이를 그리려면 최소 13개월 데이터가 필요합니다.")
@@ -741,14 +827,30 @@ def render_pension(services: AppServices) -> None:
                             st.markdown("**SPY 추세 필터 (월말 종가 vs 10개월 이동평균)**")
                             spy_df = m_spy.to_frame(name="SPY")
                             spy_df["10M MA"] = m_spy.rolling(10).mean()
-                            st.line_chart(spy_df.tail(24))
+                            st.plotly_chart(
+                                _build_fitted_line_chart(
+                                    spy_df.tail(24),
+                                    y_title="종가($)",
+                                    dashed_cols={"10M MA"},
+                                    x_tickformat="%Y-%m",
+                                ),
+                                width="stretch",
+                            )
                             st.caption("SPY가 10M MA 위면 상승/유지, 아래로 이탈 + UNRATE > 12MA 동시 충족 시 방어(SHY).")
                     else:
                         if len(spy_s) >= 200:
                             st.markdown("**SPY 추세 필터 (종가 vs 200일 이동평균)**")
                             spy_df = spy_s.to_frame(name="SPY")
                             spy_df["200D MA"] = spy_s.rolling(200).mean()
-                            st.line_chart(spy_df.tail(250))
+                            st.plotly_chart(
+                                _build_fitted_line_chart(
+                                    spy_df.tail(250),
+                                    y_title="종가($)",
+                                    dashed_cols={"200D MA"},
+                                    x_tickformat="%Y-%m",
+                                ),
+                                width="stretch",
+                            )
                             st.caption("SPY가 200D MA 위면 상승/유지, 아래로 이탈 + UNRATE > 12MA 동시 충족 시 방어(SHY).")
                 else:
                     st.info("`시그널 계산 / 새로고침`을 다시 실행하면 SPY 추세 그래프가 표시됩니다.")
@@ -757,9 +859,18 @@ def render_pension(services: AppServices) -> None:
                 unrate_s = bundle.get("unrate_series")
                 if isinstance(unrate_s, pd.Series) and len(unrate_s) >= 12:
                     st.markdown("**미국 실업률 (최근 36개월 UNRATE vs 12개월 이동평균)**")
-                    recent_u = unrate_s.tail(36).to_frame(name="UNRATE(%)")
+                    recent_u = unrate_s.tail(36).to_frame(name="UNRATE")
                     recent_u["12M MA"] = unrate_s.rolling(12).mean().tail(36)
-                    st.line_chart(recent_u)
+                    st.plotly_chart(
+                        _build_fitted_line_chart(
+                            recent_u,
+                            y_title="실업률",
+                            y_suffix="%",
+                            dashed_cols={"12M MA"},
+                            x_tickformat="%Y-%m",
+                        ),
+                        width="stretch",
+                    )
                     st.caption("UNRATE(%)가 12M MA 아래면 고용 양호(QQQ 유지), 위면 고용 악화 경고(SPY 하회 시 SHY).")
 
     # ------------------------------------------------------------------
