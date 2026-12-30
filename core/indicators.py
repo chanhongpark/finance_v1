@@ -703,7 +703,7 @@ def detect_smc_setup(
     min_fvg_pct: float = 0.005,
     require_fvg: bool = True,
     max_gap_ratio: float = 0.02,
-    max_pullback_wait_bars: int = 12,
+    max_pullback_wait_bars: int = 20,
     max_entry_gap_pct: float = 0.15,
     max_ob_fvg_gap_pct: float = 0.10,
     entry_zone_mode: str = "ob_top",

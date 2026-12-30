@@ -40,7 +40,7 @@ def _shared_smc_param_specs() -> List[ParamSpec]:
         ParamSpec("min_fvg_pct", "FVG 최소 갭 비율", "float", 0.005, "연속 3캔들 가격 불균형(FVG) 최소 폭 비율 (0.005 = 0.5%)", 0.001, 0.05, 0.001),
         ParamSpec("require_fvg", "FVG 동반 필수", "bool", True, "유효한 FVG(시초가 갭 제외·몸통 확장)가 동반될 때만 셋업 인정"),
         ParamSpec("max_gap_ratio", "시초가 갭 필터 임계치", "float", 0.02, "가운데 임펄스 캔들 시초가가 1번 캔들 고점 대비 이 비율을 초과해 점프하면 가짜 FVG로 제외 (0.02 = 2%)", 0.005, 0.10, 0.005),
-        ParamSpec("max_pullback_wait_bars", "눌림목 대기 한도(봉)", "int", 12, "CHoCH 돌파 이후 눌림목 지정가 대기 유효 기간(봉)", 3, 60, 1),
+        ParamSpec("max_pullback_wait_bars", "눌림목 대기 한도(봉)", "int", 20, "CHoCH 돌파 이후 눌림목 지정가 대기 유효 기간(봉)", 3, 60, 1),
         ParamSpec("max_entry_gap_pct", "현재가·진입가 최대 괴리율", "float", 0.15, "진입가가 현재가 대비 이 비율 이상 낮으면 비현실적 지정가로 제외 (0.15 = -15%, 0 = 비활성)", 0.0, 0.50, 0.01),
         ParamSpec("max_ob_fvg_gap_pct", "OB·FVG 최대 괴리율", "float", 0.10, "OB 상단과 FVG 하단 간격이 이 비율을 초과하면 단절된 임펄스로 제외 (0.10 = 10%, 0 = 비활성)", 0.0, 0.50, 0.01),
         ParamSpec(
