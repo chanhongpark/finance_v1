@@ -42,20 +42,39 @@ def wait_for_sell_fills(
     Returns `(all_filled, results_by_order_no)`.
     """
     results: Dict[str, FillPollResult] = {}
-    for order in sell_orders:
+    missing_order_no = False
+    for idx, order in enumerate(sell_orders):
         ord_no = str(order.get("order_no", "")).strip()
-        if not ord_no:
-            continue
         ord_qty = int(order.get("qty", 0) or 0)
+        symbol = str(order.get("symbol", "")).strip()
+        name = str(order.get("name", "")).strip() or symbol
+        if not ord_no:
+            missing_order_no = True
+            key = f"MISSING_{idx}_{symbol}"
+            results[key] = FillPollResult(
+                order_no="",
+                symbol=symbol,
+                name=name,
+                ord_qty=ord_qty,
+                filled_qty=0,
+                unfilled_qty=ord_qty,
+                is_filled=False,
+                error="주문번호(order_no) 누락으로 체결 확인 불가",
+            )
+            logger.warning("SELL order for %s is missing order_no; refusing to confirm fill", symbol)
+            continue
         results[ord_no] = FillPollResult(
             order_no=ord_no,
-            symbol=str(order.get("symbol", "")).strip(),
-            name=str(order.get("name", "")).strip() or str(order.get("symbol", "")).strip(),
+            symbol=symbol,
+            name=name,
             ord_qty=ord_qty,
             filled_qty=0,
             unfilled_qty=ord_qty,
             is_filled=(ord_qty <= 0),
         )
+
+    if missing_order_no:
+        return False, results
 
     if not results:
         return True, results

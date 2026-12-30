@@ -87,7 +87,7 @@ def _build_fitted_line_chart(
                     width=1.5 if is_dashed else 2.2,
                     dash="dash" if is_dashed else "solid",
                 ),
-                hovertemplate=f"%{{x|%Y-%m-%d}} · {col}: %{{y:,.2f}}{y_suffix}<extra></extra>",
+                hovertemplate=f"{col}: %{{y:,.2f}}{y_suffix}<extra></extra>",
             )
         )
 
@@ -227,7 +227,7 @@ def _compute_signal_bundle(
     settings: Dict[str, str],
 ) -> Dict[str, Any]:
     tickers = collect_required_us_tickers(asset_map)
-    histories, errors = fetch_us_signal_histories(services.data_provider, tickers, lookback_days=820)
+    histories, errors = fetch_us_signal_histories(services.data_provider, tickers, lookback_days=1150)
     daily_closes = {t: extract_close_series(df) for t, df in histories.items()}
     unrate_series = fetch_unrate_series()
 
@@ -842,10 +842,14 @@ def render_pension(services: AppServices) -> None:
                         selected = bool(laa_res.is_risk_on)
                         w = float(laa_res.weights_by_us_ticker.get(us_t, 0.0)) if selected else 0.0
                         note = "확장/성장 국면 선정" if selected else "침체/방어 국면으로 미선정"
-                    else:
+                    elif role == "TIMING_OFF":
                         selected = not bool(laa_res.is_risk_on)
                         w = float(laa_res.weights_by_us_ticker.get(us_t, 0.0)) if selected else 0.0
                         note = "침체/방어 국면 선정" if selected else "확장/성장 국면으로 미선정"
+                    else:
+                        selected = False
+                        w = 0.0
+                        note = f"미정의 역할 ({role or '-'})"
                     laa_table.append({
                         "역할": role_label_map.get(role, role),
                         "US 티커": us_t,
@@ -878,6 +882,8 @@ def render_pension(services: AppServices) -> None:
                                 width="stretch",
                             )
                             st.caption("SPY가 10M MA 위면 상승/유지, 아래로 이탈 + UNRATE > 12MA 동시 충족 시 방어(SHY).")
+                        else:
+                            st.info("SPY 10개월 이동평균 그래프를 그리려면 최소 10개월 데이터가 필요합니다.")
                     else:
                         if len(spy_s) >= 200:
                             st.markdown("**SPY 추세 필터 (종가 vs 200일 이동평균)**")
@@ -893,6 +899,8 @@ def render_pension(services: AppServices) -> None:
                                 width="stretch",
                             )
                             st.caption("SPY가 200D MA 위면 상승/유지, 아래로 이탈 + UNRATE > 12MA 동시 충족 시 방어(SHY).")
+                        else:
+                            st.info("SPY 200일 이동평균 그래프를 그리려면 최소 200거래일 데이터가 필요합니다.")
                 else:
                     st.info("`시그널 계산 / 새로고침`을 다시 실행하면 SPY 추세 그래프가 표시됩니다.")
 

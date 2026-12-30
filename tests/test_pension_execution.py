@@ -142,3 +142,25 @@ def test_wait_for_sell_fills_empty_list() -> None:
     ok, results = wait_for_sell_fills(_FakeKIS({}), [])
     assert ok is True
     assert results == {}
+
+
+def test_wait_for_sell_fills_missing_order_no_returns_false() -> None:
+    kis = _FakeKIS({
+        "ORD1": [
+            [{"order_no": "ORD1", "ord_qty": 2, "filled_qty": 2, "unfilled_qty": 0, "avg_price": 12000.0}]
+        ]
+    })
+    ok, results = wait_for_sell_fills(
+        kis,
+        [
+            {"order_no": "", "symbol": "360750", "name": "S&P500", "qty": 2},
+            {"order_no": "ORD1", "symbol": "305080", "name": "미국채10년", "qty": 2},
+        ],
+    )
+    assert ok is False
+    assert kis.calls == {}
+    missing = [r for r in results.values() if not r.order_no]
+    assert len(missing) == 1
+    assert missing[0].is_filled is False
+    assert "order_no" in missing[0].error
+
