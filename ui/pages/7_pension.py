@@ -26,6 +26,7 @@ from core.pension.strategies import (
     combine_allocations,
     evaluate_haa,
     evaluate_laa,
+    to_monthly_closes,
 )
 from ui.auth import AppServices
 
@@ -184,6 +185,7 @@ def _compute_signal_bundle(
         "haa_contrib": haa_contrib,
         "laa_contrib": laa_contrib,
         "unrate_series": unrate_series,
+        "spy_closes": daily_closes.get("SPY", pd.Series(dtype=float)),
         "fetch_errors": errors,
     }
 
@@ -697,11 +699,37 @@ def render_pension(services: AppServices) -> None:
                 help="LAA 고정 75%(IWD/GLD/IEF 각 25%) 외 나머지 25%가 배정되는 자산입니다. 확장 시 QQQ, 침체 시 SHY.",
             )
 
-            unrate_s = bundle.get("unrate_series")
-            if isinstance(unrate_s, pd.Series) and len(unrate_s) >= 12:
-                recent_u = unrate_s.tail(36).to_frame(name="UNRATE(%)")
-                recent_u["12M MA"] = unrate_s.rolling(12).mean().tail(36)
-                st.line_chart(recent_u)
+            chart_left, chart_right = st.columns(2)
+            with chart_left:
+                spy_s = bundle.get("spy_closes")
+                if isinstance(spy_s, pd.Series) and not spy_s.empty:
+                    spy_s = spy_s.dropna().sort_index()
+                    if laa_res.trend_method == "monthly_sma10":
+                        m_spy = to_monthly_closes(spy_s)
+                        if len(m_spy) >= 10:
+                            st.markdown("**SPY 추세 필터 (월말 종가 vs 10개월 이동평균)**")
+                            spy_df = m_spy.to_frame(name="SPY")
+                            spy_df["10M MA"] = m_spy.rolling(10).mean()
+                            st.line_chart(spy_df.tail(24))
+                            st.caption("SPY가 10M MA 위면 상승/유지, 아래로 이탈 + UNRATE > 12MA 동시 충족 시 방어(SHY).")
+                    else:
+                        if len(spy_s) >= 200:
+                            st.markdown("**SPY 추세 필터 (종가 vs 200일 이동평균)**")
+                            spy_df = spy_s.to_frame(name="SPY")
+                            spy_df["200D MA"] = spy_s.rolling(200).mean()
+                            st.line_chart(spy_df.tail(250))
+                            st.caption("SPY가 200D MA 위면 상승/유지, 아래로 이탈 + UNRATE > 12MA 동시 충족 시 방어(SHY).")
+                else:
+                    st.info("`시그널 계산 / 새로고침`을 다시 실행하면 SPY 추세 그래프가 표시됩니다.")
+
+            with chart_right:
+                unrate_s = bundle.get("unrate_series")
+                if isinstance(unrate_s, pd.Series) and len(unrate_s) >= 12:
+                    st.markdown("**미국 실업률 (최근 36개월 UNRATE vs 12개월 이동평균)**")
+                    recent_u = unrate_s.tail(36).to_frame(name="UNRATE(%)")
+                    recent_u["12M MA"] = unrate_s.rolling(12).mean().tail(36)
+                    st.line_chart(recent_u)
+                    st.caption("UNRATE(%)가 12M MA 아래면 고용 양호(QQQ 유지), 위면 고용 악화 경고(SPY 하회 시 SHY).")
 
     # ------------------------------------------------------------------
     # Tab 3: History & Holdings Management
