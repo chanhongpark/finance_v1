@@ -816,6 +816,47 @@ def render_pension(services: AppServices) -> None:
                 help="LAA 고정 75%(IWD/GLD/IEF 각 25%) 외 나머지 25%가 배정되는 자산입니다. 확장 시 QQQ, 침체 시 SHY.",
             )
 
+            laa_rows_map = [
+                r for r in asset_map
+                if r.get("strategy") == "LAA"
+                and str(r.get("enabled", "true")).strip().lower() in {"true", "1", "yes", "y", "on"}
+            ]
+            if laa_rows_map:
+                role_order = {"FIXED": 0, "TIMING_ON": 1, "TIMING_OFF": 2}
+                role_label_map = {
+                    "FIXED": "고정 (75%)",
+                    "TIMING_ON": "타이밍 (확장)",
+                    "TIMING_OFF": "타이밍 (방어)",
+                }
+                laa_table = []
+                for r in sorted(laa_rows_map, key=lambda x: (role_order.get(str(x.get("role", "")), 9), str(x.get("us_ticker", "")))):
+                    role = str(r.get("role", "")).strip().upper()
+                    us_t = str(r.get("us_ticker", "")).strip().upper()
+                    kr_sym = str(r.get("kr_symbol", "")).strip()
+                    kr_name = str(r.get("kr_name", "")).strip() or kr_sym
+                    if role == "FIXED":
+                        w = float(laa_res.weights_by_us_ticker.get(us_t, 0.0))
+                        selected = w > 0
+                        note = f"고정 배분 ({w * 100:.1f}%)" if selected else "고정 자산"
+                    elif role == "TIMING_ON":
+                        selected = bool(laa_res.is_risk_on)
+                        w = float(laa_res.weights_by_us_ticker.get(us_t, 0.0)) if selected else 0.0
+                        note = "확장/성장 국면 선정" if selected else "침체/방어 국면으로 미선정"
+                    else:
+                        selected = not bool(laa_res.is_risk_on)
+                        w = float(laa_res.weights_by_us_ticker.get(us_t, 0.0)) if selected else 0.0
+                        note = "침체/방어 국면 선정" if selected else "확장/성장 국면으로 미선정"
+                    laa_table.append({
+                        "역할": role_label_map.get(role, role),
+                        "US 티커": us_t,
+                        "국내 ETF": f"{kr_sym} {kr_name}".strip(),
+                        "선정": "✅" if selected else "",
+                        "LAA 비중": f"{w * 100:.1f}%",
+                        "비고": note,
+                    })
+                st.markdown("**LAA 자산 구성 (고정 75% + 타이밍 25%)**")
+                st.dataframe(pd.DataFrame(laa_table), hide_index=True, width="stretch")
+
             chart_left, chart_right = st.columns(2)
             with chart_left:
                 spy_s = bundle.get("spy_closes")
