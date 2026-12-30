@@ -66,6 +66,36 @@ def _parse_float(val: Any) -> Optional[float]:
         return None
 
 
+_HAA_INFO_MD = """
+**HAA (Hybrid Asset Allocation) 지표 · 신호 해석**
+- **카나리아 자산 (`TIP`)**: 미국 물가연동국채(TIP)의 모멘텀 점수로 시장 전체의 위험 선호 여부를 판단합니다.
+  - 점수 **`> 0`** → **공격 모드 (ON)**
+  - 점수 **`≤ 0`** 또는 데이터 부족 → **방어 모드 (OFF)**
+- **모멘텀 점수 산식** (`연금저축 설정`에서 변경 가능, 월말 종가 13개월 이상 필요)
+  - `avg_13612` (기본, 원본 HAA): `(1M + 3M + 6M + 12M) / 4`
+  - `weighted_13612w` (가중 13612W): `12×1M + 4×3M + 2×6M + 1×12M`
+- **배분 규칙**
+  - **공격 모드**: 공격 자산(8개) 중 점수 **상위 4개** 균등 배분(각 25%). 단, 상위 4개 중 **점수 `≤ 0`**인 슬롯은 방어 자산 1위로 대체합니다.
+  - **방어 모드**: 방어 자산(`IEF`, `BIL`) 중 점수 **1위** 자산에 100% 배분합니다.
+- **비중 기준**: 이 탭의 `HAA 비중`은 HAA 내부(합 100%) 기준이며, `현황 · 리밸런싱`에서는 설정 비율(기본 50%)을 곱해 LAA와 합산(Netting)합니다.
+"""
+
+_LAA_INFO_MD = """
+**LAA (Lethargic Asset Allocation) 지표 · 신호 해석**
+- **기본 자산 구성**
+  - **고정 75%**: `IWD`(S&P500) · `GLD`(금) · `IEF`(미국채10년) 각 **25%**
+  - **타이밍 25%**: 거시 국면에 따라 **`QQQ`**(확장/성장) 또는 **`SHY`**(침체/방어) 선택
+- **핵심 지표**
+  - **SPY 추세 필터**: 현재가가 이동평균(기본 `200일`, 설정 시 `10개월`) **상회 / 하회** 여부
+  - **미국 실업률 (`UNRATE`)**: 최신 실업률이 `12개월 이동평균(12MA)` **하회 / 상회** 여부
+    - 조회 순서: 설정의 **수동 입력값** → **BLS 공개 API**(`LNS14000000`) → **FRED CSV**(`UNRATE`)
+- **국면 판정 규칙**
+  - **`SPY < MA` 이면서 동시에 `UNRATE > 12MA`** (하락 추세 + 실업률 상승)일 때만 **`침체/방어 (SHY)`**
+  - 둘 중 하나라도 양호하면 **`확장/성장 (QQQ)`**
+  - 단, `SPY`나 `UNRATE` 데이터가 부족하면 보수적으로 **`침체/방어 (SHY)`** 처리
+"""
+
+
 def _sync_pension_kis_holdings(
     services: AppServices,
     kr_names: Dict[str, str],
@@ -284,16 +314,38 @@ def render_pension(services: AppServices) -> None:
             m3.metric("기존 보유(미편입)", f"{summary['existing_stock_value']:,.0f}원")
             m4.metric("주문가능 예수금", f"{summary['cash_krw']:,.0f}원")
 
-            s1, s2, s3, s4 = st.columns(4)
-            s1.metric("HAA 모드", haa_res.mode_label)
-            s2.metric(f"카나리아 ({haa_res.canary_ticker})", _fmt_pct(haa_res.canary_score, signed=True))
-            s3.metric("LAA 국면", laa_res.regime_label)
+            s1, s2, s3, s4, s_info = st.columns([1.1, 1.1, 1.1, 1.1, 0.55])
+            s1.metric(
+                "HAA 모드",
+                haa_res.mode_label,
+                help="카나리아(TIP) 모멘텀 > 0이면 공격 모드(상위 4개), ≤ 0이면 방어 모드(방어 1위 100%)입니다.",
+            )
+            s2.metric(
+                f"카나리아 ({haa_res.canary_ticker})",
+                _fmt_pct(haa_res.canary_score, signed=True),
+                help="TIP 1/3/6/12M 모멘텀 점수. 0% 초과 시 위험자산 선호(공격), 0% 이하 시 안전자산 선호(방어).",
+            )
+            s3.metric(
+                "LAA 국면",
+                laa_res.regime_label,
+                help="SPY < MA 이면서 UNRATE > 12MA가 동시 충족될 때만 침체/방어(SHY), 그 외는 확장/성장(QQQ)입니다.",
+            )
             unrate_txt = (
                 f"{laa_res.unrate_value:.1f}% / {laa_res.unrate_ma12:.2f}%"
                 if laa_res.unrate_value is not None and laa_res.unrate_ma12 is not None
                 else "-"
             )
-            s4.metric("UNRATE / 12MA", unrate_txt)
+            s4.metric(
+                "UNRATE / 12MA",
+                unrate_txt,
+                help="미국 최신 실업률(UNRATE)과 12개월 이동평균(12MA). 실업률이 12MA보다 낮으면 고용 양호 신호입니다.",
+            )
+            with s_info:
+                st.write("")
+                with st.popover("해석", icon=":material/info:", width="stretch"):
+                    st.markdown(_HAA_INFO_MD)
+                    st.divider()
+                    st.markdown(_LAA_INFO_MD)
 
             st.subheader("통합 목표 비중 및 현재 보유 현황")
             st.caption(
@@ -594,7 +646,11 @@ def render_pension(services: AppServices) -> None:
         else:
             haa_res = bundle["haa"]
             laa_res = bundle["laa"]
-            st.subheader(f"HAA 상세 — {haa_res.mode_label} (카나리아 `{haa_res.canary_ticker}`: {_fmt_pct(haa_res.canary_score, signed=True)})")
+            h_title, h_info = st.columns([5.2, 0.8])
+            h_title.subheader(f"HAA 상세 — {haa_res.mode_label} (카나리아 `{haa_res.canary_ticker}`: {_fmt_pct(haa_res.canary_score, signed=True)})")
+            with h_info:
+                with st.popover("해석", icon=":material/info:", width="stretch"):
+                    st.markdown(_HAA_INFO_MD)
             def _to_mom_df(details: list) -> pd.DataFrame:
                 return pd.DataFrame([
                     {
@@ -617,19 +673,29 @@ def render_pension(services: AppServices) -> None:
             st.dataframe(_to_mom_df(haa_res.defensive_details), hide_index=True, width="stretch")
 
             st.divider()
-            st.subheader(f"LAA 상세 — {laa_res.regime_label}")
+            l_title, l_info = st.columns([5.2, 0.8])
+            l_title.subheader(f"LAA 상세 — {laa_res.regime_label}")
+            with l_info:
+                with st.popover("해석", icon=":material/info:", width="stretch"):
+                    st.markdown(_LAA_INFO_MD)
             c1, c2, c3 = st.columns(3)
             c1.metric(
                 "SPY 추세 필터",
                 f"{laa_res.sp500_price:.2f}" if laa_res.sp500_price is not None else "-",
                 delta=f"MA {laa_res.sp500_ma:.2f} ({'상회' if laa_res.sp500_above_ma else '하회'})" if laa_res.sp500_ma else None,
+                help="SPY 현재가가 이동평균(200일 또는 10개월)을 하회하고 실업률까지 12MA를 상회하면 침체/방어(SHY)로 전환됩니다.",
             )
             c2.metric(
                 "미국 실업률 (UNRATE)",
                 f"{laa_res.unrate_value:.1f}%" if laa_res.unrate_value is not None else "-",
                 delta=f"12MA {laa_res.unrate_ma12:.2f}% ({'하회' if laa_res.unrate_below_ma12 else '상회'})" if laa_res.unrate_ma12 else None,
+                help="최신 미국 실업률과 12개월 이동평균 비교입니다. 조회 순서: 수동 입력 → BLS API → FRED CSV.",
             )
-            c3.metric("타이밍 자산 (25%)", laa_res.timing_ticker or "-")
+            c3.metric(
+                "타이밍 자산 (25%)",
+                laa_res.timing_ticker or "-",
+                help="LAA 고정 75%(IWD/GLD/IEF 각 25%) 외 나머지 25%가 배정되는 자산입니다. 확장 시 QQQ, 침체 시 SHY.",
+            )
 
             unrate_s = bundle.get("unrate_series")
             if isinstance(unrate_s, pd.Series) and len(unrate_s) >= 12:
