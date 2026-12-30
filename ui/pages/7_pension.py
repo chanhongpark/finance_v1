@@ -614,6 +614,7 @@ def render_pension(services: AppServices) -> None:
                                         status_box.update(label="매도(SELL) 체결 대기 시간 초과 — BUY 주문 보류", state="error")
                                         unfilled_desc = ", ".join(
                                             f"{fr.name}({fr.filled_qty}/{fr.ord_qty}주)"
+                                            + (f" [{fr.error}]" if fr.error else "")
                                             for fr in poll_results.values()
                                             if not fr.is_filled
                                         )
