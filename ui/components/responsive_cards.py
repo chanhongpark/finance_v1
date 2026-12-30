@@ -674,18 +674,18 @@ def render_lot_card(
                 else _render_status_badge_html(("AI 의견", "info"))
             )
             summary_html = (
-                f'<span style="font-size:0.84rem;color:#374151;">{html.escape(op_summary)}</span>'
+                f'<span style="font-size:0.84rem;color:var(--text-color, inherit);">{html.escape(op_summary)}</span>'
                 if op_summary
                 else ""
             )
             updated_html = (
-                f'<span style="font-size:0.76rem;color:#6b7280;">({html.escape(op_updated)})</span>'
+                f'<span style="font-size:0.76rem;color:var(--text-color, inherit);opacity:0.68;">({html.escape(op_updated)})</span>'
                 if op_updated
                 else ""
             )
             st.markdown(
                 f'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;'
-                f'margin-top:4px;padding-top:6px;border-top:1px dashed #e5e7eb;">'
+                f'margin-top:4px;padding-top:6px;border-top:1px dashed rgba(148,163,184,0.35);">'
                 f"{badge_html}{summary_html}{updated_html}</div>",
                 unsafe_allow_html=True,
             )
