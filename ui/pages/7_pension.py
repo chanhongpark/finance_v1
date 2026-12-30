@@ -23,6 +23,7 @@ from core.pension.macro_data import (
 )
 from core.pension.strategies import (
     build_rebalance_plan,
+    calc_haa_momentum,
     combine_allocations,
     evaluate_haa,
     evaluate_laa,
@@ -153,7 +154,7 @@ def _compute_signal_bundle(
     settings: Dict[str, str],
 ) -> Dict[str, Any]:
     tickers = collect_required_us_tickers(asset_map)
-    histories, errors = fetch_us_signal_histories(services.data_provider, tickers)
+    histories, errors = fetch_us_signal_histories(services.data_provider, tickers, lookback_days=820)
     daily_closes = {t: extract_close_series(df) for t, df in histories.items()}
     unrate_series = fetch_unrate_series()
 
@@ -186,6 +187,7 @@ def _compute_signal_bundle(
         "laa_contrib": laa_contrib,
         "unrate_series": unrate_series,
         "spy_closes": daily_closes.get("SPY", pd.Series(dtype=float)),
+        "canary_closes": daily_closes.get(haa_res.canary_ticker, pd.Series(dtype=float)),
         "fetch_errors": errors,
     }
 
@@ -673,6 +675,35 @@ def render_pension(services: AppServices) -> None:
             st.dataframe(_to_mom_df(haa_res.offensive_details), hide_index=True, width="stretch")
             st.markdown("**방어 자산 (상위 1개 배분)**")
             st.dataframe(_to_mom_df(haa_res.defensive_details), hide_index=True, width="stretch")
+
+            canary_s = bundle.get("canary_closes")
+            if isinstance(canary_s, pd.Series) and not canary_s.empty:
+                m_canary = to_monthly_closes(canary_s)
+                c_left, c_right = st.columns(2)
+                with c_left:
+                    st.markdown(f"**카나리아 ({haa_res.canary_ticker}) 가격 추이 (월말 종가)**")
+                    st.line_chart(m_canary.tail(24).to_frame(name=haa_res.canary_ticker))
+                    st.caption(f"최근 최대 24개월 `{haa_res.canary_ticker}` 월말 종가 흐름입니다.")
+                with c_right:
+                    if len(m_canary) >= 13:
+                        score_points: Dict[pd.Timestamp, float] = {}
+                        for idx in range(12, len(m_canary)):
+                            sc, _ = calc_haa_momentum(m_canary.iloc[: idx + 1], method=haa_res.method)
+                            if sc is not None:
+                                score_points[m_canary.index[idx]] = sc * 100.0
+                        if score_points:
+                            score_df = pd.DataFrame({
+                                "모멘텀 점수(%)": pd.Series(score_points).tail(24),
+                            })
+                            score_df["기준선(0%)"] = 0.0
+                            method_label = "1/3/6/12M 평균" if haa_res.method == "avg_13612" else "13612W 가중"
+                            st.markdown(f"**카나리아 ({haa_res.canary_ticker}) 모멘텀 점수 추이 ({method_label})**")
+                            st.line_chart(score_df)
+                            st.caption("점수가 `0%` 위면 **공격 모드(ON)**, `0%` 이하이면 **방어 모드(OFF)**입니다.")
+                    else:
+                        st.info("모멘텀 점수 추이를 그리려면 최소 13개월 데이터가 필요합니다.")
+            else:
+                st.info("`시그널 계산 / 새로고침`을 다시 실행하면 카나리아 추세 그래프가 표시됩니다.")
 
             st.divider()
             l_title, l_info = st.columns([5.2, 0.8])
