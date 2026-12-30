@@ -15,6 +15,7 @@ from core.pension.defaults import (
     collect_required_us_tickers,
     default_asset_map_rows,
 )
+from core.pension.execution import wait_for_sell_fills
 from core.pension.macro_data import (
     extract_close_series,
     fetch_unrate_series,
@@ -352,11 +353,23 @@ def render_pension(services: AppServices) -> None:
                         "예상금액(원)": st.column_config.NumberColumn("예상금액(원)", disabled=True),
                     },
                 )
-                order_type = st.radio(
+                opt_c1, opt_c2 = st.columns([1.4, 1.0])
+                order_type = opt_c1.radio(
                     "주문 유형",
                     options=["지정가", "시장가"],
                     horizontal=True,
                     key="pension_order_type",
+                )
+                sell_wait_timeout = float(
+                    opt_c2.number_input(
+                        "SELL 체결 대기(초)",
+                        min_value=5,
+                        max_value=300,
+                        value=60,
+                        step=5,
+                        key="pension_sell_wait_timeout",
+                        help="SELL과 BUY를 함께 선택하면 모든 SELL 체결이 확인될 때까지 대기한 뒤 BUY를 전송합니다.",
+                    )
                 )
                 confirm_exec = st.checkbox(
                     "선택한 종목을 연금저축 계좌(KIS)로 주문 전송하고 전용 Google Sheet에 기록함을 확인합니다.",
@@ -368,18 +381,24 @@ def render_pension(services: AppServices) -> None:
                     if selected_rows.empty:
                         st.warning("선택된 주문이 없습니다.")
                     else:
-                        results_msg = []
-                        recorded_trades = []
-                        for _, row in selected_rows.iterrows():
+                        sell_rows = selected_rows[selected_rows["매매"].astype(str).str.upper() == "SELL"]
+                        buy_rows = selected_rows[selected_rows["매매"].astype(str).str.upper() == "BUY"]
+                        results_msg: List[str] = []
+                        recorded_trades: List[Dict[str, Any]] = []
+                        placed_sells: List[Dict[str, Any]] = []
+                        trade_by_ord_no: Dict[str, Dict[str, Any]] = {}
+                        sell_submit_failed = False
+
+                        # Step 1: Submit SELL orders first
+                        for _, row in sell_rows.iterrows():
                             sym = str(row["종목코드"]).strip()
                             name = str(row["종목명"]).strip()
-                            side = str(row["매매"]).strip().upper()
                             qty = int(row["주문수량"])
                             price = float(row["기준가격"])
                             try:
                                 res = services.pension_kis.place_order(
                                     symbol=sym,
-                                    side=side,
+                                    side="SELL",
                                     qty=qty,
                                     price=price,
                                     market="KR",
@@ -388,22 +407,127 @@ def render_pension(services: AppServices) -> None:
                                 ok = bool(res.get("success"))
                                 ord_no = str(res.get("order_no", ""))
                                 msg = str(res.get("message", ""))
-                                results_msg.append(f"{'✅' if ok else '❌'} {side} {name}({sym}) {qty}주 — {ord_no or msg}")
+                                results_msg.append(f"{'✅' if ok else '❌'} SELL {name}({sym}) {qty}주 — {ord_no or msg}")
                                 if ok:
-                                    recorded_trades.append({
+                                    trade_rec = {
                                         "trade_date": utc_now_iso()[:10],
                                         "symbol": sym,
                                         "name": name,
-                                        "side": side,
+                                        "side": "SELL",
                                         "qty": qty,
                                         "price": price,
                                         "amount": qty * price,
                                         "order_no": ord_no,
                                         "strategy_source": "HAA+LAA",
                                         "note": f"KIS {order_type} 주문 ({msg})",
-                                    })
+                                    }
+                                    recorded_trades.append(trade_rec)
+                                    placed_sells.append({"order_no": ord_no, "symbol": sym, "name": name, "qty": qty})
+                                    if ord_no:
+                                        trade_by_ord_no[ord_no] = trade_rec
+                                else:
+                                    sell_submit_failed = True
                             except Exception as exc:
-                                results_msg.append(f"❌ {side} {name}({sym}) {qty}주 — 오류: {type(exc).__name__}: {exc}")
+                                sell_submit_failed = True
+                                results_msg.append(f"❌ SELL {name}({sym}) {qty}주 — 오류: {type(exc).__name__}: {exc}")
+
+                        # Step 2: Poll SELL fills before submitting BUY orders
+                        proceed_buy = not buy_rows.empty
+                        rebalance_status = "ORDERED"
+                        rebalance_note_suffix = ""
+                        if not buy_rows.empty and not sell_rows.empty:
+                            if sell_submit_failed:
+                                proceed_buy = False
+                                rebalance_status = "SELL_PARTIAL_FAILED"
+                                rebalance_note_suffix = " (SELL 전송 실패로 BUY 보류)"
+                                results_msg.append("⚠️ 일부 SELL 주문 전송에 실패하여 BUY 주문을 보류했습니다.")
+                            elif placed_sells:
+                                with st.status("매도(SELL) 체결 확인 대기 중...", expanded=True) as status_box:
+                                    progress_text = st.empty()
+
+                                    def _on_poll_progress(done: int, total: int, elapsed: float, statuses: Dict[str, Any]) -> None:
+                                        lines = [f"체결 완료: **{done}/{total}건** ({elapsed:.0f}초 / 최대 {sell_wait_timeout:.0f}초)"]
+                                        for s in statuses.values():
+                                            state_icon = "✅" if s.is_filled else "⏳"
+                                            err_txt = f" (조회오류: {s.error})" if s.error else ""
+                                            lines.append(f"- {state_icon} {s.name}({s.symbol}) `{s.filled_qty}/{s.ord_qty}주`{err_txt}")
+                                        progress_text.markdown("\n".join(lines))
+
+                                    all_filled, poll_results = wait_for_sell_fills(
+                                        services.pension_kis,
+                                        placed_sells,
+                                        timeout_sec=sell_wait_timeout,
+                                        poll_interval_sec=2.0,
+                                        on_progress=_on_poll_progress,
+                                    )
+                                    for ord_no, fr in poll_results.items():
+                                        if fr.avg_price > 0 and ord_no in trade_by_ord_no:
+                                            trade_by_ord_no[ord_no]["price"] = fr.avg_price
+                                            trade_by_ord_no[ord_no]["amount"] = fr.filled_qty * fr.avg_price
+                                    if all_filled:
+                                        status_box.update(label="매도(SELL) 전량 체결 확인 완료 — BUY 주문 진행", state="complete")
+                                        try:
+                                            cash_info = services.pension_kis.inquire_kr_buyable_cash()
+                                            refreshed_cash = float(
+                                                cash_info.get("orderable_cash")
+                                                or cash_info.get("cash")
+                                                or cash_info.get("nrcvb_buy_amt")
+                                                or 0.0
+                                            )
+                                            pension_sheet.save_settings({"manual_cash_krw": str(round(refreshed_cash, 0))})
+                                            results_msg.append(f"💰 매도 체결 후 주문가능 예수금 갱신: {refreshed_cash:,.0f}원")
+                                        except Exception as exc:
+                                            results_msg.append(f"⚠️ 매도 후 예수금 재조회 실패 (BUY는 계속 진행): {type(exc).__name__}: {exc}")
+                                    else:
+                                        proceed_buy = False
+                                        rebalance_status = "SELL_PENDING"
+                                        rebalance_note_suffix = " (SELL 미체결로 BUY 보류)"
+                                        status_box.update(label="매도(SELL) 체결 대기 시간 초과 — BUY 주문 보류", state="error")
+                                        unfilled_desc = ", ".join(
+                                            f"{fr.name}({fr.filled_qty}/{fr.ord_qty}주)"
+                                            for fr in poll_results.values()
+                                            if not fr.is_filled
+                                        )
+                                        results_msg.append(
+                                            f"⏸️ SELL 미체결로 BUY 주문을 전송하지 않았습니다: {unfilled_desc}. "
+                                            "체결 확인 후 BUY 종목만 선택해 다시 전송해 주세요."
+                                        )
+
+                        # Step 3: Submit BUY orders only after SELL execution is confirmed
+                        if proceed_buy:
+                            for _, row in buy_rows.iterrows():
+                                sym = str(row["종목코드"]).strip()
+                                name = str(row["종목명"]).strip()
+                                qty = int(row["주문수량"])
+                                price = float(row["기준가격"])
+                                try:
+                                    res = services.pension_kis.place_order(
+                                        symbol=sym,
+                                        side="BUY",
+                                        qty=qty,
+                                        price=price,
+                                        market="KR",
+                                        price_type=order_type,
+                                    )
+                                    ok = bool(res.get("success"))
+                                    ord_no = str(res.get("order_no", ""))
+                                    msg = str(res.get("message", ""))
+                                    results_msg.append(f"{'✅' if ok else '❌'} BUY {name}({sym}) {qty}주 — {ord_no or msg}")
+                                    if ok:
+                                        recorded_trades.append({
+                                            "trade_date": utc_now_iso()[:10],
+                                            "symbol": sym,
+                                            "name": name,
+                                            "side": "BUY",
+                                            "qty": qty,
+                                            "price": price,
+                                            "amount": qty * price,
+                                            "order_no": ord_no,
+                                            "strategy_source": "HAA+LAA",
+                                            "note": f"KIS {order_type} 주문 ({msg})",
+                                        })
+                                except Exception as exc:
+                                    results_msg.append(f"❌ BUY {name}({sym}) {qty}주 — 오류: {type(exc).__name__}: {exc}")
 
                         if recorded_trades:
                             pension_sheet.append_trades(recorded_trades)
@@ -417,8 +541,8 @@ def render_pension(services: AppServices) -> None:
                                 "laa_weights_json": laa_contrib,
                                 "combined_weights_json": combined,
                                 "total_equity_krw": summary["total_account_value"],
-                                "status": "ORDERED",
-                                "note": f"{len(recorded_trades)}건 주문 전송",
+                                "status": rebalance_status,
+                                "note": f"{len(recorded_trades)}건 주문 전송{rebalance_note_suffix}",
                             })
                         for line in results_msg:
                             st.write(line)
